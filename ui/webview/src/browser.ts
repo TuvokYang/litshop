@@ -16,12 +16,11 @@ import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './con
 import {BrowserNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NotificationFocus} from './browser-notifications.js';
 import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
 import {projectSidebarTaskRows,researchSidebarRenderKey,sidebarSectionSplit,sidebarVisualDepth,sidebarMeasuredWidth,sidebarWidthRange} from './sidebar-tree.js';
+import {BrowserMenubar,type Menu} from './browser-menubar.js';
 type Mode='library'|'research';
 type SidebarSection='library'|'research'|'chats';
 // Exact native desktop_app_menu order and full i18n labels; no invented
 // command labels. Only the currently wired read-only navigation can execute.
-type MenuEntry={zh:string;en:string;action?:'library'|'research'|'inspector'|'agent-settings'};
-type Menu={zh:string;en:string;entries:MenuEntry[]};
 const menus:Menu[]=[
  {zh:'文件',en:'File',entries:[{zh:'新建文献',en:'New literature item'},{zh:'导入文献包…',en:'Import literature package…'},{zh:'导出文献包…',en:'Export literature package…'},{zh:'从 Zotero 导入…',en:'Import from Zotero…'},{zh:'文献库配置',en:'Library configuration'}]},
  {zh:'编辑',en:'Edit',entries:[{zh:'查找',en:'Find'},{zh:'高级搜索',en:'Advanced search'},{zh:'批量编辑',en:'Batch edit'},{zh:'重复文献',en:'Find duplicate literature'},{zh:'设置',en:'Settings'}]},
@@ -38,7 +37,7 @@ class BrowserWorkbench{
  private active?:AbortController;
  private shell=el('div','browser-shell');
  private menuBar=el('div','browser-app-menu');
- private openMenu?:number;
+ private menubar:BrowserMenubar;
  private locale:'zh-CN'|'en-US'=document.documentElement.lang.startsWith('en')?'en-US':'zh-CN';
  private inspectorVisible=true;
  private nav=el('nav','browser-nav');
@@ -88,31 +87,16 @@ class BrowserWorkbench{
  private static readonly selectionKey='litshop-preview-selection-v1';
  constructor(root:HTMLElement,private readonly backend:BrowserReadHost){
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
+  this.menubar=new BrowserMenubar(this.menuBar,menus,entry=>!!entry.action&&(entry.action!=='inspector'||this.mode==='library'),entry=>{const action=entry.action;if(action==='library'||action==='research')void this.switchMode(action);else if(action==='inspector'){this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)}else if(action==='agent-settings')this.openSettings()});
   this.status.setAttribute('role','status');this.status.hidden=true;
   const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);this.installSidebarSectionDrag();const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
   this.installSplitter(splitter,body);body.append(this.nav,this.sidebar,splitter,surface);
   const bell=button('',()=>this.toggleNotifications(),'browser-notification');bell.setAttribute('aria-label',this.locale==='en-US'?'Notifications':'通知');bell.setAttribute('aria-expanded','false');this.notificationButton=bell;this.statusFooter.append(el('span','spacer'),this.status,bell);this.updateNotification();this.shell.append(header,body,this.statusFooter);root.replaceChildren(this.shell);this.renderNav();this.renderMenu();
-  document.addEventListener('pointerdown',event=>{if(this.notifications.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node))this.closeNotifications();if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}});
-  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.notifications.open){event.preventDefault();this.closeNotifications();this.notificationButton?.focus();return}if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}});
+  document.addEventListener('pointerdown',event=>{if(this.notifications.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node))this.closeNotifications();if(this.menubar.isOpen&&!this.menuBar.contains(event.target as Node))this.menubar.close()});
+  document.addEventListener('keydown',event=>{if(event.isComposing||event.defaultPrevented)return;if(event.key==='Escape'&&this.notifications.open){event.preventDefault();this.closeNotifications();this.notificationButton?.focus();return}if(event.key==='Escape'&&this.menubar.isOpen){event.preventDefault();this.menubar.close(true)}});
  }
  private glyph(name:string){const image=el('img','browser-glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
- private renderMenu(){
-  this.menuBar.replaceChildren();const label=(entry:{zh:string;en:string})=>this.locale==='en-US'?entry.en:entry.zh;
-  menus.forEach((menu,index)=>{
-   const drop=el('div','dropdown');const trigger=button(label(menu),()=>{this.openMenu=this.openMenu===index?undefined:index;this.renderMenu()},'ghost menu-trigger');
-   trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-expanded',String(this.openMenu===index));trigger.setAttribute('role','menuitem');drop.append(trigger);
-   if(this.openMenu===index){const popup=el('div','popup');popup.setAttribute('role','menu');
-    for(const entry of menu.entries){const action=entry.action;const item=button(label(entry),()=>{
-     this.openMenu=undefined;this.renderMenu();
-     if(action==='library'||action==='research')void this.switchMode(action);
-     else if(action==='inspector'){this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)}
-     else if(action==='agent-settings')this.openSettings()
-    },'ghost');item.setAttribute('role','menuitem');item.disabled=!action||(action==='inspector'&&this.mode!=='library');popup.append(item)}
-    popup.onkeydown=e=>{if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;e.preventDefault();const options=[...popup.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];const current=options.indexOf(document.activeElement as HTMLButtonElement);if(options.length)options[(current+(e.key==='ArrowDown'?1:options.length-1))%options.length]?.focus()};
-    drop.append(popup);
-   }this.menuBar.append(drop);
-  });
- }
+ private renderMenu(){this.menubar.update(this.locale)}
  private openSettings(){
   if(this.settingsDialog?.open){this.settingsDialog.focus();return}
   const dialog=el('dialog','browser-settings-dialog');dialog.setAttribute('aria-label','Agent 配置');
@@ -334,7 +318,7 @@ class BrowserWorkbench{
  async switchMode(mode:Mode,restore?:PreviewSelection){
   const previous=this.mode;
   this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
-  this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.rememberSidebarScroll();this.tree.replaceChildren();this.researchSidebarKey=undefined;this.syncSidebarSectionSplit();this.content.replaceChildren();
+  this.mode=mode;this.menubar.close();this.renderMenu();this.expanded=true;this.renderNav();this.rememberSidebarScroll();this.tree.replaceChildren();this.researchSidebarKey=undefined;this.syncSidebarSectionSplit();this.researchView?.applyHostMessage({version:1,type:'research.clear'});this.content.replaceChildren();
   this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.coordinatorSnapshot=undefined;this.coordinatorSelected=false;this.researchSnapshot=undefined;this.handoffHistory=undefined;this.libraryPage=undefined;this.libraryResults=undefined;this.resultRoot=false;this.projectPage=undefined;this.chatPage=undefined;this.chatHistory=undefined;this.chatView=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
   this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)},undefined,undefined,undefined,q=>this.navigateHandoff(q),q=>this.detailHandoff(q)):undefined;

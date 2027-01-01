@@ -62,3 +62,32 @@ test('virtual sealed result list allows a sparse page and next without metadata 
  assert.deepEqual(matchLibraryIntent(sparse,{version:1,type:'library.intent',expectedViewRevision:9,requestId:'next',command:{kind:'load_more'}}),{kind:'load_more'});
  for(const invalid of [{...sparse,canReviewMetadata:true},{...sparse,canSearch:true},{...sparse,resultListing:false},{...sparse,mode:'detail'}])assert.equal(decodeLibraryHostMessage({version:1,type:'library.snapshot',snapshot:invalid}),undefined);
 });
+
+test('detail selection retains exact row focus and scroll, never retargets a changed item revision',async()=>{
+ class Node{
+  constructor(doc,tag){this.ownerDocument=doc;this.tag=tag;this.nodes=[];this.dataset={};this.scrollTop=0;this.classList={add:s=>this.className+=' '+s};this.className='';this.disabled=false}
+  get childElementCount(){return this.nodes.length}
+  append(...nodes){for(const n of nodes){n.parent=this;this.nodes.push(n)}}
+  contains(n){return n===this||this.nodes.some(c=>c.contains(n))}
+  replaceChildren(...nodes){if(this.contains(this.ownerDocument.activeElement))this.ownerDocument.activeElement=null;this.nodes=[];this.append(...nodes)}
+  setAttribute(){}
+  focus(){this.ownerDocument.activeElement=this}
+  querySelectorAll(selector){const matches=n=>selector==='button.lit-row'?n.tag==='button'&&n.className.split(' ').includes('lit-row'):n.className.split(' ').includes(selector.slice(1));const out=[];for(const n of this.nodes){if(matches(n))out.push(n);out.push(...n.querySelectorAll(selector))}return out}
+  querySelector(selector){return this.querySelectorAll(selector)[0]??null}
+ }
+ class Button extends Node{}
+ const doc={activeElement:null,createElement(tag){return tag==='button'?new Button(doc,tag):new Node(doc,tag)}};
+ const previousDoc=globalThis.document,previousButton=globalThis.HTMLButtonElement;
+ globalThis.document=doc;globalThis.HTMLButtonElement=Button;
+ try{
+  const {LibraryView}=await import('../dist/library-view.js');const root=new Node(doc,'root'),intents=[],view=new LibraryView(root,{send:i=>intents.push(i)});
+  const second={id:'321e1794-9eeb-4f19-b41a-1aa1ac00c499',title:'Research',revision:'1'};
+  const basic={...state,items:[item,second],canReviewMetadata:false,canSearch:false,detail:undefined,selectedItemId:undefined};
+  assert(view.applyHostMessage(wrap(basic)));const old=root.querySelectorAll('button.lit-row')[1];old.focus();root.querySelector('.shared-library-rows').scrollTop=72;
+  old.onclick();assert.equal(intents[0].command.itemId,second.id);
+  assert(view.applyHostMessage(wrap({...basic,viewRevision:3,selectedItemId:second.id,detail:{summary:second,creators:[],attachments:0,notes:0,annotations:0}})));
+  const current=root.querySelectorAll('button.lit-row')[1];assert.equal(doc.activeElement,current);assert.equal(root.querySelector('.shared-library-rows').scrollTop,72);old.onclick();assert.equal(intents.length,1);
+  assert(view.applyHostMessage(wrap({...basic,viewRevision:4,items:[item,{...second,revision:'2'}]})));assert.equal(doc.activeElement,null);
+  const outside=new Button(doc,'button');outside.focus();assert(view.applyHostMessage(wrap({...basic,viewRevision:5})));assert.equal(doc.activeElement,outside);
+ }finally{globalThis.document=previousDoc;globalThis.HTMLButtonElement=previousButton}
+});
