@@ -161,6 +161,10 @@ public:
     std::optional<host::Receipt> inspect(const host::Binding& current,const host::Id& request,const host::Guard& guard)override{
         auto found=lookup(current,request,guard);if(!found)return {};auto result=project(*found,guard);require(guard(),"driver inspection revoked");return result;
     }
+    host::TimelinePage timeline(const host::Binding& current,const std::optional<host::TimelineCursor>& cursor,U64 limit,const host::Guard& guard)override{
+        require(current==binding_&&guard(),"driver timeline reader scope unavailable");
+        return engine_.fixture_host_timeline(current,cursor,limit,guard);
+    }
     void discard_unpublished(const host::Preview& preview)noexcept override{
         auto it=previews_.find(preview.request.request_id);if(it!=previews_.end()&&it->second.preview==preview)previews_.erase(it);
     }

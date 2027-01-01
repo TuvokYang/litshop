@@ -165,6 +165,95 @@ inline bool valid_history_receipt(const Receipt& r){
     return (r.outcome==Outcome::Denied||r.outcome==Outcome::Conflict||r.outcome==Outcome::RecoveryRequired||r.outcome==Outcome::StorageBlocked||r.outcome==Outcome::PrepareFailed)&&r.changes.empty()&&!r.dependency&&!r.reverses&&
         (!r.current_generation||*r.current_generation>=r.base_generation);
 }
+
+// Read-only derived view of the SAME verified journal. The ordinal is an
+// existing replay-event position, NOT the underlying journal frame sequence
+// (baseline/metadata frames need not be events). No native execution grant,
+// independent audit table, path or file content enters this projection.
+enum class TimelineAction {Operation,PublishView,Undo,Redo,Checkpoint,RecoveryContinue};
+enum class TimelineState {Prepared,Committed,ConversationOnly,Conflict,RecoveryRequired,StorageBlocked,PrepareFailed,RecoveryAdmitted};
+struct EffectCounts {
+    U64 created{},modified{},deleted{};
+    bool operator==(const EffectCounts&)const=default;
+};
+inline bool valid(const EffectCounts& e){return e.created<=4096&&e.modified<=4096&&e.deleted<=4096&&
+    e.created+e.modified+e.deleted>0&&e.created+e.modified+e.deleted<=4096;}
+inline EffectCounts effect_counts(const std::vector<Change>& changes){
+    EffectCounts e;
+    require(!changes.empty()&&changes.size()<=4096,"effect count unavailable");
+    for(const auto& c:changes){require(c.before!=c.after,"effect count requires actual reviewed delta");
+        if(c.before&&c.after)++e.modified;else if(c.after)++e.created;else if(c.before)++e.deleted;else throw std::runtime_error("empty effect");}
+    require(valid(e),"effect count bound");return e;
+}
+inline bool same_subject(const Binding& a,const Binding& b){
+    return a.workspace==b.workspace&&a.subject==b.subject&&a.subject_id==b.subject_id;
+}
+struct TimelineEvent {
+    U64 event_ordinal{},journal_operation{},base_generation{},generation{},at_ms{};
+    Id request_id;
+    Binding origin,acting;
+    TimelineAction action;
+    TimelineState phase,current_state;
+    std::optional<U64> reverses;
+    // Reviewed plan versus durable COMMITTED file effects. Never convert a
+    // prepared/recovery-required/uncertain phase into published byte changes.
+    std::optional<EffectCounts> reviewed,published;
+    bool operator==(const TimelineEvent&)const=default;
+};
+// Ephemeral direct-host cursor. Its weak identity is deliberately NOT a
+// serialized token/authority; a newly opened Engine or changed scope/head
+// requires a fresh page. The projection has no mutable lease or file access.
+struct TimelineCursor {
+    std::weak_ptr<const void> instance;
+    Digest head;
+    U64 after_event{};
+};
+struct TimelinePage {
+    Digest head;
+    U64 scanned_through{},snapshot_events{};
+    std::vector<TimelineEvent> rows;
+    std::optional<TimelineCursor> next;
+};
+constexpr U64 TIMELINE_ROWS=64,TIMELINE_SCAN=256;
+inline bool valid_timeline_event(const TimelineEvent& r,const Binding& scope){
+    if(!r.event_ordinal||!r.journal_operation||!valid(r.request_id)||!valid(r.origin)||!valid(r.acting)||
+        !same_subject(r.origin,scope)||!same_subject(r.acting,scope)||
+        (r.reverses&&(!*r.reverses||*r.reverses==r.journal_operation)))return false;
+    switch(r.action){
+        case TimelineAction::Undo:case TimelineAction::Redo:if(!r.reverses||r.acting!=r.origin)return false;break;
+        case TimelineAction::RecoveryContinue:if(r.phase!=TimelineState::RecoveryAdmitted)return false;break;
+        case TimelineAction::Operation:case TimelineAction::PublishView:case TimelineAction::Checkpoint:
+            if(r.reverses||r.acting!=r.origin)return false;break;
+        default:return false;
+    }
+    if((r.action==TimelineAction::RecoveryContinue)!=(r.phase==TimelineState::RecoveryAdmitted))return false;
+    if(r.current_state==TimelineState::RecoveryAdmitted)return false;
+    if(r.phase==TimelineState::Committed)return r.current_state==r.phase&&r.base_generation<std::numeric_limits<U64>::max()&&
+        r.generation==r.base_generation+1&&!r.reviewed&&r.published&&valid(*r.published);
+    if(r.generation!=r.base_generation||r.published)return false;
+    const bool pending=r.current_state==TimelineState::Prepared||r.current_state==TimelineState::RecoveryRequired||r.current_state==TimelineState::Committed;
+    switch(r.phase){
+        case TimelineState::Prepared:return pending&&r.reviewed&&valid(*r.reviewed)&&r.action!=TimelineAction::Checkpoint;
+        case TimelineState::RecoveryRequired:case TimelineState::RecoveryAdmitted:return pending&&!r.reviewed;
+        case TimelineState::ConversationOnly:return r.current_state==r.phase&&r.action==TimelineAction::Checkpoint&&!r.reviewed;
+        case TimelineState::Conflict:case TimelineState::StorageBlocked:case TimelineState::PrepareFailed:return r.current_state==r.phase&&!r.reviewed;
+        default:return false;
+    }
+}
+inline bool valid_timeline_page(const TimelinePage& p,const Binding& scope,const std::optional<TimelineCursor>& cursor,U64 limit){
+    if(!valid(scope)||!limit||limit>TIMELINE_ROWS||p.rows.size()>limit||
+        !std::any_of(p.head.begin(),p.head.end(),[](auto b){return b!=0;}))return false;
+    auto start=cursor?cursor->after_event:0;
+    if(cursor&&(cursor->instance.expired()||cursor->head!=p.head||!start))return false;
+    if(p.scanned_through<start||p.scanned_through>p.snapshot_events||p.scanned_through-start>TIMELINE_SCAN||
+        (start<p.snapshot_events&&p.scanned_through==start))return false;
+    auto previous=start;
+    for(const auto& row:p.rows){if(row.event_ordinal<=previous||row.event_ordinal>p.scanned_through||!valid_timeline_event(row,scope))return false;previous=row.event_ordinal;}
+    if(p.next.has_value()!=(p.scanned_through<p.snapshot_events))return false;
+    if(p.next){auto instance=p.next->instance.lock();if(!instance||p.next->head!=p.head||p.next->after_event!=p.scanned_through||
+        (cursor&&cursor->instance.lock()!=instance))return false;}
+    return true;
+}
 struct Approval {Binding binding;Id request_id,review_id;Digest exact_review_digest;U64 deadline_tick{};bool allowed=false;};
 using Guard=std::function<bool()>;
 // This port belongs to the authoritative existing Engine. It MUST persist
@@ -177,6 +266,7 @@ struct OperationPort {
     // port performs its own actual owner/transaction fence through publication.
     virtual Receipt apply(const Preview&,const Approval&,const Guard&)=0;
     virtual std::optional<Receipt> inspect(const Binding&,const Id&,const Guard&)=0;
+    virtual TimelinePage timeline(const Binding&,const std::optional<TimelineCursor>&,U64,const Guard&){throw std::runtime_error("operation timeline unavailable");}
     virtual void discard_unpublished(const Preview&)noexcept=0;
 };
 class Bridge;
@@ -229,6 +319,11 @@ public:
         require(!receipt||(receipt->binding.workspace==scope.workspace&&receipt->binding.subject==scope.subject&&
             receipt->binding.subject_id==scope.subject_id&&receipt->request_id==request&&valid_history_receipt(*receipt)),"foreign operation history");
         require(current(),"operation inspection revoked");return receipt;
+    }
+    TimelinePage timeline(const Binding& scope,const std::optional<TimelineCursor>& cursor,U64 limit,const Guard& current){
+        require(valid(scope)&&limit>0&&limit<=TIMELINE_ROWS&&current(),"operation timeline unavailable");
+        auto page=port_.timeline(scope,cursor,limit,current);
+        require(valid_timeline_page(page,scope,cursor,limit)&&current(),"invalid or revoked operation timeline");return page;
     }
 };
 }

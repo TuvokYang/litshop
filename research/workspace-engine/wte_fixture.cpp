@@ -950,6 +950,7 @@ RecoveryOwner recovery_owner(const host::Binding& b){
     require(host::valid(b),"invalid current recovery owner");return {host_hex(b.workspace),b.subject==host::Subject::Study?"study":"chat",host_hex(b.subject_id),host_hex(b.actor),
         b.task?host_hex(*b.task):"",host_hex(b.session),host_hex(b.lease),b.project_revision,b.policy_revision,b.writer_epoch};
 }
+host::Binding host_origin_binding(const HostRequest&);
 class Engine {
     Root live_;
     Root views_;
@@ -960,6 +961,9 @@ class Engine {
     std::map<U64, Operation> originals_;
     std::vector<Event> events_;
     HostIndex host_requests_; // derived from the SAME verified frames
+    std::map<U64,std::string> host_operation_requests_; // derived only; bounded event paging, no second journal
+    std::map<U64,RecoveryOwner> host_recovery_event_owners_; // exact existing durable admission -> event ordinal
+    std::shared_ptr<const void> timeline_instance_=std::make_shared<const unsigned char>(0);
     std::map<std::string,std::vector<host::Change>> host_change_projection_; // immutable prepared delta projection, rebuilt from authority
     std::map<U64,std::map<Path,U64>> host_dependency_revisions_; // derived at original/host reversal terminals; no second log
     U64 generation_ = 0, next_view_ = 0, next_operation_ = 0, next_stage_ = 0;
@@ -974,6 +978,72 @@ class Engine {
     static U64 now_ms() {
         return static_cast<U64>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
+    }
+    void project_host_operation(const HostRequest& h,U64 operation,U64 generation,std::string_view state){
+        project_host(host_requests_,h,operation,generation,state);
+        auto [known,inserted]=host_operation_requests_.emplace(operation,h.request_id);
+        require(inserted||known->second==h.request_id,"host operation request projection differs");
+    }
+    void remember_recovery_event_owner(const RecoveryAdmission& a){
+        require(!events_.empty()&&events_.back().operation==a.operation&&events_.back().actor==a.owner.actor&&
+            events_.back().state=="recovery_admitted"&&host_operation_requests_.at(a.operation)==a.request_id,
+            "host recovery event identity differs");
+        require(host_recovery_event_owners_.emplace(events_.size(),a.owner).second,"duplicate recovery event projection");
+    }
+    host::Digest timeline_head(const host::Binding& current)const{
+        require(journal_&&host::valid(current),"timeline authority unavailable");
+        auto [device,inode]=journal_->storage().identity();auto scope=recovery_owner(current);
+        Wire w;w.str("wte:fixture:timeline-head:v1");w.put(static_cast<U64>(device));w.put(static_cast<U64>(inode));w.put(journal_->size());
+        w.put(generation_);w.put(next_operation_);w.put(events_.size());
+        w.str(scope.workspace);w.str(scope.subject_kind);w.str(scope.subject);w.str(scope.actor);w.str(scope.task);w.str(scope.session);w.str(scope.lease);
+        w.put(scope.project_revision);w.put(scope.policy_revision);w.put(scope.writer_epoch);
+        return host_unhex<32>(sha256_bytes(w.bytes));
+    }
+    static host::TimelineState timeline_state(std::string_view state){
+        if(state=="prepared")return host::TimelineState::Prepared;
+        if(state=="committed")return host::TimelineState::Committed;
+        if(state=="conversation_only")return host::TimelineState::ConversationOnly;
+        if(state=="conflict")return host::TimelineState::Conflict;
+        if(state=="recovery_required")return host::TimelineState::RecoveryRequired;
+        if(state=="storage_blocked")return host::TimelineState::StorageBlocked;
+        if(state=="prepare_failed")return host::TimelineState::PrepareFailed;
+        if(state=="recovery_admitted")return host::TimelineState::RecoveryAdmitted;
+        throw std::runtime_error("unknown host timeline phase");
+    }
+    static host::Binding timeline_recovery_actor(const RecoveryOwner& o){
+        require(o.subject_kind=="study"||o.subject_kind=="chat","invalid recovery timeline scope");
+        host::Binding actor{o.subject_kind=="study"?host::Subject::Study:host::Subject::IndependentChat,
+            host_unhex<16>(o.workspace),host_unhex<16>(o.subject),host_unhex<16>(o.actor),host_unhex<16>(o.session),host_unhex<16>(o.lease),
+            o.task.empty()?std::optional<host::Id>{}:std::optional<host::Id>{host_unhex<16>(o.task)},o.project_revision,o.policy_revision,o.writer_epoch};
+        require(host::valid(actor),"invalid timeline recovery actor");return actor;
+    }
+    host::TimelineEvent timeline_event(U64 ordinal,const Event& event,const HostIndexEntry& row)const{
+        const auto& h=row.request;require(row.operation==event.operation,"foreign timeline operation");
+        auto origin=host_origin_binding(h);auto actor=origin;host::TimelineAction action;
+        auto phase=timeline_state(event.state);auto current=timeline_state(row.state);
+        if(phase==host::TimelineState::RecoveryAdmitted){
+            auto o=host_recovery_event_owners_.find(ordinal);
+            require(event.action=="recover_continue"&&!event.reversal_of&&o!=host_recovery_event_owners_.end()&&
+                event.actor==o->second.actor,"missing verified recovery actor");
+            actor=timeline_recovery_actor(o->second);action=host::TimelineAction::RecoveryContinue;
+        }else{
+            require(event.actor==h.actor&&event.action==host_action(h)&&event.reversal_of.value_or(0)==host_original(h),"host event origin/action changed");
+            if(h.reversal)action=h.reversal->direction=="undo"?host::TimelineAction::Undo:host::TimelineAction::Redo;
+            else if(h.checkpoint)action=host::TimelineAction::Checkpoint;
+            else if(h.view)action=host::TimelineAction::PublishView;
+            else action=host::TimelineAction::Operation;
+        }
+        const auto at=std::chrono::duration_cast<std::chrono::milliseconds>(event.at.time_since_epoch()).count();
+        require(at>=0,"invalid timeline event time");
+        host::TimelineEvent result{ordinal,event.operation,h.base,event.generation,static_cast<U64>(at),host_unhex<16>(h.request_id),
+            origin,actor,action,phase,current,h.reversal?std::optional<U64>{h.reversal->original_operation}:std::nullopt,{},{}};
+        if(phase==host::TimelineState::Prepared||phase==host::TimelineState::Committed){
+            auto values=host_change_projection_.find(h.request_id);
+            require(values!=host_change_projection_.end(),"missing replayed host change projection");
+            auto counts=host::effect_counts(values->second);
+            if(phase==host::TimelineState::Prepared)result.reviewed=counts;else result.published=counts;
+        }
+        require(host::valid_timeline_event(result,origin),"invalid authoritative timeline row");return result;
     }
     void memory_event(U64 id,U64 generation,std::string_view actor,std::string_view action,
                       std::string_view state,std::optional<U64> reversal,U64 at,std::optional<U64> merged_from=std::nullopt,
@@ -1204,7 +1274,7 @@ class Engine {
             if(native)put_native(w,*native);
             try { journal_->append(with_host(std::move(w),host)); } catch(...) { recovery_required_=true;throw; }
         }
-        if(host)project_host(host_requests_,*host,id,generation_,state);
+        if(host)project_host_operation(*host,id,generation_,state);
         memory_event(id,generation_,actor,action,state,reversal_of,at,std::nullopt,std::move(native));
     }
     bool validate(const std::vector<Delta>& changes,const std::map<Path,AdoptedBefore>& adopted={}) const {
@@ -1258,7 +1328,7 @@ class Engine {
             }
             auto frame=with_host(std::move(w),p.host);p.prepared_digest=sha256_bytes(frame.bytes);journal_->append(std::move(frame));
         }
-        if(p.host){project_host(host_requests_,*p.host,p.operation,p.base,"prepared");remember_host_changes(p);}
+        if(p.host){project_host_operation(*p.host,p.operation,p.base,"prepared");remember_host_changes(p);}
         memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
     }
     static std::vector<Delta> deltas(const Publication& p) {
@@ -1426,7 +1496,7 @@ class Engine {
             ensure_fault(Fault::AfterCommit);
             for(const auto& [path,head]:post) heads_[path]=head;
             ++generation_; advance_original(p);remember_host_dependency_terminal(p);
-            if(p.host)project_host(host_requests_,*p.host,p.operation,generation_,"committed");
+            if(p.host)project_host_operation(*p.host,p.operation,generation_,"committed");
             memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at,original_base_of(p),p.native);
             if(journal_)committed_stage_receipts_.insert(committed_stage_receipts_.end(),terminal_staging.begin(),terminal_staging.end());
             clean_committed_staging(terminal_staging);
@@ -1602,7 +1672,7 @@ class Engine {
                     !host->checkpoint&&host->review_digest==host_review_digest(*host,deltas(p),p.adopted),"host prepared review mismatch");
                     if(host->reversal){auto expected=host_reversal_changes(*host,false);require(p.adopted.empty()&&expected.size()==p.receipts.size(),"host reversal replay shape");
                         for(std::size_t i=0;i<expected.size();++i){const auto& d=p.receipts[i].delta;require(d.path==expected[i].path&&d.before==expected[i].before&&d.after==expected[i].after,"host reversal replay delta mismatch");}}
-                    project_host(host_requests_,*host,p.operation,p.base,"prepared");remember_host_changes(p);}
+                    project_host_operation(*host,p.operation,p.base,"prepared");remember_host_changes(p);}
                 next_operation_=p.operation;
                 memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
                 prepared_=std::move(p);
@@ -1622,7 +1692,7 @@ class Engine {
                     heads_[path]={after,st,generation};
                 }
                 generation_=generation;advance_original(p);remember_host_dependency_terminal(p);
-                if(host)project_host(host_requests_,*host,id,generation_,"committed");
+                if(host)project_host_operation(*host,id,generation_,"committed");
                 if(record==Record::CommittedWithStaging){
                     auto n=w.get();std::set<Path> stages;
                     auto deletes=std::count_if(p.receipts.begin(),p.receipts.end(),[](const PathReceipt& r){return !r.delta.after;});
@@ -1639,7 +1709,7 @@ class Engine {
                 prepared_.reset();
             } else if(record==Record::RecoveryAdmission) {
                 require(!host&&prepared_,"orphan owner recovery admission");auto a=get_recovery(w);auto at=w.get();
-                verify_recovery(a,*prepared_,prefix_before);memory_event(a.operation,a.base,a.owner.actor,"recover_continue","recovery_admitted",std::nullopt,at);recovery_admissions_.push_back(std::move(a));
+                verify_recovery(a,*prepared_,prefix_before);memory_event(a.operation,a.base,a.owner.actor,"recover_continue","recovery_admitted",std::nullopt,at);remember_recovery_event_owner(a);recovery_admissions_.push_back(std::move(a));
             } else if(record==Record::SimpleEvent||record==Record::NativeCheckpoint) {
                 auto id=w.get(),generation=w.get();auto actor=w.str(),action=w.str(),state=w.str();
                 auto reversal=get_id(w);auto at=w.get();
@@ -1655,7 +1725,7 @@ class Engine {
                 if(prepared_&&id==prepared_->operation)require(host==prepared_->host,"pending host recovery event mismatch");
                 if(host){host_scope(*host);require(!native&&reversal.value_or(0)==host_original(*host)&&actor==host->actor&&action==host_action(*host),"host event mismatch");
                     if(host->checkpoint)require((state=="conversation_only"||(host->no_effect&&state=="conflict"))&&host->review_digest==host_review_digest(*host,{},{}),"host checkpoint digest mismatch");
-                    project_host(host_requests_,*host,id,generation_,state);}
+                    project_host_operation(*host,id,generation_,state);}
                 memory_event(id,generation,actor,action,state,reversal,at,std::nullopt,std::move(native));
             } else throw std::runtime_error("unknown journal record");
             w.end();
@@ -1764,7 +1834,7 @@ public:
         // fresh owner review, and only the original receipt can become terminal.
         try{
             Wire w;w.put(static_cast<U64>(Record::RecoveryAdmission));put_recovery(w,a);auto at=now_ms();w.put(at);journal_->append(std::move(w));
-            recovery_admissions_.push_back(a);memory_event(a.operation,a.base,a.owner.actor,"recover_continue","recovery_admitted",std::nullopt,at);
+            recovery_admissions_.push_back(a);memory_event(a.operation,a.base,a.owner.actor,"recover_continue","recovery_admitted",std::nullopt,at);remember_recovery_event_owner(a);
             auto done=finish_prepared(authorized,&a);auto row=host_requests_.at(a.request_id);
             return {done?host::Outcome::Committed:host::Outcome::RecoveryRequired,std::move(row)};
         }catch(...){recovery_required_=true;return {host::Outcome::TransportUnknown,{}};}
@@ -2118,6 +2188,31 @@ public:
         if(!host_requests_.empty()){const auto& origin=host_requests_.begin()->second.request;require(origin.workspace==workspace&&origin.subject_kind==kind&&origin.subject==subject,"foreign host inspection scope");}
         auto found=host_requests_.find(std::string(request));if(found==host_requests_.end())return {};
         const auto& h=found->second.request;require(h.workspace==workspace&&h.subject_kind==kind&&h.subject==subject&&guard(),"foreign host inspection scope");return found->second;
+    }
+    host::TimelinePage fixture_host_timeline(const host::Binding& current,const std::optional<host::TimelineCursor>& cursor,U64 limit,const host::Guard& guard)const{
+        require(journal_&&journal_->unchanged()&&host::valid(current)&&limit>0&&limit<=host::TIMELINE_ROWS&&guard(),"host timeline unavailable");
+        if(!host_requests_.empty())require(host::same_subject(host_origin_binding(host_requests_.begin()->second.request),current),"foreign host timeline scope");
+        auto head=timeline_head(current);
+        U64 total=host_requests_.empty()?0:static_cast<U64>(events_.size()),after=0;
+        if(cursor){
+            require(cursor->instance.lock()==timeline_instance_&&cursor->head==head&&cursor->after_event>0&&cursor->after_event<total,
+                "expired or foreign host timeline cursor");after=cursor->after_event;
+        }
+        host::TimelinePage page{head,after,total,{},{}};
+        page.rows.reserve(static_cast<std::size_t>(limit));
+        // The existing replay vector is indexed directly; a separate
+        // in-memory operation mapping is populated by those exact frames.
+        // No per-page full journal/host index scan or unbounded path load.
+        while(page.scanned_through<total&&page.scanned_through-after<host::TIMELINE_SCAN&&page.rows.size()<limit){
+            const auto ordinal=++page.scanned_through;const auto& e=events_.at(static_cast<std::size_t>(ordinal-1));
+            auto origin=host_operation_requests_.find(e.operation);
+            if(origin==host_operation_requests_.end())continue; // unbound/legacy fixture events are not an authorized host row
+            const auto& row=host_requests_.at(origin->second);
+            page.rows.push_back(timeline_event(ordinal,e,row));
+        }
+        if(page.scanned_through<total)page.next=host::TimelineCursor{timeline_instance_,head,page.scanned_through};
+        require(guard()&&journal_->unchanged()&&timeline_head(current)==head&&host::valid_timeline_page(page,current,cursor,limit),"host timeline changed or revoked");
+        return page;
     }
     std::vector<Delta> fixture_host_committed_changes(const HostIndexEntry& inspected,const std::function<bool()>& guard)const{
         const auto& h=inspected.request;auto actual=fixture_inspect_host(h.workspace,h.subject_kind,h.subject,h.request_id,guard);
@@ -3712,6 +3807,7 @@ void sqlite_host_owner_recovery_case(bool interrupted){
         std::cout<<"PASS reopened original one operation/receipt and separate owner-admission evidence in same journal; no producer rerun, no unrelated output changes\n";
     }
 }
+#include "wte_host_timeline_test.inc"
 HostRequest fixture_host_reverse_request(char key,U64 base,const HostIndexEntry& original,std::string direction){
     auto h=fixture_host_request(key,base);h.actor=std::string(32,'7');h.task=std::string(32,'8');h.session=std::string(32,'9');
     h.reversal=HostReversal{original.request.request_id,std::move(direction),original.operation};return h;
@@ -4415,6 +4511,13 @@ int main(int argc, char** argv) {
             std::cerr<<"SQLite journal not compiled\n";return 2;
 #endif
         }
+        if(argc==2 && std::string_view(argv[1])=="--host-timeline-sqlite") {
+#ifdef WTE_WITH_SQLITE
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_timeline_case();sqlite_host_timeline_recovery_case();return 0;
+#else
+            std::cerr<<"SQLite journal not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--host-owner-recovery-sqlite") {
 #ifdef WTE_WITH_SQLITE
             std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_owner_recovery_case(false);sqlite_host_owner_recovery_case(true);return 0;
@@ -4481,7 +4584,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--typed-host-driver-sqlite|--host-no-effect-sqlite|--host-owner-recovery-sqlite|--typed-view-bridge-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--typed-host-driver-sqlite|--host-no-effect-sqlite|--host-owner-recovery-sqlite|--host-timeline-sqlite|--typed-view-bridge-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;
