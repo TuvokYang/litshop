@@ -6,7 +6,7 @@ use crate::{application_response::Result as Reply,server::NativeWebviewRead,*};
 use anyhow::Result;
 use serde_json::{json,Map,Value};
 use std::{collections::BTreeMap,path::Path,sync::{Arc,atomic::{AtomicBool,Ordering}}};
-use crate::server::NativeWebviewPhysicalRoots;
+use crate::{server::NativeWebviewPhysicalRoots,native_webview_read::NativeIndexCursor};
 use uuid::Uuid;
 
 const RESULT_LIMIT:u32=12;
@@ -94,12 +94,12 @@ impl AdmittedNativeLibrarySelection{
 pub struct NativeWebviewLibrary{
     scope:Uuid,locale:NativeWebviewLocale,view_revision:u64,
     issued:BTreeMap<String,ItemSummary>,sealed_listing:bool,
-    cursor:Option<(String,SealedResultCursor)>,
+    cursor:Option<(String,SealedResultCursor)>,index_cursor:Option<NativeIndexCursor<ItemCursor>>,
     selection_receipts:bool,selection_live:Option<Arc<AtomicBool>>,pending_selection:Option<NativeLibrarySelectionReceipt>,
 }
 impl NativeWebviewLibrary{
     pub fn new(scope:&ReadScope,locale:NativeWebviewLocale)->Self{
-        Self{scope:scope.native_webview_epoch(),locale,view_revision:0,issued:BTreeMap::new(),sealed_listing:false,cursor:None,
+        Self{scope:scope.native_webview_epoch(),locale,view_revision:0,issued:BTreeMap::new(),sealed_listing:false,cursor:None,index_cursor:None,
             selection_receipts:false,selection_live:None,pending_selection:None}
     }
     fn check(&mut self,scope:&ReadScope,current:&dyn Fn()->bool)->Result<()>{
@@ -121,7 +121,7 @@ impl NativeWebviewLibrary{
     }
     fn clear_state(&mut self){
         self.revoke_selection();
-        self.issued.clear();self.cursor=None;self.sealed_listing=false;
+        self.issued.clear();self.cursor=None;self.index_cursor=None;self.sealed_listing=false;
     }
     /// Clears only this host's issued selection/cursor, not the library or
     /// domain records. The next successful snapshot still advances revision.
@@ -136,6 +136,10 @@ impl NativeWebviewLibrary{
         self.revoke_selection();
         match (route,body){
             ("library",None)=>self.list(scope,current),
+            ("library/page",Some(body))=>{
+                let b=exact(body,&["token"])?;
+                self.index_page(scope,Some(b["token"].as_str().ok_or_else(invalid)?),current)
+            },
             ("library/results",None)=>self.results(scope,current),
             ("library/results/page",Some(body))=>{
                 let b=exact(body,&["token"])?;
@@ -149,16 +153,29 @@ impl NativeWebviewLibrary{
         }
     }
     pub fn list(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Value>{
-        self.check(scope,current)?;self.clear_state();
-        let reply=scope.dispatch_native_webview_read(NativeWebviewRead::ListLibrary(ListItems{after:None,limit:MAX_PAGE})).map_err(|_|unavailable())?;
+        self.index_page(scope,None,current)
+    }
+    fn index_page(&mut self,scope:&mut ReadScope,token:Option<&str>,current:&dyn Fn()->bool)->Result<Value>{
+        self.check(scope,current)?;
+        let after=match token{
+            None=>None,
+            Some(s) if id(s)&&!self.sealed_listing=>Some(NativeIndexCursor::consume(&mut self.index_cursor,s).ok_or_else(stale)?),
+            Some(s) if !id(s)=>return Err(invalid()),
+            _=>return Err(stale()),
+        };
+        self.clear_state();
+        let reply=scope.dispatch_native_webview_read(NativeWebviewRead::ListLibrary(ListItems{after:after.clone(),limit:MAX_PAGE})).map_err(|_|if token.is_some(){stale()}else{unavailable()})?;
         let Reply::ItemPage(page)=reply else{return Err(unavailable())};
-        if page.items.len()>MAX_PAGE as usize||page.next.as_ref().is_some_and(|next|!page.items.last().is_some_and(|last|next.id==last.id&&next.title==last.title)){
+        if page.items.len()>MAX_PAGE as usize||page.next.as_ref().is_some_and(|next|page.items.len()!=MAX_PAGE as usize||!page.items.last().is_some_and(|last|next.id==last.id&&next.title==last.title)||after.as_ref()==Some(next)){
             return Err(unavailable())
         }
         let (issued,items)=issued_rows(page.items,false)?;
-        let result=bounded(json!({"items":items,"hasMore":page.next.is_some()}),MAX_JSON)?;
+        let next=page.next.map(NativeIndexCursor::new);
+        let mut result=json!({"items":items,"hasMore":next.is_some()});
+        if let Some(cursor)=&next{result["nextToken"]=json!(cursor.token());}
+        let result=bounded(result,MAX_JSON)?;
         self.check(scope,current)?;
-        self.issued=issued;
+        self.issued=issued;self.index_cursor=next;
         Ok(result)
     }
     pub fn results(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Value>{

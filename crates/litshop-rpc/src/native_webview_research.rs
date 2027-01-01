@@ -189,10 +189,10 @@ struct IssuedHandoffs{scope:ResearchProgressScope,participant:String,rows:BTreeM
 /// Construct one per native serial desktop owner. Never transfer a retained
 /// read view or cursor to another ReadScope, even with the same root bytes.
 pub struct NativeWebviewResearch{
-    epoch:Uuid, projects:BTreeMap<String,ResearchSummary>, held:Option<Held>, session:Option<String>, journal:Option<EventCheckpoint>, handoffs:Option<IssuedHandoffs>,
+    epoch:Uuid, projects:BTreeMap<String,ResearchSummary>, index_cursor:Option<crate::native_webview_read::NativeIndexCursor<String>>, held:Option<Held>, session:Option<String>, journal:Option<EventCheckpoint>, handoffs:Option<IssuedHandoffs>,
 }
 impl NativeWebviewResearch{
-    pub fn new(scope:&ReadScope)->Self{Self{epoch:scope.native_webview_epoch(),projects:BTreeMap::new(),held:None,session:None,journal:None,handoffs:None}}
+    pub fn new(scope:&ReadScope)->Self{Self{epoch:scope.native_webview_epoch(),projects:BTreeMap::new(),index_cursor:None,held:None,session:None,journal:None,handoffs:None}}
     /// Exact retained typed selected actor, freshly checked against the
     /// actual held progress view. Only actor-bound successful dispatches
     /// can call this port; the project board/card index alone is not an actor.
@@ -200,12 +200,12 @@ impl NativeWebviewResearch{
         use crate::native_webview_read::NativeWebviewTaskSelection as S;
         let Some(h)=self.held.as_ref()else{return Ok(None)};
         let actor=match route{
-            "research/task"|"research/task-history"=>{
+            "research/task"|"research/task-history"|"research/handoffs"|"research/handoff-detail" if h.selected.is_some()=>{
                 let Some(id)=h.selected.as_deref()else{return Ok(None)};
                 let row=h.tasks.iter().find(|t|t.id==id).ok_or_else(stale)?;
                 (Some((row.id.clone(),row.revision)),None)
             },
-            "research/coordinator"|"research/coordinator-history"|"research/events" if h.selected.is_none()=>{
+            "research/coordinator"|"research/coordinator-history"|"research/events"|"research/handoffs"|"research/handoff-detail" if h.selected.is_none()=>{
                 let Some(main)=h.main.as_ref()else{return Ok(None)};
                 (None,Some((main.conversation_id.clone(),main.revision)))
             },
@@ -234,16 +234,33 @@ impl NativeWebviewResearch{
         self.session=None;Ok(())
     }
     pub fn clear(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Value>{
-        self.projects.clear();self.journal=None;self.release(scope,current)?;Ok(json!({"ok":true}))
+        self.projects.clear();self.index_cursor=None;self.journal=None;self.release(scope,current)?;Ok(json!({"ok":true}))
     }
-    fn index(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool)->Result<Value>{
-        self.projects.clear();let c=self.cap(scope,current)?;
-        if !c.research_read{return Ok(json!({"projects":[],"hasMore":false}))}
-        let Reply::ResearchPage(page)=rpc(scope,current,self.epoch,Op::ListResearch(ListResearch{after:None,limit:MAX_PAGE}))?else{return Err(unavailable())};
-        let mut projects=BTreeMap::new();let mut rows=Vec::new();
-        ensure!(page.projects.len()<=MAX_PAGE as usize,"Research index limit");
-        for p in page.projects{ensure!(id(&p.id)&&p.generation>0&&text(&p.name,4096)&&!projects.contains_key(&p.id),"Invalid project index");rows.push(json!({"id":p.id,"name":p.name,"generation":p.generation.to_string()}));projects.insert(p.id.clone(),p);}
-        let out=output(json!({"projects":rows,"hasMore":page.next.is_some()}))?;self.projects=projects;Ok(out)
+    fn index(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,token:Option<&str>)->Result<Value>{
+        use crate::native_webview_read::NativeIndexCursor;
+        let after=match token{
+            None=>None,
+            Some(s) if id(s)=>Some(NativeIndexCursor::consume(&mut self.index_cursor,s).ok_or_else(stale)?),
+            _=>return Err(invalid()),
+        };
+        // A genuine page transition retires the old issued rows and held
+        // view. No old page task or project survives as selectable authority.
+        self.projects.clear();self.index_cursor=None;self.journal=None;self.release(scope,current)?;
+        let c=self.cap(scope,current)?;
+        if !c.research_read{return if token.is_none(){Ok(json!({"projects":[],"hasMore":false}))}else{Err(unavailable())}}
+        let Reply::ResearchPage(page)=rpc(scope,current,self.epoch,Op::ListResearch(ListResearch{after:after.clone().map(|value|OptionalString{value}),limit:MAX_PAGE}))?else{return Err(unavailable())};
+        let mut projects=BTreeMap::new();let mut rows=Vec::new();let mut last=after;
+        ensure!(page.projects.len()<=MAX_PAGE as usize&&page.next.as_ref().is_none_or(|n|page.projects.len()==MAX_PAGE as usize&&page.projects.last().is_some_and(|p|p.id==n.value)),"Research index limit or cursor changed");
+        for p in page.projects{
+            ensure!(id(&p.id)&&p.generation>0&&text(&p.name,4096)&&!projects.contains_key(&p.id)&&last.as_ref().is_none_or(|v|v<&p.id),"Invalid project index");
+            last=Some(p.id.clone());rows.push(json!({"id":p.id,"name":p.name,"generation":p.generation.to_string()}));projects.insert(p.id.clone(),p);
+        }
+        let next=page.next.map(|n|NativeIndexCursor::new(n.value));
+        let mut value=json!({"projects":rows,"hasMore":next.is_some()});
+        if let Some(cursor)=&next{value["nextToken"]=json!(cursor.token());}
+        let out=output(value)?;
+        if !current(){return Err(stale())}
+        self.projects=projects;self.index_cursor=next;Ok(out)
     }
     fn select(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,body:Option<&Value>)->Result<Value>{
         let m=object(body,&["projectId","generation"],&[])?;let project=identifier(m,"projectId")?;let generation=decimal(m,"generation",false)?;
@@ -283,7 +300,8 @@ impl NativeWebviewResearch{
     pub fn dispatch(&mut self,scope:&mut ReadScope,current:&dyn Fn()->bool,route:&str,body:Option<&Value>)->Result<Value>{
         if scope.native_webview_epoch()!=self.epoch||!current(){return Err(stale())}
         let value=match route{
-            "research" if body.is_none()=>self.index(scope,current),
+            "research" if body.is_none()=>self.index(scope,current,None),
+            "research/page"=>{let m=object(body,&["token"],&[])?;self.index(scope,current,Some(string(m,"token")?))},
             "research/select"=>self.select(scope,current,body),
             "research/task"=>self.task(scope,current,body),
             "research/task-details"=>self.task_detail(scope,current,body),
@@ -682,6 +700,14 @@ mod tests{
         assert_eq!(main_selection.public_selection(),json!({"kind":"coordinator","projectId":project,"generation":generation.to_string(),"viewRevision":rev,"conversationId":main_id,"mainRevision":coordinator["main"]["revision"]}));
         assert!(matches!(main_selection.target(),NativeWebviewTaskSelection::Coordinator{root:project_root,..} if project_root==&root.join("studies").join(project)));
         let admitted=main_selection.claim(&root.join("library"),&current)?;
+        // The actual exact participant handoff read can be the last read of
+        // explicit native selection, including a genuine empty handoff list.
+        let mut handoff=q.clone();merge(&mut handoff,json!({"participantId":main_id,"participantKind":"coordinator"}));
+        dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/handoffs",Some(&serde_json::to_vec(&handoff)?))?;
+        assert!(admitted.verify_current(&root.join("library")).is_err());
+        let fresh=dispatcher.take_task_selection(&current).context("Exact Coordinator handoff refresh")?;
+        assert_eq!(fresh.public_selection(),admitted.public_selection());
+        let admitted=fresh.claim(&root.join("library"),&current)?;
         let task=children[0]["id"].as_str().context("Actual task")?;
         dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/task",Some(&serde_json::to_vec(&json!({"projectId":project,"taskId":task,"revision":rev}))?))?;
         assert!(admitted.verify_current(&root.join("library")).is_err());
@@ -736,6 +762,32 @@ mod tests{
         assert_eq!(projected[0],projected[1],"Same original event yields same host witness");
         let rendered=batch.to_string();for field in ["sessionEpoch","sourceSessionEpoch","permitSequence","callSha256","payloadSha256","graphDigest"]{assert!(!rendered.contains(field));}
         state.clear(&mut scope,&current)?;drop(scope);
+        use crate::native_webview_read::{NativeWebviewReadDispatcher,NativeWebviewMethod};
+        use crate::native_webview_library::NativeWebviewLocale;
+        let mut dispatcher=NativeWebviewReadDispatcher::new(ReadScope::open(&root.join("library"),Some(&root.join("studies")))?
+            .with_reviewed_progress_archive_base(&root.join("config/litshop"))?,NativeWebviewLocale::EnUs);
+        dispatcher.enable_task_selection_receipts(&current)?;
+        dispatcher.dispatch(&current,NativeWebviewMethod::Get,"research",None)?;
+        for (actor,other) in [(src,dst),(dst,src)]{
+            dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/select",Some(&serde_json::to_vec(&select)?))?;
+            dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/task",Some(&serde_json::to_vec(&json!({"projectId":project,"taskId":actor,"revision":rev}))?))?;
+            let selection=dispatcher.take_task_selection(&current).context("Actual selected signal actor")?;
+            let mut wrong=q.clone();merge(&mut wrong,json!({"participantId":other,"participantKind":"task"}));
+            assert!(dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/handoffs",Some(&serde_json::to_vec(&wrong)?)).is_err());
+            assert!(dispatcher.take_task_selection(&current).is_none());
+            assert!(selection.verify_current(&root.join("library")).is_err());
+            let mut valid=q.clone();merge(&mut valid,json!({"participantId":actor,"participantKind":"task"}));
+            dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/handoffs",Some(&serde_json::to_vec(&valid)?))?;
+            let refreshed=dispatcher.take_task_selection(&current).context("Actual same-actor handoff receipt")?;
+            assert_eq!(selection.public_selection(),refreshed.public_selection());
+            merge(&mut valid,json!({"eventId":event}));
+            dispatcher.dispatch(&current,NativeWebviewMethod::Post,"research/handoff-detail",Some(&serde_json::to_vec(&valid)?))?;
+            assert!(refreshed.verify_current(&root.join("library")).is_err());
+            let detail=dispatcher.take_task_selection(&current).context("Actual same-actor handoff detail receipt")?;
+            assert_eq!(detail.public_selection(),selection.public_selection());
+            assert_eq!(detail.public_selection()["taskId"],actor);
+        }
+        dispatcher.retire();drop(dispatcher);
         let (_,after_receipt,after)=retained_fixture("LITSHOP_NATIVE_GRAPH_SIGNAL_FIXTURE_ROOT","litshop-graph-signal-fixture-native")?;
         assert_eq!(receipt,after_receipt);assert_eq!(before,after);Ok(())
     }

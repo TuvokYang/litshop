@@ -280,3 +280,84 @@ and task and rechecks original file hashes. Select
 retained fixture command above. These tests are source-only pending the
 coordinated locked check; no physical native send or production owner
 permission is enabled by this read-side feature.
+
+Actual selected-actor receipt acceptance: final feature source
+`3456b84f57e1855450cb21cf9c27454d0dc0f565` normally merged at
+`ae60893e471e7159231986a65442ff342dfa12aa` / tree
+`69548a7efe921c80ccfe4e0837eb7c384e100e29`. All six affected Rust
+files match that feature source. Locked RPC compilation took 37.66s;
+`native_webview_dispatch_task_receipt` passed **2/2** in 0.19s on
+real scheduler/project and SQLite records (default opt-in off, exact
+receipt/revocation, no fake Coordinator, same-actor refresh, physical
+catalog replacement denial). The same binary ran the separately ignored
+`actual_native_webview_research_retained_five_child_dag_and_archives`
+against the genuine previously reaped five-child fixture: **1/1** in
+0.49s, including actual Coordinator and task receipt retirement plus
+unchanged archive/journal hashes. This verifies the read-side lane,
+not physical native navigation, live Agent send, or Windows runtime.
+
+### Ordinary literature/project list continuation and exact actor refresh
+
+The original native ordinary list exposed only the first `MAX_PAGE=64`
+rows despite reporting that more rows existed. The same reviewed domain
+read ports now issue one opaque, expiring native token for each actual
+ordinary index continuation. Exact GET `library` and GET `research`
+return existing `items` or `projects`, `hasMore`, and optional
+`nextToken`. POST `library/page` or `research/page` accepts only the
+exact flat `{ "token": "<issued UUID>" }` body, returns the corresponding
+same DTO. `libraryPagination:true` and `researchPagination:true` are
+true-only actual native capabilities (research only when its reviewed
+progress scope is available). Browser-preview legacy routes remain
+unchanged until actual host/renderer integration.
+
+Each successful page replaces the previous issued row set (maximum 64)
+and consumes its private native actual cursor before I/O. A research
+index navigation also releases the former held progress view and event
+cursor. No previous page item/project identity is selectable unless
+reissued; any old reader/task receipt is revoked before the new read.
+Wrong view/root/token, replay, clear, missing scope and 300-second expiry
+fail closed. The initial GET restarts the index. This is bounded keyset
+pagination over current persistent storage, not a frozen global snapshot:
+concurrent real library edits can alter subsequent list membership; exact
+item revision/project generation is still independently checked on select.
+The ordinary cursor is distinct from the existing sealed-result and chat
+continuation lanes. The eventual native UI must load the next page from
+its existing list control and release/replace old selection, not append
+old issued-but-now-unselectable rows or invent a cursor from an ID.
+
+For the actual task selection lane, successful `research/handoffs` and
+`research/handoff-detail` now also permit a fresh same-actor read receipt
+only when the real typed selected participant is exactly the held task or
+Coordinator. This allows existing explicit native selection to finish
+reading real history/handoffs before handing the one final exact receipt
+to the physical owner, without additional automatic navigation or making
+up authority. A failed/mismatched participant read retires the old receipt
+and issues none. Native TaskSelect still needs actual physical owner
+admission and bounded async navigation settlement before resuming polling.
+
+Source acceptance tests: `native_webview_dispatch_index` verifies actual
+66 persisted literature and 66 actual research projects across 64+2 pages,
+all exact ID/revision/generation sets, selection beyond the former cutoff,
+previous-page selection denial, separate scopes/types, clear/replay and
+expiry. The existing retained actual DAG and graph-signal fixture tests
+now exercise Coordinator and both actual source/target participant refresh,
+reject mismatches, and keep original archive hashes unchanged. These
+follow-up tests require coordinated actual RPC execution; physical native
+list display and task navigation are separately integrated/tested by the
+host and canonical renderer owners. No production send or write route is
+added.
+
+Actual ordinary pagination and handoff refresh acceptance: exact feature
+source `0a7ac247d281a4f6ef6574b17559f23eafc96d06` matched all three
+changed Rust files in normal integrated root
+`41a5d419a49be6a88a029b0a3e01e58bfa8f6a2e` / tree
+`e12d3c8c1b00552b06e53dabee270c81b6ef0402`. Locked RPC compile took
+39.28s, full RPC unit suite **42 passed, 0 failed, 3 ignored** in
+19.78s, including both actual 66+66 ordinary index pagination and
+one-use/expiry tests. Separately executed two previously ignored actual
+retained controlled ACP fixtures with the same binary: five-role DAG
+**1/1** (0.46s), real graph signal and both source/target handoffs
+**1/1** (0.38s), including same-actor refresh, wrong-participant denial,
+prior receipt retirement and unchanged archive/journal hashes. These
+verify the native read-side continued lists and exact participant receipt
+contract, not physical GUI pagination, navigation or live send.

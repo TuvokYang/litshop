@@ -50,6 +50,26 @@ pub const fn chrome(key: u32, dark: bool) -> u32 {
         _ => key,
     }
 }
+/// Exact existing workbench chrome, not a global remapping of legacy
+/// colors also used by native-only controls. Light values are unchanged.
+/// The canonical WebView's dark header and selected destination use its
+/// sidebar/selected semantic tokens, while selected glyphs must remain ink.
+pub const fn workbench_header(dark:bool)->u32{
+    if dark{chrome(0xf0f0f0,true)}else{0xe9e9e9}
+}
+pub const fn workbench_nav_active(dark:bool)->u32{
+    if dark{chrome(0xd8d8d8,true)}else{0xe3e3e3}
+}
+/// Return a chrome *key* for the existing SVG/text color mapping. Preserve
+/// already-approved light selected ink; dark selected ink uses the same
+/// semantic key as ordinary readable text, never near-black literal ink.
+pub const fn workbench_nav_ink_key(selected:bool,dark:bool)->u32{
+    if selected{if dark{0x303038}else{0x202020}}else{0x707070}
+}
+pub const fn workbench_nav_hover(selected:bool,dark:bool)->u32{
+    if selected&&dark{workbench_nav_active(true)}else{chrome(0xe9e9e9,dark)}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +106,34 @@ mod tests {
             assert_eq!(chrome(key,false),css_rgb(light,name),"light {name}");
             assert_eq!(chrome(key,true),css_rgb(dark,name),"dark {name}");
         }
+    }
+    #[test]
+    fn native_takeover_header_and_selected_nav_match_canonical_dark_tokens(){
+        let browser=include_str!("../../../ui/webview/static/browser.css");
+        let gallery=include_str!("../../../ui/webview/static/gallery.css");
+        let dark=gallery.split_once(":root[data-theme=dark]{").unwrap().1.split_once('}').unwrap().0;
+        // Canonical approved light geometry/colors stay exactly as before.
+        assert!(browser.contains(".browser-header{height:34px;flex:none;background:#E9E9E9"));
+        assert!(browser.contains(".browser-nav .browser-nav-item.active{background:#E3E3E3}"));
+        assert_eq!(workbench_header(false),0xe9e9e9);
+        assert_eq!(workbench_nav_active(false),0xe3e3e3);
+        assert_eq!(workbench_nav_ink_key(true,false),0x202020);
+        assert_eq!(workbench_nav_hover(true,false),0xe9e9e9);
+        assert!(browser.contains(":root[data-theme=dark] .browser-header,:root[data-theme=dark] .browser-shell[data-mode=research] .browser-sidebar{background:var(--sidebar)"));
+        assert!(browser.contains(":root[data-theme=dark] .browser-nav .browser-nav-item.active,:root[data-theme=dark] .browser-project-row.selected,:root[data-theme=dark] .browser-tree-row.selected{background:var(--selected)}"));
+        assert_eq!(workbench_header(true),css_rgb(dark,"sidebar"));
+        assert_eq!(workbench_nav_active(true),css_rgb(dark,"selected"));
+        assert_eq!(workbench_nav_hover(true,true),css_rgb(dark,"selected"));
+        let old_ink=luminance(chrome(0x202020,true));
+        let new_ink=luminance(chrome(workbench_nav_ink_key(true,true),true));
+        let active=luminance(workbench_nav_active(true));
+        assert_eq!(chrome(workbench_nav_ink_key(true,true),true),css_rgb(dark,"ink"));
+        assert!((old_ink.max(active)+0.05)/(old_ink.min(active)+0.05)<2.0);
+        assert!((new_ink.max(active)+0.05)/(new_ink.min(active)+0.05)>=4.5);
+        // No new colors are assigned to native document pixels or old
+        // unrelated controls; existing palette alias remains intact.
+        assert_eq!(chrome(0xe9e9e9,true),0x303338);
+        assert_eq!(PAPER,0xffffff);
     }
     #[test]
     fn shell_and_statuses_remain_readable() {

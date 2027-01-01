@@ -92,10 +92,57 @@ export class NativeAgentSettingsOwnerController{
 export function mountNativeAgentSettingsOwner(root:HTMLElement,port:NativeAgentSettingsOwnerPort){
  if(!root.hasAttribute('data-litshop-native-settings-owner'))throw Error('Explicit native settings root required');
  let controller:NativeAgentSettingsOwnerController|undefined;
- const view=new AgentSettingsView(root,{send:intent=>{controller?.request(intent)}},true);
+ const view=new AgentSettingsView(root,{send:intent=>{controller?.request(intent)}},true,true);
  try{
   controller=new NativeAgentSettingsOwnerController(port,{update:s=>view.update(s),clear:()=>view.clear()});
   controller.read();
-  return {view,dispose:()=>controller?.dispose(),refresh:()=>controller?.read()};
- }catch(error){controller?.dispose();view.clear();throw error;}
+  return {view,dispose:()=>{controller?.dispose();view.dispose()},refresh:()=>controller?.read()};
+ }catch(error){controller?.dispose();view.dispose();throw error;}
+}
+
+/** Closed actual device-global read-only lane. A physical native owner must
+ * supply the bound GET adapter; this component never discovers a URL,
+ * opens an editor, sends a SettingsIntent or exposes settings write flags. */
+export interface NativeAgentSettingsReadOnlyPort{
+ read(signal:AbortSignal):Promise<unknown>;
+}
+export function decodeNativeAgentSettingsReadOnlySnapshot(raw:unknown):SettingsSnapshot|undefined{
+ const next=decodeNativeAgentSettingsOwnerSnapshot(raw);
+ return next&&Object.values(next.capabilities).every(value=>value===false)?next:undefined;
+}
+export class NativeAgentSettingsReadOnlyController{
+ private current?:AbortController;
+ private last=0;
+ private disposed=false;
+ constructor(private readonly port:NativeAgentSettingsReadOnlyPort,private readonly sink:SettingsSink){}
+ async read():Promise<boolean>{
+  if(this.disposed)return false;
+  this.current?.abort();const current=new AbortController();this.current=current;this.sink.clear();
+  const live=()=>!this.disposed&&this.current===current&&!current.signal.aborted;
+  try{
+   const raw=await this.port.read(current.signal);
+   if(!live())return false;
+   const next=decodeNativeAgentSettingsReadOnlySnapshot(raw);
+   if(!next||next.revision<=this.last){this.sink.clear();return false;}
+   if(!this.sink.update(next)){this.sink.clear();return false;}
+   this.last=next.revision;return true;
+  }catch{if(live())this.sink.clear();return false;}
+  finally{if(this.current===current)this.current=undefined;}
+ }
+ dispose(){
+  if(this.disposed)return;
+  this.disposed=true;this.current?.abort();this.current=undefined;this.sink.clear();
+ }
+}
+/** Mount the existing canonical modal content only after the caller proves
+ * the actual native private main document and its read capability. No
+ * second DOM/CSS layout, default preview activation or fake settings. */
+export function mountNativeAgentSettingsReadOnly(root:HTMLElement,port:NativeAgentSettingsReadOnlyPort){
+ const doc=root.ownerDocument,win=doc.defaultView;
+ if(!root.hasAttribute('data-litshop-native-settings-owner')||doc.URL!=='https://litshop.localhost/browser.html'||!win||win.top!==win)
+  throw Error('Actual native settings owner required');
+ const view=new AgentSettingsView(root,undefined,true);
+ const controller=new NativeAgentSettingsReadOnlyController(port,{update:s=>view.update(s),clear:()=>view.clear()});
+ const ready=controller.read();
+ return {view,ready,refresh:()=>controller.read(),dispose:()=>{controller.dispose();view.dispose()}};
 }
