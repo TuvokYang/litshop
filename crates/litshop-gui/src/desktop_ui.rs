@@ -546,19 +546,17 @@ fn small_badge(icon: &'static str, text: impl Into<SharedString>) -> Div {
 }
 
 impl Workbench {
-    /// Preserve the existing desktop-only menu/header toggle and the rail's
-    /// actual PDF-vs-publication target. Only closing the visible inspector
-    /// invalidates the reading-history view (including a pending save whose
-    /// history has not opened yet).
-    fn toggle_inspector_visibility(&mut self,active_pdf:bool){
-        if active_pdf{
-            if let Some(r)=self.reader.as_mut(){
-                r.right_open=!r.right_open;r.fit_pending=r.auto_fit;
-                self.reader_assistant.sidebar_visibility_changed(r.right_open);return;
-            }
+    /// Every existing inspector control routes the same visible right slot.
+    /// PDF keeps its own viewer flag; publication/library keep the desktop
+    /// preference. Only an actual hide invalidates the history view and
+    /// pending auto-refresh witness. Reopening never resets the saved width.
+    pub(super) fn toggle_inspector_visibility(&mut self){
+        if let Some(r)=self.reader.as_mut(){
+            r.right_open=!r.right_open;r.fit_pending=r.auto_fit;
+            self.reader_assistant.sidebar_visibility_changed(r.right_open);return;
         }
         self.desktop.inspector_visible=!self.desktop.inspector_visible;
-        if self.reader.is_none(){self.reader_assistant.sidebar_visibility_changed(self.desktop.inspector_visible);}
+        self.reader_assistant.sidebar_visibility_changed(self.desktop.inspector_visible);
     }
     fn desktop_expected(&self) -> Vec<(String, u64)> {
         if let Some(hits) = &self.search_hits {
@@ -713,9 +711,9 @@ impl Workbench {
                                 18=>this.open_literature_search(window,cx),
                                 19=>crate::agent_ui::open_agent_config_owned(this.root.clone(),window,cx),
                                 9=>this.desktop_show_library(cx),
-                                10=>{this.toggle_inspector_visibility(false);Ok(())},
+                                10=>{this.toggle_inspector_visibility();Ok(())},
                                 11=>{this.desktop.extra_columns=!this.desktop.extra_columns;Ok(())},
-                                12=>{this.desktop.reader_sidebar=!this.desktop.reader_sidebar;Ok(())},
+                                12=>{this.toggle_reader_navigation(cx);Ok(())},
                                 22=>{this.show_workspace(crate::WorkbenchMode::Chat,window,cx);Ok(())},
                                 20=>{cx.open_with_system(&this.root);Ok(())},
                                 27=>{if this.library.is_none()&&this.job.is_none(){this.begin_open(None,cx);}Ok(())},
@@ -734,6 +732,7 @@ impl Workbench {
     }
 
     pub fn render_desktop_toolbar(&self, reading: bool, panes: crate::library_split::Widths, cx: &mut Context<Self>) -> Div {
+        let pdf_center=self.pdf_reader_in_center();
         let new_weak = cx.weak_entity();
         let new_menu = Button::new("desktop-new-menu")
             .icon(Icon::empty().path("lit/icons/add.svg"))
@@ -929,22 +928,18 @@ impl Workbench {
                 )),
             )
             .children((panes.right>0.).then(||div().w(px((panes.right+crate::library_split::INSPECTOR_RAIL-108.).max(0.))).flex_shrink_0().h_full().border_l_1().border_color(rgb(ds::LINE))))
-            .children(reading.then(|| {
-                ds::action("desktop-reader-sidebar", "layout", crate::i18n::action("desktop-reader-sidebar"), false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.desktop.reader_sidebar = !this.desktop.reader_sidebar;
-                        cx.notify();
-                    }),
-                )
+            // The active PDF has its own existing toolbar pair. Other
+            // readers use these two generic controls, not a duplicate pair.
+            .children((reading&&!pdf_center).then(|| {
+                ds::action("desktop-reader-sidebar", "layout", crate::i18n::action("desktop-reader-sidebar"), false)
+                    .bg(rgb(if panes.left>0.{ds::SELECTED}else{ds::APP_BG}))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_reader_navigation(cx)))
             }))
-            .child(
-                ds::action("desktop-inspector", "info", crate::i18n::action("desktop-inspector"), false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_inspector_visibility(false);
-                        cx.notify();
-                    }),
-                ),
-            )
+            .children((!pdf_center).then(||{
+                ds::action("desktop-inspector", "info", crate::i18n::action("desktop-inspector"), false)
+                    .bg(rgb(if panes.right>0.{ds::SELECTED}else{ds::APP_BG}))
+                    .on_click(cx.listener(|this, _, _, cx| {this.toggle_inspector_visibility();cx.notify();}))
+            }))
             .child(menu);
         div().flex().flex_col().flex_shrink_0()
             .child(div().h(px(36.)).bg(rgb(0xF0F0F0)).border_b_1().border_color(rgb(ds::LINE)).flex().items_center().px_2().gap_1()
@@ -1597,7 +1592,7 @@ impl Workbench {
     }
     pub fn desktop_inspector_rail(&self,cx:&mut Context<Self>)->Div {
         div().w(px(crate::library_split::INSPECTOR_RAIL)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
-            .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility(true);cx.notify();})))
+            .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();cx.notify();})))
             .children([
                 (Inspector::Info,"info",crate::i18n::text("text-information")),
                 (Inspector::Abstract,"document",crate::i18n::text("text.abstract")),
@@ -1612,7 +1607,7 @@ impl Workbench {
                     .hover(|s|s.bg(rgb(ds::HOVER)))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(label).build(window,cx))
                     .child(ds::icon(icon,ds::MUTED,18.))
-                    .on_click(cx.listener(move|this,_,_,cx|{this.reader_assistant.hide_history();this.desktop.inspector=tab;if let Some(r)=this.reader.as_mut(){r.right_open=true;}else{this.desktop.inspector_visible=true;}cx.notify();}))
+                    .on_click(cx.listener(move|this,_,_,cx|{this.reader_assistant.hide_history();this.desktop.inspector=tab;if let Some(r)=this.reader.as_mut(){if !r.right_open{r.right_open=true;r.fit_pending=r.auto_fit;}}else{this.desktop.inspector_visible=true;}cx.notify();}))
             }))
     }
 

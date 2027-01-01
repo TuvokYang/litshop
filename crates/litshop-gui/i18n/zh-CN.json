@@ -11558,5 +11558,14 @@
   "agent.rules.unchanged": {"compact": "规则 v{revision} 无变更。", "full": "规则 v{revision} 无变更。"},
   "agent.catalog.path-recognized": {"compact": "已识别本地 ACP 组件；点击测试进行精确审核。", "full": "已识别本地 ACP 组件；点击测试进行精确审核。"},
   "agent.catalog.path-not-recognized": {"compact": "该路径没有识别到所选 ACP 组件，请检查路径，不会自动安装。", "full": "该路径没有识别到所选 ACP 组件，请检查路径，不会自动安装。"},
-  "agent.catalog.path-custom-file": {"compact": "未识别内置组件；保留自定义程序设置。", "full": "未识别内置组件；保留自定义程序设置。"}
+  "agent.catalog.path-custom-file": {"compact": "未识别内置组件；保留自定义程序设置。", "full": "未识别内置组件；保留自定义程序设置。"},
+  "reader.publication.view-source": {"compact": "查看只读源代码", "full": "查看只读源代码"},
+  "reader.publication.view-rendered": {"compact": "查看渲染文档", "full": "查看渲染文档"},
+  "reader.publication.source-range": {"compact": "源字节 {start}–{end} / {total}", "full": "源字节 {start}–{end} / {total}"},
+  "reader.publication.blocks": {"compact": "文档块 {start}–{end} / {total}", "full": "文档块 {start}–{end} / {total}"},
+  "reader.publication.copy-source": {"compact": "复制当前原文文本", "full": "复制当前原文文本"},
+  "reader.publication.source-loading": {"compact": "正在校验原始文件并读取源代码片段…", "full": "正在校验原始文件并读取源代码片段…"},
+  "reader.publication.source-unavailable": {"compact": "未能校验此原文片段；如需重试请再次点击源代码图标。", "full": "未能校验此原文片段；如需重试请再次点击源代码图标。"},
+  "reader.publication.source-escaped": {"compact": "非完整 UTF-8 文本；以下为可逆原始字节转义（非渲染内容）。", "full": "非完整 UTF-8 文本；以下为可逆原始字节转义（非渲染内容）。"},
+  "reader.publication.source-empty": {"compact": "空原文", "full": "空原文"}
 }

@@ -188,13 +188,16 @@ impl Workbench {
             }
             self.reset_reader_page_input=false;
         }
-        if self.reader.is_none() || cx.has_active_drag() { return; }
-        let (panes, total, _) = self.library_split_metrics(window);
-        let Some(r)=self.reader.as_mut() else{return;};
-        if !r.fit_pending || r.loading||r.selection.is_some()||r.region_loading||!self.reader_comment_input.read(cx).value().trim().is_empty(){return;}
-        let width=(total-panes.left-panes.right-40.-if r.sidebar_open{240.}else{0.}).max(220.);
-        let page=r.visible_page;let fraction=(f32::from(r.list.logical_scroll_top().offset_in_item)/r.page_size(page).1.max(1.)).clamp(0.,1.);
+        if !self.pdf_reader_in_center() || cx.has_active_drag() { return; }
+        let (panes,total,_)=self.library_split_metrics(window);
+        let width=panes.reader_fit_width(total);
         let desired=((width/620.*100.).floor() as u32).clamp(35,250);
+        let Some(r)=self.reader.as_mut() else{return;};
+        // A live auto-fit follows constrained/clamped pane widths and actual
+        // window resize. A manually zoomed document keeps its reviewed zoom.
+        if (!r.fit_pending&&(!r.auto_fit||r.zoom_percent==desired))
+            ||r.loading||r.selection.is_some()||r.region_loading||!self.reader_comment_input.read(cx).value().trim().is_empty(){return;}
+        let page=r.visible_page;let fraction=(f32::from(r.list.logical_scroll_top().offset_in_item)/r.page_size(page).1.max(1.)).clamp(0.,1.);
         let changed=r.zoom_percent!=desired;
         r.zoom_percent=desired;r.fit_pending=false;
         if changed&&r.pages>0{r.list.reset(r.pages as usize);r.list.scroll_to(gpui::ListOffset{item_ix:(page-1) as usize,offset_in_item:px(fraction*r.page_size(page).1)});}
@@ -321,6 +324,22 @@ impl Workbench {
                 cx.notify();
             });
         }).detach();Ok(())
+    }
+    /// Existing View/menu and reader toolbar controls route the one active
+    /// left slot. PDF navigation keeps its actual thumbnail/outline state;
+    /// publication/HTML/Markdown keep their collections preference.
+    pub(super) fn toggle_reader_navigation(&mut self,cx:&mut Context<Self>){
+        if self.pdf_reader_in_center(){
+            let page=if let Some(r)=self.reader.as_mut(){
+                r.sidebar_open=!r.sidebar_open;r.fit_pending=r.auto_fit;
+                if !r.sidebar_open{r.cancel_outline();}
+                r.visible_page
+            }else{return;};
+            let _=self.request_reader_thumbnails(page,cx);let _=self.request_reader_outline(cx);
+        }else{
+            self.desktop.reader_sidebar=!self.desktop.reader_sidebar;
+        }
+        cx.notify();
     }
     fn show_reader_sidebar_tab(&mut self,tab:reader::ReaderSidebar,cx:&mut Context<Self>){
         if let Some(r)=self.reader.as_mut(){
@@ -1095,10 +1114,10 @@ impl Workbench {
         }
         Ok(())
     }
-    fn render_reader_sidebar(&self,cx:&mut Context<Self>)->Div{
+    fn render_reader_sidebar(&self,width:f32,cx:&mut Context<Self>)->Div{
         use crate::design_system as ds;
         let Some(r)=self.reader.as_ref()else{return div();};
-        let mut panel=div().w(px(240.)).h_full().flex_shrink_0().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
+        let mut panel=div().w(px(width)).min_w_0().h_full().flex_shrink_0().overflow_hidden().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
             .child(div().flex().items_center().gap_1().h(px(40.)).px_1()
                 .child(ds::action("pdf-thumbs","grid",crate::i18n::action("pdf-thumbs"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Thumbnails{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Thumbnails,cx))))
                 .child(ds::action("pdf-annotations","note",crate::i18n::action("pdf-annotations"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Annotations{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Annotations,cx))))
@@ -1138,14 +1157,14 @@ impl Workbench {
                     } else {
                         ds::chat_action("reader-ann-next-page","chevron-right",crate::i18n::action("reader-ann-next-page"),false)
                     }));
-            panel=panel.child(div().flex().gap_1().items_center().px_1()
+            panel=panel.child(div().w_full().min_w_0().flex().flex_wrap().gap_1().items_center().px_1()
                 .children(reader::AnnotationStyle::FILTERS.into_iter().enumerate().map(|(i,style)|ds::action(("ann-style",i),style.icon(),crate::i18n::action(style.label()),false)
                     .bg(rgb(if r.sidebar_ann_filter.style==Some(style){ds::SELECTED}else{ds::SIDEBAR}))
                     .on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter.style=if r.sidebar_ann_filter.style==Some(style){None}else{Some(style)};r.sidebar_ann_limit=100;}cx.notify();}))))
                 .child(div().flex_1())
                 .children((r.sidebar_ann_filter!=Default::default()).then(||ds::action("ann-filter-reset","close",crate::i18n::action("reader.annotation.reset"),false)
                     .on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter=Default::default();r.sidebar_ann_limit=100;}cx.notify();})))))
-                .child(div().flex().gap_1().items_center().px_2().pb_1()
+                .child(div().w_full().min_w_0().flex().flex_wrap().gap_1().items_center().px_2().pb_1()
                     .children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("ann-filter-color",i),color,label,r.sidebar_ann_filter.color==Some(color)).on_click(cx.listener(move|this,_,_,cx|{
                         if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter.color=if r.sidebar_ann_filter.color==Some(color){None}else{Some(color)};r.sidebar_ann_limit=100;}cx.notify();
                     })))));
@@ -1195,15 +1214,16 @@ impl Workbench {
         panel
     }
 
-    pub(super) fn render_reader(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_reader(&self,panes:crate::library_split::Widths,split_total:f32,rail_width:f32,cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = self.reader.as_ref() else {
             return div().into_any_element();
         };
         let pages=r.pages;
+        let sidebar_visible=self.library_pane_visibility().left==crate::library_split::LeftPane::PdfNavigation;
         use crate::{design_system as ds,pdf_view_history::Direction};
         let toolbar=div().flex().flex_col().bg(rgb(0xF7F7F7)).border_b_1().border_color(rgb(BORDER))
             .child(div().h(px(41.)).items_center().flex().gap_1().px_1()
-                .child(ds::action("reader-sidebar","layout",crate::i18n::action("reader-sidebar"),false).bg(rgb(if r.sidebar_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_open=!r.sidebar_open;r.fit_pending=r.auto_fit;let p=r.visible_page;if !r.sidebar_open{r.cancel_outline();}let _=this.request_reader_thumbnails(p,cx);let _=this.request_reader_outline(cx);}cx.notify();})))
+                .child(ds::action("reader-sidebar","layout",crate::i18n::action("reader-sidebar"),false).bg(rgb(if sidebar_visible{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|this.toggle_reader_navigation(cx))))
                 .child(ds::action("reader-zoom-out","zoom-out",crate::i18n::action("reader-zoom-out"),false).on_click(cx.listener(|this,_,_,cx|{let res=this.change_zoom(-15,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
                 .child(ds::action("reader-zoom-in","zoom-in",crate::i18n::action("reader-zoom-in"),false).on_click(cx.listener(|this,_,_,cx|{let res=this.change_zoom(15,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
                 .child(ds::action("reader-fit","expand",crate::i18n::action("reader-fit"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){if !r.auto_fit && r.pages>0{let previous=r.view();r.view_history.visit(previous);}r.auto_fit=true;r.fit_pending=true;}cx.notify();})))
@@ -1241,7 +1261,7 @@ impl Workbench {
                     if let Err(e)=this.review_save_annotated(window,cx){this.report(Err(e),"");}cx.notify();
                 })))
                 .child(ds::action("reader-tools-toggle","more",crate::i18n::action("reader-tools-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.tools_expanded=!r.tools_expanded;}cx.notify();})))
-                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}this.reader_assistant.hide_history();this.desktop.inspector=crate::desktop_ui::Inspector::Info;cx.notify();}))))
+                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).bg(rgb(if r.right_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();cx.notify();}))))
             .children((r.search_open || r.tools_expanded || r.search_loading).then(|| {
                 div()
                     .flex()
@@ -1385,9 +1405,10 @@ impl Workbench {
             .child(toolbar)
             .children(r.error.as_ref().map(|e|div().p_2().text_color(rgb(0xB42318)).child(e.clone())))
              .children((r.loading && r.viewport_source.is_none()).then(||muted(crate::i18n::text("ui.reader-ui.loading-page-in-the-background"))))
-            .child(div().flex().flex_1().min_h_0().min_w_0()
-                .children(r.sidebar_open.then(||self.render_reader_sidebar(cx)))
-                .child(div().id("pdf-horizontal").bg(crate::native_theme::pdf_surround()).flex_1().min_w_0().min_h_0().overflow_x_scroll().flex().child(gpui::list(r.list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_continuous_page(i,cx))).flex_1().min_h_0().min_w(px(r.logical_width()+24.)))))
+            .child(div().flex().flex_1().min_h_0().min_w_0().relative()
+                .children(sidebar_visible.then(||self.render_reader_sidebar(panes.left,cx)))
+                .child(div().id("pdf-horizontal").bg(crate::native_theme::pdf_surround()).flex_1().min_w_0().min_h_0().overflow_x_scroll().flex().child(gpui::list(r.list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_continuous_page(i,cx))).flex_1().min_h_0().min_w(px(r.logical_width()+24.))))
+                .children(sidebar_visible.then(||self.library_split_handle(crate::library_split::Edge::Left,panes,split_total,rail_width,cx))))
             .children((r.composer_open||r.select_region||!self.reader_comment_input.read(cx).value().trim().is_empty()).then(||div().border_t_1().border_color(rgb(BORDER)).p_1().bg(rgb(0xffffff)).flex().flex_col().gap_1()
                 .children(r.select_region.then(||div().flex().flex_col().gap_1()
                     .child(div().flex().gap_1().items_center().child(div().flex_1().min_w_0().child(Input::new(&self.reader_rect_input)))

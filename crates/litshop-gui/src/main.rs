@@ -2568,10 +2568,11 @@ impl Render for Workbench {
         self.schedule_tag_facets(cx);
         let busy = self.job.is_some();
         let (panes, split_total, rail_width) = self.library_split_metrics(window);
-        let left = self.render_desktop_navigation(cx).w(px(panes.left)).overflow_hidden();
-        let reading = self.reader.is_some() || self.publication.is_some() || self.media.is_some();
-        let show_left = self.note_citation_picker || (self.reader.is_none() && (!reading || self.desktop.reader_sidebar));
-        let inspector_open=self.library_results.is_none()&&self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open);
+        let pane_visibility=self.library_pane_visibility();
+        let left=self.render_desktop_navigation(cx).w(px(panes.left)).h_full().min_h_0().flex_shrink_0().overflow_hidden();
+        let reading=self.reader.is_some()||self.publication.is_some()||self.media.is_some();
+        let show_left=pane_visibility.left==library_split::LeftPane::Collections;
+        let inspector_open=pane_visibility.right;
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
         let middle = if let Some(results)=self.library_results.as_ref(){
@@ -2601,7 +2602,7 @@ impl Render for Workbench {
         } else if self.publication.is_some() {
             self.render_publication(cx)
         } else if self.reader.is_some() {
-            self.render_reader(cx)
+            self.render_reader(panes,split_total,rail_width,cx)
         } else if !self.desktop.details {
             self.render_desktop_table(cx)
         } else if let Some(item) = self.item.as_ref() {
@@ -2797,7 +2798,7 @@ impl Render for Workbench {
                     crate::i18n::text("ui.main.restore-to-edit"),
                 ))
         } else if self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
-            self.render_reader_assistant_history(cx)
+            self.render_reader_assistant_history(panes.right,cx)
         } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
             self.render_desktop_inspector(cx)
         } else {
@@ -3115,8 +3116,8 @@ impl Render for Workbench {
                     .on_drag_move(cx.listener(Self::library_drag_move))
                     .children(show_left.then_some(left))
                     .child(div().flex_1().min_w_0().h_full().flex().overflow_hidden().child(middle))
-                    .children(inspector_open.then_some(right.w(px(panes.right)).overflow_hidden()))
-                    .children((self.library_results.is_none()&&!self.trash.open && (self.reader.is_none()||inspector_open)).then(||self.desktop_inspector_rail(cx)))
+                    .children(inspector_open.then_some(right.w(px(panes.right)).h_full().min_h_0().flex_shrink_0().overflow_hidden()))
+                    .children(pane_visibility.rail.then(||self.desktop_inspector_rail(cx)))
                     .children(show_left.then(||self.library_split_handle(library_split::Edge::Left,panes,split_total,rail_width,cx)))
                     .children(inspector_open.then(||self.library_split_handle(library_split::Edge::Right,panes,split_total,rail_width,cx))),
             );
