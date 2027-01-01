@@ -220,10 +220,15 @@ inline bool valid_timeline_event(const TimelineEvent& r,const Binding& scope){
         !same_subject(r.origin,scope)||!same_subject(r.acting,scope)||
         (r.reverses&&(!*r.reverses||*r.reverses==r.journal_operation)))return false;
     switch(r.action){
-        case TimelineAction::Undo:case TimelineAction::Redo:if(!r.reverses||r.acting!=r.origin)return false;break;
-        case TimelineAction::RecoveryContinue:if(r.phase!=TimelineState::RecoveryAdmitted)return false;break;
+        case TimelineAction::Undo:case TimelineAction::Redo:
+            if(!r.reverses||r.acting!=r.origin)return false;
+            break;
+        case TimelineAction::RecoveryContinue:
+            if(r.phase!=TimelineState::RecoveryAdmitted)return false;
+            break;
         case TimelineAction::Operation:case TimelineAction::PublishView:case TimelineAction::Checkpoint:
-            if(r.reverses||r.acting!=r.origin)return false;break;
+            if(r.reverses||r.acting!=r.origin)return false;
+            break;
         default:return false;
     }
     if((r.action==TimelineAction::RecoveryContinue)!=(r.phase==TimelineState::RecoveryAdmitted))return false;

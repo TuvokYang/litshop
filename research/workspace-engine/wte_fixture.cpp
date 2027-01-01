@@ -950,7 +950,11 @@ RecoveryOwner recovery_owner(const host::Binding& b){
     require(host::valid(b),"invalid current recovery owner");return {host_hex(b.workspace),b.subject==host::Subject::Study?"study":"chat",host_hex(b.subject_id),host_hex(b.actor),
         b.task?host_hex(*b.task):"",host_hex(b.session),host_hex(b.lease),b.project_revision,b.policy_revision,b.writer_epoch};
 }
-host::Binding host_origin_binding(const HostRequest&);
+host::Binding host_origin_binding(const HostRequest& h){
+    require(h.subject_kind=="study"||h.subject_kind=="chat","invalid origin subject");
+    return {h.subject_kind=="study"?host::Subject::Study:host::Subject::IndependentChat,host_unhex<16>(h.workspace),host_unhex<16>(h.subject),host_unhex<16>(h.actor),
+        host_unhex<16>(h.session),host_unhex<16>(h.lease),h.task.empty()?std::optional<host::Id>{}:std::optional<host::Id>{host_unhex<16>(h.task)},h.project_revision,h.policy_revision,h.writer_epoch};
+}
 class Engine {
     Root live_;
     Root views_;

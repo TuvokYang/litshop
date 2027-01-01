@@ -3,11 +3,7 @@
 // filesystem paths supplied except reviewed relative path and private stage
 // bytes from the fixture host. Pending map is ephemeral draft ownership only.
 std::string host_subject_name(host::Subject subject){require(subject==host::Subject::Study||subject==host::Subject::IndependentChat,"invalid host subject");return subject==host::Subject::Study?"study":"chat";}
-host::Binding host_origin_binding(const HostRequest& h){
-    require(h.subject_kind=="study"||h.subject_kind=="chat","invalid origin subject");
-    return {h.subject_kind=="study"?host::Subject::Study:host::Subject::IndependentChat,host_unhex<16>(h.workspace),host_unhex<16>(h.subject),host_unhex<16>(h.actor),
-        host_unhex<16>(h.session),host_unhex<16>(h.lease),h.task.empty()?std::optional<host::Id>{}:std::optional<host::Id>{host_unhex<16>(h.task)},h.project_revision,h.policy_revision,h.writer_epoch};
-}
+
 // IDs are scoped, deterministic projections of the full validated commitment,
 // not a new manifest store or standalone authority. Always keep/check full SHA.
 host::Id typed_scoped_id(const host::Binding& b,std::string_view domain,std::string_view commitment){
