@@ -130,6 +130,16 @@ impl NativeWebviewPhysicalRoots{
         ensure!(RootBinding::open(root)?==self.library,"Native selected library identity changed");
         self.library.verify_projection()
     }
+    /// Exact already reviewed native conversation config directory. No
+    /// caller may add a missing scope by choosing a new path. Validate only
+    /// fixed catalog controls, not DB contents or a workspace grant.
+    pub(crate) fn verify_native_chat_root(&self,actual:&Path)->Result<()>{
+        let chat=self.chat.as_ref().context("Native conversation catalog root was not reviewed")?;
+        self.verify()?;
+        ensure!(RootBinding::open(actual)?==*chat,"Native conversation catalog identity changed");
+        crate::independent_chat_owner::verify_catalog_root(chat)?;
+        self.verify()
+    }
     pub(crate) fn hold_directories(&self)->Result<Vec<std::fs::File>>{
         self.verify()?;
         let pins=std::iter::once(&self.library).chain([&self.studies,&self.archive,&self.chat].into_iter().flatten())
