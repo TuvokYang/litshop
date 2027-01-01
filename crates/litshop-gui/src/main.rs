@@ -865,6 +865,10 @@ impl Workbench {
                             self.search_source = None;
                             self.media = None;
                             self.reader = None;
+                            // Like a newly installed PDF viewer, a newly
+                            // opened publication invalidates prior history
+                            // completions even if its source ID is unchanged.
+                            self.reader_assistant.clear();
                             self.publication = Some(p);
                             self.finish_reader_open();
                         }

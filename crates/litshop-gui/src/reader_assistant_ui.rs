@@ -15,12 +15,47 @@ pub(crate) struct ReaderAssistantUi {
     rows:Vec<ReaderAssistantDescriptor>,
     record:Option<ReaderAssistantRecord>,
     pending_delete:Option<(String,u64)>,
+    pending_read:Option<RecordRead>,
     epoch:u64,
     loading:bool,
     error:bool,
 }
+/// Exact local view witness. A reopened source (even the same attachment)
+/// or a newer navigation invalidates an earlier asynchronous UI completion.
+#[derive(Clone,PartialEq,Eq)]
+struct HistoryStamp{root:PathBuf,source:ReaderAssistantSource,epoch:u64}
+#[derive(Clone,PartialEq,Eq)]
+struct RecordRead{stamp:HistoryStamp,id:String,revision:u64}
 impl ReaderAssistantUi{
     pub(super) fn clear(&mut self){let epoch=self.epoch.wrapping_add(1);*self=Self::default();self.epoch=epoch;}
+    fn stamp(&self,root:&Path,source:&ReaderAssistantSource)->HistoryStamp{HistoryStamp{root:root.to_owned(),source:source.clone(),epoch:self.epoch}}
+    fn current(&self,stamp:&HistoryStamp,root:&Path,source:Option<&ReaderAssistantSource>)->bool{
+        self.epoch==stamp.epoch&&root==stamp.root&&source==Some(&stamp.source)
+    }
+    fn back(&mut self){self.epoch=self.epoch.wrapping_add(1);self.pending_read=None;self.record=None;self.pending_delete=None;self.error=false;self.loading=false;}
+    pub(super) fn hide_history(&mut self){self.back();self.history_visible=false;}
+    pub(super) fn sidebar_visibility_changed(&mut self,visible:bool){
+        // Even if history has not yet opened, a genuine owner hide must
+        // supersede a save's previously captured auto-refresh witness.
+        if !visible{self.hide_history();}
+    }
+    fn begin_refresh(&mut self,root:&Path,source:&ReaderAssistantSource)->HistoryStamp{
+        self.back();self.source=Some(source.clone());self.rows.clear();self.loading=true;self.stamp(root,source)
+    }
+    fn finish_refresh(&mut self,stamp:&HistoryStamp,root:&Path,current:Option<&ReaderAssistantSource>,rows:Result<Vec<ReaderAssistantDescriptor>>)->bool{
+        if !self.history_visible||!self.current(stamp,root,current)||self.source.as_ref()!=Some(&stamp.source){return false;}
+        self.loading=false;
+        match rows{Ok(rows)=>self.rows=rows,Err(_)=>self.error=true}true
+    }
+    fn begin_record(&mut self,root:&Path,source:&ReaderAssistantSource,id:String,revision:u64)->Option<RecordRead>{
+        if !self.history_visible||self.source.as_ref()!=Some(source)||!self.rows.iter().any(|r|r.id==id&&r.revision==revision&&r.key.source==*source){return None;}
+        self.back();let read=RecordRead{stamp:self.stamp(root,source),id,revision};self.pending_read=Some(read.clone());Some(read)
+    }
+    fn finish_record(&mut self,read:&RecordRead,root:&Path,current:Option<&ReaderAssistantSource>,record:Result<ReaderAssistantRecord>)->bool{
+        if !self.history_visible||!self.current(&read.stamp,root,current)||self.pending_read.as_ref()!=Some(read){return false;}
+        self.pending_read=None;
+        match record{Ok(record) if record.key.source==read.stamp.source&&record.id==read.id&&record.revision==read.revision=>self.record=Some(record),_=>self.error=true}true
+    }
 }
 fn source_current(root:&Path,source:&ReaderAssistantSource)->bool{
     let Ok(reader)=litshop_core::LibraryReader::open(root)else{return false;};
@@ -52,7 +87,7 @@ impl Workbench {
     }
     pub(super) fn toggle_reader_assistant_history(&mut self,cx:&mut Context<Self>){
         if self.reader_assistant.history_visible {
-            self.reader_assistant.history_visible=false;cx.notify();return;
+            self.reader_assistant.hide_history();cx.notify();return;
         }
         self.reader_assistant.history_visible=true;
         if let Some(r)=self.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}else{self.desktop.inspector_visible=true;}
@@ -60,35 +95,29 @@ impl Workbench {
     }
     fn refresh_reader_assistant_history(&mut self,cx:&mut Context<Self>){
         let Some(source)=self.reader_assistant_current_source()else{return;};
-        let epoch=self.reader_assistant.epoch.wrapping_add(1);
-        self.reader_assistant.epoch=epoch;self.reader_assistant.source=Some(source.clone());
-        self.reader_assistant.rows.clear();self.reader_assistant.record=None;self.reader_assistant.error=false;
-        self.reader_assistant.pending_delete=None;self.reader_assistant.loading=true;
+        let stamp=self.reader_assistant.begin_refresh(&self.root,&source);
         let root=self.root.clone();let executor=cx.background_executor().clone();
         cx.spawn(async move|weak,cx|{
             let source_for_job=source.clone();let root_for_job=root.clone();
             let rows=executor.spawn(async move{litshop_core::LibraryReader::open(root_for_job)?.list_reader_assistant(&source_for_job)}).await;
             let _=weak.update(cx,|this,cx|{
-                if this.root!=root||this.reader_assistant.epoch!=epoch||this.reader_assistant_current_source().as_ref()!=Some(&source){return;}
-                let view=&mut this.reader_assistant;view.loading=false;
-                match rows{Ok(rows)=>view.rows=rows,Err(_)=>view.error=true}cx.notify();
+                let current=this.reader_assistant_current_source();
+                if this.reader_assistant.finish_refresh(&stamp,&this.root,current.as_ref(),rows){cx.notify();}
             });
         }).detach();cx.notify();
     }
     fn open_reader_assistant_record(&mut self,id:String,revision:u64,cx:&mut Context<Self>){
         let Some(source)=self.reader_assistant_current_source()else{return;};
-        if !self.reader_assistant.rows.iter().any(|r|r.id==id&&r.revision==revision&&r.key.source==source){return;}
-        let expected=self.reader_assistant.epoch;let root=self.root.clone();
+        let Some(read)=self.reader_assistant.begin_record(&self.root,&source,id,revision)else{return;};
         let executor=cx.background_executor().clone();
         cx.spawn(async move|weak,cx|{
-            let source_for_job=source.clone();let root_for_job=root.clone();let id_for_job=id.clone();
-            let result=executor.spawn(async move{litshop_core::LibraryReader::open(root_for_job)?.load_reader_assistant(&source_for_job.unit_id,&id_for_job)}).await;
+            let root=read.stamp.root.clone();let unit=read.stamp.source.unit_id.clone();let id=read.id.clone();
+            let result=executor.spawn(async move{litshop_core::LibraryReader::open(root)?.load_reader_assistant(&unit,&id)}).await;
             let _=weak.update(cx,|this,cx|{
-                if this.root!=root||this.reader_assistant.epoch!=expected||this.reader_assistant_current_source().as_ref()!=Some(&source){return;}
-                match result{Ok(record) if record.key.source==source && record.id==id && record.revision==revision=>this.reader_assistant.record=Some(record),_=>this.reader_assistant.error=true}
-                cx.notify();
+                let current=this.reader_assistant_current_source();
+                if this.reader_assistant.finish_record(&read,&this.root,current.as_ref(),result){cx.notify();}
             });
-        }).detach();
+        }).detach();cx.notify();
     }
     fn jump_reader_assistant_record(&mut self,key:&ReaderAssistantKey,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.reader_assistant_current_source().as_ref()==Some(&key.source),"Reader source has changed");
@@ -117,9 +146,9 @@ impl Workbench {
             result?;Ok(jobs::Outcome::default())
         },cx)?;
         self.reader_assistant.pending_delete=None;
-        let root=self.root.clone();cx.spawn(async move|weak,cx|{
+        let stamp=self.reader_assistant.stamp(&self.root,&source);cx.spawn(async move|weak,cx|{
             let ok=rx.await.unwrap_or(false);let _=weak.update(cx,|this,cx|{
-                if this.root==root&&this.reader_assistant_current_source().as_ref()==Some(&source){
+                if this.reader_assistant.history_visible&&this.reader_assistant.current(&stamp,&this.root,this.reader_assistant_current_source().as_ref()){
                     this.refresh_reader_assistant_history(cx);if !ok{this.reader_assistant.error=true;}
                 }
             });
@@ -132,13 +161,13 @@ impl Workbench {
         let mut out=div().size_full().min_w_0().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE))
             .child(div().h(px(34.)).px_2().flex().items_center().gap_1().child(div().flex_1().text_sm().child(i18n::text("reader.assistant.history")))
                 .child(ds::action("reader-assistant-refresh","refresh",i18n::action("reader.assistant.refresh"),false).on_click(cx.listener(|this,_,_,cx|this.refresh_reader_assistant_history(cx))))
-                .child(ds::action("reader-assistant-close-history","close",i18n::action("reader.assistant.close"),false).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.history_visible=false;cx.notify();}))));
+                .child(ds::action("reader-assistant-close-history","close",i18n::action("reader.assistant.close"),false).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.hide_history();cx.notify();}))));
         let mut body=div().id("reader-assistant-history-list").flex_1().min_h_0().overflow_y_scroll().p_2().flex().flex_col().gap_2();
         if v.loading&&valid{body=body.child(muted(i18n::text("reader.assistant.loading")));}
         else if !valid||v.error{body=body.child(muted(i18n::text("reader.assistant.unavailable")));}
         else if v.rows.is_empty(){body=body.child(muted(i18n::text("reader.assistant.empty")));}
         else if let Some(record)=v.record.as_ref().filter(|r|Some(&r.key.source)==current.as_ref()){
-            body=body.child(button("reader-assistant-back",i18n::action("reader.assistant.back")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.record=None;cx.notify();})))
+            body=body.child(button("reader-assistant-back",i18n::action("reader.assistant.back")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.back();cx.notify();})))
                 .child(div().text_xs().text_color(rgb(ds::MUTED)).child(record.selected_text.clone()))
                 .children(record.messages.iter().map(|m|div().flex().flex_col().gap_1().p_1()
                     .child(muted(i18n::text(match m.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
@@ -384,8 +413,9 @@ impl Dialog {
         let (record,expected)=self.pending_record.as_ref().expect("prepared record").clone();
         let retained=record.clone();let source=self.selection.source.clone();let root=self.root.clone();let live=self.live.clone();let guard=self.result_guard.clone();
         let (tx,rx)=futures::channel::oneshot::channel();
-        let started=self.owner.update_entity(cx,move|this,cx|{
+        let started=self.owner.update_entity(cx,move|this,cx|->Result<HistoryStamp>{
             anyhow::ensure!(this.root==root&&this.reader_assistant_current_source().as_ref()==Some(&source),"Reader selection expired");
+            let stamp=this.reader_assistant.stamp(&this.root,&source);
             this.start_job(i18n::text("reader.assistant.save"),true,move|lib,control|{
                 let r=guard.check_bytes(record.selected_text.as_bytes()).and_then(|_|{
                     for m in &record.messages{guard.check_bytes(m.text.as_bytes())?;}
@@ -397,15 +427,19 @@ impl Dialog {
                     lib.save_reader_assistant(&record,expected,&||live.load(Ordering::Acquire)&&!control.cancelled())
                 });let _=tx.send(r.is_ok());
                 r?;Ok(jobs::Outcome::default())
-            },cx)
+            },cx)?;Ok(stamp)
         });
-        if !matches!(started,Ok(Ok(()))){self.error=true;cx.notify();return;}
+        let stamp=match started{Ok(Ok(stamp))=>stamp,_=>{self.error=true;cx.notify();return;}};
         self.saving=true;
         cx.spawn(async move|weak,cx|{
             let saved=rx.await.unwrap_or(false);let _=weak.update(cx,|this,cx|{
                 this.saving=false;this.saved=saved;this.error=!saved;
                 if saved{this.pending_record=None;if retained.key.kind==ReaderAssistantKind::Conversation{this.thread_record=Some(retained);}}
                 if saved{let _=this.owner.update_entity(cx,|owner,cx|{
+                    // Durable save is independent of the current UI. Do
+                    // not open/replace history on another document or after
+                    // a newer navigation/close/record selection.
+                    if !owner.reader_assistant.current(&stamp,&owner.root,owner.reader_assistant_current_source().as_ref()){return;}
                     owner.reader_assistant.history_visible=true;
                     if let Some(r)=owner.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}else{owner.desktop.inspector_visible=true;}
                     owner.refresh_reader_assistant_history(cx);
@@ -417,6 +451,17 @@ impl Dialog {
         self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);
         w.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});
     }
+}
+fn committed_thread_messages(record:Option<&ReaderAssistantRecord>)->&[ReaderAssistantMessage]{
+    record.filter(|r|r.key.kind==ReaderAssistantKind::Conversation).map_or(&[][..],|r|r.messages.as_slice())
+}
+fn terminal_already_displayed(record:Option<&ReaderAssistantRecord>,terminal:&ReaderTerminal,saved:bool)->bool{
+    if !saved||terminal.disposition!=ReaderDisposition::Completed||terminal.key.kind!=ReaderAssistantKind::Conversation{return false;}
+    let (Some(record),Some(answer))=(record,terminal.answer.as_ref())else{return false;};
+    if record.key!=terminal.key||record.selected_text!=terminal.selected_text||record.messages.len()<2{return false;}
+    let pair=&record.messages[record.messages.len()-2..];
+    pair[0].role==ReaderAssistantRole::User&&pair[0].text==terminal.user_text&&pair[0].created_at_ms==terminal.admitted_at_ms
+        &&pair[1].role==ReaderAssistantRole::Assistant&& &pair[1].text==answer&&pair[1].created_at_ms==terminal.finished_at_ms
 }
 impl Render for Dialog{
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
@@ -434,6 +479,12 @@ impl Render for Dialog{
                     .when(!busy&&self.launch.is_none(),|d|d.cursor_pointer().on_click(cx.listener(move|this,_,_,cx|{this.selected=Some(i);cx.notify();})))
             }));
         }
+        // The persistent conversation is the committed local record, not
+        // the transient current terminal. Keep it visible across the next
+        // reviewed question, streaming answer, cancel or failed save.
+        body=body.children(committed_thread_messages(self.thread_record.as_ref()).iter().map(|m|div().flex().flex_col().gap_1()
+            .child(muted(i18n::text(match m.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
+            .child(div().text_sm().child(m.text.clone()))));
         if let Some(review)=self.launch.as_ref(){
             body=body.child(muted(i18n::text("reader.assistant.launch-review")))
                 .child(div().text_sm().child(review.name.clone())).child(muted(review.program.clone()))
@@ -453,10 +504,7 @@ impl Render for Dialog{
             if let Some(record)=self.cached.as_ref(){
                 body=body.child(muted(i18n::text("reader.assistant.cached"))).children(record.messages.iter().map(|m|div().text_sm().child(m.text.clone())));
             }else if let Some(t)=self.terminal.as_ref(){
-                if let Some(record)=self.thread_record.as_ref().filter(|r|r.key.kind==ReaderAssistantKind::Conversation){
-                    body=body.children(record.messages.iter().map(|m|div().flex().flex_col().gap_1().child(muted(i18n::text(match m.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"}))).child(div().text_sm().child(m.text.clone()))));
-                }
-                if !self.saved||self.thread_record.as_ref().is_none_or(|r|r.key!=t.key){
+                if !terminal_already_displayed(self.thread_record.as_ref(),t,self.saved){
                     if t.key.kind==ReaderAssistantKind::Conversation{body=body.child(div().text_sm().child(t.user_text.clone()));}
                     body=body.children(t.answer.as_ref().map(|answer|div().text_sm().child(answer.clone())));
                 }
@@ -482,5 +530,110 @@ impl Render for Dialog{
                 .child(div().flex().justify_end().gap_2()
                     .children((self.phase==Some(ReaderPhase::Running)).then(||Button::new("reader-assistant-stop").small().label(i18n::compact("reader.assistant.stop")).on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);}))))
                     .child(Button::new("reader-assistant-close").small().label(i18n::compact("reader.assistant.close")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx))))))
+    }
+}
+
+#[cfg(test)]
+mod persistent_history_tests{
+    use super::*;
+    fn source()->ReaderAssistantSource{
+        ReaderAssistantSource{unit_id:uuid::Uuid::new_v4().to_string(),attachment_id:uuid::Uuid::new_v4().to_string(),
+            attachment_version:1,delta_id:None,sha256:"a".repeat(64)}
+    }
+    fn pair(question:&str,answer:&str,at:u64)->Vec<ReaderAssistantMessage>{
+        vec![ReaderAssistantMessage{role:ReaderAssistantRole::User,text:question.into(),created_at_ms:at},
+            ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:answer.into(),created_at_ms:at+1}]
+    }
+    fn record(source:&ReaderAssistantSource,label:&str)->Result<ReaderAssistantRecord>{
+        let text="Selected text";
+        let key=ReaderAssistantKey::new(source.clone(),ReaderAssistantAnchor::Markdown{start:0,end:text.len() as u64},text,None,"b".repeat(64),ReaderAssistantKind::Conversation)?;
+        ReaderAssistantRecord::new(key,text.into(),pair(label,"First answer",1))
+    }
+    fn listing(root:&Path,source:&ReaderAssistantSource,records:&[&ReaderAssistantRecord])->Result<ReaderAssistantUi>{
+        let mut v=ReaderAssistantUi{history_visible:true,..Default::default()};let stamp=v.begin_refresh(root,source);
+        let rows=records.iter().map(|r|r.descriptor()).collect::<Result<Vec<_>>>()?;
+        assert!(v.finish_refresh(&stamp,root,Some(source),Ok(rows)));
+        Ok(v)
+    }
+    #[test]
+    fn reader_history_latest_record_open_wins_and_stale_failure_is_inert()->Result<()>{
+        let root=Path::new("fixture/library");let source=source();let first=record(&source,"First question")?;let second=record(&source,"Second question")?;
+        let mut v=listing(root,&source,&[&first,&second])?;
+        let a=v.begin_record(root,&source,first.id.clone(),first.revision).unwrap();
+        let b=v.begin_record(root,&source,second.id.clone(),second.revision).unwrap();
+        assert!(!v.finish_record(&a,root,Some(&source),Ok(first.clone())));
+        assert!(!v.finish_record(&a,root,Some(&source),Err(anyhow::anyhow!("stale failed load"))));
+        assert!(!v.error&&v.record.is_none());
+        assert!(v.finish_record(&b,root,Some(&source),Ok(second.clone())));
+        assert_eq!(v.record.as_ref(),Some(&second));
+        assert!(!v.finish_record(&a,root,Some(&source),Ok(first)));
+        assert_eq!(v.record.as_ref(),Some(&second));
+        assert!(!v.finish_record(&b,root,Some(&source),Err(anyhow::anyhow!("duplicate completion"))));
+        assert!(!v.error);Ok(())
+    }
+    #[test]
+    fn reader_history_back_close_reopen_and_save_completion_require_exact_view()->Result<()>{
+        let root=Path::new("fixture/library");let other=Path::new("fixture/other-library");let source=source();let mut replacement=source.clone();replacement.attachment_version+=1;
+        let first=record(&source,"First question")?;let mut v=listing(root,&source,&[&first])?;
+        let save=v.stamp(root,&source);assert!(v.current(&save,root,Some(&source)));
+        assert!(!v.current(&save,other,Some(&source))&&!v.current(&save,root,Some(&replacement)));
+        let load=v.begin_record(root,&source,first.id.clone(),first.revision).unwrap();
+        assert!(!v.current(&save,root,Some(&source)),"newer detail selection outranks save refresh");
+        assert!(!v.finish_record(&load,other,Some(&source),Ok(first.clone())));
+        assert!(!v.finish_record(&load,root,Some(&replacement),Ok(first.clone())));
+        v.back();assert!(!v.finish_record(&load,root,Some(&source),Ok(first.clone())));
+        assert!(v.record.is_none()&&!v.error);
+        let load=v.begin_record(root,&source,first.id.clone(),first.revision).unwrap();let save=v.stamp(root,&source);
+        v.hide_history();assert!(!v.finish_record(&load,root,Some(&source),Ok(first.clone())));
+        assert!(!v.current(&save,root,Some(&source)),"late save must not reopen owner-hidden history");
+        v.history_visible=true;let list=v.begin_refresh(root,&source);v.hide_history();
+        assert!(!v.finish_refresh(&list,root,Some(&source),Ok(vec![first.descriptor()?])));
+        v.history_visible=true;let list=v.begin_refresh(root,&source);
+        assert!(v.finish_refresh(&list,root,Some(&source),Ok(vec![first.descriptor()?])));
+        let load=v.begin_record(root,&source,first.id.clone(),first.revision).unwrap();let save=v.stamp(root,&source);
+        v.clear();v.history_visible=true;let fresh=v.begin_refresh(root,&source);
+        assert!(!v.current(&save,root,Some(&source)),"same document reopened is not original display generation");
+        assert!(!v.finish_record(&load,root,Some(&source),Ok(first.clone())));
+        assert!(v.finish_refresh(&fresh,root,Some(&source),Ok(vec![first.descriptor()?])));
+        let load=v.begin_record(root,&source,first.id.clone(),first.revision).unwrap();
+        let mut stale=first.clone();stale.revision+=1;
+        assert!(v.finish_record(&load,root,Some(&source),Ok(stale)));assert!(v.error&&v.record.is_none());
+        Ok(())
+    }
+    #[test]
+    fn generic_sidebar_hide_invalidates_save_and_read_even_before_history_opens()->Result<()>{
+        let root=Path::new("fixture/library");let source=source();let first=record(&source,"Question")?;
+        let mut v=ReaderAssistantUi::default();
+        let save=v.stamp(root,&source);assert!(!v.history_visible&&v.pending_read.is_none());
+        v.sidebar_visibility_changed(true);assert!(v.current(&save,root,Some(&source)),"opening ordinary inspector is not a hide");
+        v.sidebar_visibility_changed(false);assert!(!v.current(&save,root,Some(&source)),"late save cannot reopen explicitly hidden ordinary sidebar");
+        v=listing(root,&source,&[&first])?;
+        let read=v.begin_record(root,&source,first.id.clone(),first.revision).unwrap();let save=v.stamp(root,&source);
+        v.sidebar_visibility_changed(false);
+        assert!(!v.history_visible&&v.pending_read.is_none());
+        assert!(!v.current(&save,root,Some(&source))&&!v.finish_record(&read,root,Some(&source),Ok(first)));
+        Ok(())
+    }
+
+    #[test]
+    fn reader_persistent_messages_survive_next_turn_and_terminal_is_not_duplicated()->Result<()>{
+        let source=source();let mut thread=record(&source,"First question")?;
+        let terminal=ReaderTerminal{request:ReaderRequestId{session:uuid::Uuid::new_v4(),request:uuid::Uuid::new_v4(),turn:2},
+            key:thread.key.clone(),selected_text:thread.selected_text.clone(),user_text:"Second question".into(),answer:Some("Second answer".into()),
+            disposition:ReaderDisposition::Completed,cache_reusable:false,admitted_at_ms:3,finished_at_ms:4};
+        // Same committed thread projection has no dependency on a current
+        // terminal: it is used before review and during the next stream.
+        assert_eq!(committed_thread_messages(Some(&thread)),pair("First question","First answer",1).as_slice());
+        assert!(!terminal_already_displayed(Some(&thread),&terminal,false));
+        assert!(!terminal_already_displayed(Some(&thread),&terminal,true),"a matching key alone is not a persisted terminal");
+        thread.append_messages(pair("Second question","Second answer",3))?;
+        assert_eq!(committed_thread_messages(Some(&thread)).len(),4);
+        assert!(terminal_already_displayed(Some(&thread),&terminal,true));
+        assert!(!terminal_already_displayed(Some(&thread),&terminal,false));
+        let mut another=terminal;another.user_text="Different question".into();
+        assert!(!terminal_already_displayed(Some(&thread),&another,true));
+        let key=ReaderAssistantKey::new(source,thread.key.anchor.clone(),&thread.selected_text,Some("en".into()),"c".repeat(64),ReaderAssistantKind::Translation)?;
+        let translation=ReaderAssistantRecord::new(key,thread.selected_text.clone(),vec![ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"Translation".into(),created_at_ms:1}])?;
+        assert!(committed_thread_messages(Some(&translation)).is_empty());Ok(())
     }
 }

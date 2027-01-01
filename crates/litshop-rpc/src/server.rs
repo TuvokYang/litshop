@@ -595,18 +595,55 @@ fn reply(id: u64, result: WireResult<Reply>) -> Frame {
     }
     frame
 }
-/// Private inherited full-duplex stream. Reverse Host methods are the
-/// read-only preview capability probe and separately enabled exact native
-/// owner role preference review. No shell, provider or editor action.
-pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write) -> Result<()> {
+/// Serial owner dispatcher input/output boundary. The direct implementation
+/// below is the only production transport. A future separately admitted
+/// single-reader transport must register the exact expected reverse response
+/// *before* writing its HostRequest and admit the next application request
+/// only after the current operation has settled. This boundary does not
+/// grant authority or promise cancellation, delivery, or a commit outcome.
+trait ServerTransport {
+    fn next_application(&mut self) -> Result<Option<ApplicationRequest>>;
+    fn reverse(&mut self, id: u64, method: HostMethod, disconnected: &'static str,
+        mismatched: &'static str) -> Result<HostResponse>;
+    fn application_reply(&mut self, id: u64, result: WireResult<Reply>) -> Result<()>;
+}
+// Match the original direct serve lifetime: drop output before input.
+struct DirectTransport<R,W>{output:W,input:R}
+impl<R:Read,W:Write> ServerTransport for DirectTransport<R,W>{
+    fn next_application(&mut self)->Result<Option<ApplicationRequest>>{
+        let Some(frame)=read_frame(&mut self.input)? else{return Ok(None)};
+        let Some(Direction::ApplicationRequest(req))=frame.direction else{
+            anyhow::bail!("Unexpected RPC direction")
+        };
+        Ok(Some(req))
+    }
+    fn reverse(&mut self,id:u64,method:HostMethod,disconnected:&'static str,mismatched:&'static str)->Result<HostResponse>{
+        write_frame(&mut self.output,&Frame{direction:Some(Direction::HostRequest(HostRequest{
+            request_id:id,method:Some(method)}))})?;
+        let frame=read_frame(&mut self.input)?.context(disconnected)?;
+        let Some(Direction::HostResponse(answer))=frame.direction else{
+            anyhow::bail!("Unexpected Host RPC direction")
+        };
+        ensure!(answer.request_id==id,"{mismatched}");
+        Ok(answer)
+    }
+    fn application_reply(&mut self,id:u64,result:WireResult<Reply>)->Result<()>{
+        write_frame(&mut self.output,&reply(id,result))
+    }
+}
+
+/// Private inherited full-duplex stream. The caller retains the existing
+/// synchronous borrowed-stream semantics; no Send/'static bound, background
+/// reader, extra capability, or different shutdown semantics are introduced.
+pub fn serve(scope:ReadScope,input:impl Read,output:impl Write)->Result<()>{
+    dispatch_transport(scope,DirectTransport{input,output})
+}
+fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->Result<()>{
     let mut initialized = false;
     let mut last = 0;
     let mut preview = PreviewAvailability::Unspecified;
     let mut host_id=0u64;
-    while let Some(frame) = read_frame(&mut input)? {
-        let Some(Direction::ApplicationRequest(req)) = frame.direction else {
-            anyhow::bail!("Unexpected RPC direction")
-        };
+    while let Some(req) = transport.next_application()? {
         let method = match req.method {
             Some(method) => method,
             None => {
@@ -616,7 +653,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                     last = req.request_id;
                     RpcError::new(-32601, "Application method unsupported in protocol v1")
                 };
-                write_frame(&mut output, &reply(req.request_id, Err(error)))?;
+                transport.application_reply(req.request_id,Err(error))?;
                 continue;
             }
         };
@@ -646,26 +683,9 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                             host_id+=1;
                             // This is a daemon-originated Host request, not a
                             // request echo. IDs are separate by direction.
-                            write_frame(
-                                &mut output,
-                                &Frame {
-                                    direction: Some(Direction::HostRequest(HostRequest {
-                                        request_id: host_id,
-                                        method: Some(HostMethod::PreviewCapability(
-                                            PreviewCapability {
-                                                kind: DocumentKind::Pdf as i32,
-                                            },
-                                        )),
-                                    })),
-                                },
-                            )?;
-                            let answer = read_frame(&mut input)?.ok_or_else(|| {
-                                anyhow::anyhow!("Host disconnected during reverse request")
-                            })?;
-                            let Some(Direction::HostResponse(answer)) = answer.direction else {
-                                anyhow::bail!("Unexpected Host RPC direction")
-                            };
-                            ensure!(answer.request_id == host_id, "Mismatched reverse Host RPC ID");
+                            let answer=transport.reverse(host_id,HostMethod::PreviewCapability(PreviewCapability{
+                                kind:DocumentKind::Pdf as i32,
+                            }),"Host disconnected during reverse request","Mismatched reverse Host RPC ID")?;
                             preview = match answer.result {
                                 Some(HostReply::Preview(r)) => {
                                     match PreviewAvailability::try_from(r.availability) {
@@ -696,9 +716,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                     Some(owner)=>match owner.replacement_prepare(request){
                         Err(e)=>Err(e),Ok(prepared)=>{
                             host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewNativeTaskReplacement(prepared.challenge.clone()))}))})?;
-                            let frame=read_frame(&mut input)?.context("Host disconnected during native task replacement review")?;
-                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};ensure!(answer.request_id==host_id,"Mismatched reverse Host task replacement review ID");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeTaskReplacement(prepared.challenge.clone()),
+                                "Host disconnected during native task replacement review","Mismatched reverse Host task replacement review ID")?;
                             match answer.result{Some(HostReply::NativeTaskReplacementDecision(decision))=>owner.replacement_finish(prepared,decision).map(Reply::NativeTaskReplacementResult),_=>Err(crate::native_task_replacement::denied())}
                         }
                     }
@@ -709,9 +728,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                     Some(owner)=>match owner.resident_prepare(request){
                         Err(e)=>Err(e),Ok(prepared)=>{
                             host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewNativeResidentAction(prepared.challenge.clone()))}))})?;
-                            let frame=read_frame(&mut input)?.context("Host disconnected during native resident review")?;
-                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};ensure!(answer.request_id==host_id,"Mismatched reverse Host resident review ID");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeResidentAction(prepared.challenge.clone()),
+                                "Host disconnected during native resident review","Mismatched reverse Host resident review ID")?;
                             match answer.result{Some(HostReply::NativeResidentActionDecision(decision))=>owner.resident_finish(prepared,decision).map(Reply::NativeResidentControlResult),_=>Err(RpcError::new(-32166,"Exact native resident owner review denied or unavailable"))}
                         }
                     }
@@ -722,9 +740,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                     Some(owner)=>match owner.graph_prepare(request){
                         Err(e)=>Err(e),Ok(prepared)=>{
                             host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewNativeGraphAction(prepared.challenge.clone()))}))})?;
-                            let frame=read_frame(&mut input)?.context("Host disconnected during native graph review")?;
-                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};ensure!(answer.request_id==host_id,"Mismatched reverse Host graph review ID");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeGraphAction(prepared.challenge.clone()),
+                                "Host disconnected during native graph review","Mismatched reverse Host graph review ID")?;
                             match answer.result{Some(HostReply::NativeGraphActionDecision(decision))=>owner.graph_finish(prepared,decision).map(Reply::NativeGraphControlResult),_=>Err(RpcError::new(-32162,"Exact native graph owner review denied or unavailable"))}
                         }
                     }
@@ -735,9 +752,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                     Some(owner)=>match owner.prepare(request){
                         Err(e)=>Err(e),Ok(prepared)=>{
                             host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewNativeResearchAction(prepared.challenge.clone()))}))})?;
-                            let frame=read_frame(&mut input)?.context("Host disconnected during native research review")?;
-                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeResearchAction(prepared.challenge.clone()),
+                                "Host disconnected during native research review","Mismatched reverse Host review ID")?;
                             match answer.result{Some(HostReply::NativeResearchActionDecision(decision))=>owner.finish(prepared,decision).map(Reply::NativeResearchControlResult),_=>Err(RpcError::new(-32152,"Exact native research owner review denied or unavailable"))}
                         }
                     }
@@ -750,11 +766,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         Ok(prepared)=>{
                             host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
                             ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{
-                                request_id:host_id,method:Some(HostMethod::ReviewNativeIndependentAction(prepared.challenge.clone()))}))})?;
-                            let frame=read_frame(&mut input)?.context("Host disconnected during native Agent review")?;
-                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
-                            ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewNativeIndependentAction(prepared.challenge.clone()),
+                                "Host disconnected during native Agent review","Mismatched reverse Host review ID")?;
                             match answer.result{
                                 Some(HostReply::NativeIndependentActionDecision(decision))=>agent.finish(prepared,decision).map(Reply::NativeIndependentControlResult),
                                 _=>Err(RpcError::new(-32142,"Exact native owner review denied or unavailable")),
@@ -773,11 +786,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                             Ok(Some(prepared))=>{
                                 host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
                                 ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                                write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{
-                                    request_id:host_id,method:Some(HostMethod::ReviewNativeIndependentAuth(prepared.challenge.clone()))}))})?;
-                                let frame=read_frame(&mut input)?.context("Host disconnected during native Agent auth review")?;
-                                let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
-                                ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                                let answer=transport.reverse(host_id,HostMethod::ReviewNativeIndependentAuth(prepared.challenge.clone()),
+                                    "Host disconnected during native Agent auth review","Mismatched reverse Host review ID")?;
                                 let decision=match answer.result{Some(HostReply::NativeIndependentAuthDecision(v))=>Some(v),_=>None};
                                 agent.finish_auth(prepared,decision).and_then(|()|agent.status(&request)).map(Reply::NativeIndependentStatus)
                             }
@@ -792,10 +802,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         Ok(prepared)=>{
                             host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
                             ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewInboundMcpControl(prepared.challenge.clone()))}))})?;
-                            let frame=read_frame(&mut input)?.context("Host disconnected during native MCP review")?;
-                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
-                            ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewInboundMcpControl(prepared.challenge.clone()),
+                                "Host disconnected during native MCP review","Mismatched reverse Host review ID")?;
                             match answer.result{
                                 Some(HostReply::InboundMcpControlDecision(decision))=>mcp.finish(prepared,decision).map(Reply::InboundMcpControlResult),
                                 _=>Err(RpcError::new(-32092,"Native owner review unavailable or cancelled")),
@@ -811,10 +819,8 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         Ok(prepared)=>{
                             host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
                             ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
-                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewAgentSettingsRole(prepared.challenge.clone()))}))})?;
-                            let frame=read_frame(&mut input)?.context("Host disconnected during role review")?;
-                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
-                            ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            let answer=transport.reverse(host_id,HostMethod::ReviewAgentSettingsRole(prepared.challenge.clone()),
+                                "Host disconnected during role review","Mismatched reverse Host review ID")?;
                             match answer.result{
                                 Some(HostReply::AgentSettingsRoleDecision(decision))=>settings.finish(prepared,decision).map(Reply::AgentSettingsRoleResult),
                                 Some(HostReply::Error(_))=>Err(RpcError::new(-32072,"Native owner review unavailable or cancelled")),
@@ -827,7 +833,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                 scope.dispatch(method, preview)
             }
         };
-        write_frame(&mut output, &reply(req.request_id, result))?;
+        transport.application_reply(req.request_id,result)?;
     }
     // On normal inherited-stdio EOF, report the actual cleanup result.
     // Drop still attempts cancellation/reap on an unexpected transport
@@ -837,4 +843,154 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
     if let Some(agent)=scope.native_independent_agent.as_mut(){agent.shutdown()?;}
     if let Some(owner)=scope.native_research_owner.as_mut(){owner.shutdown()?;}
     Ok(())
+}
+
+#[cfg(test)]
+mod direct_transport_tests{
+    use super::*;
+    use std::{cell::Cell,io::{self,Cursor},rc::Rc};
+
+    fn app(id:u64,method:Method)->Frame{
+        Frame{direction:Some(Direction::ApplicationRequest(ApplicationRequest{request_id:id,method:Some(method)}))}
+    }
+    fn host(id:u64,result:HostReply)->Frame{
+        Frame{direction:Some(Direction::HostResponse(HostResponse{request_id:id,result:Some(result)}))}
+    }
+    fn preview_method()->HostMethod{
+        HostMethod::PreviewCapability(PreviewCapability{kind:DocumentKind::Pdf as i32})
+    }
+    fn preview_reply()->HostReply{
+        HostReply::Preview(PreviewResult{availability:PreviewAvailability::Supported as i32})
+    }
+    // Borrowed, deliberately !Send streams. Every frame read proves that
+    // the preceding reply/challenge has already flushed, not merely that
+    // the final byte sequence happens to come out in the right order.
+    struct PhasedInput{
+        wire:Cursor<Vec<u8>>,ends:Vec<u64>,flushed:Rc<Cell<usize>>,
+    }
+    impl Read for PhasedInput{
+        fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+            let at=self.wire.position();
+            let phase=self.ends.iter().position(|end|at<*end).unwrap_or(self.ends.len());
+            assert_eq!(self.flushed.get(),phase,"direct reader crossed an unflushed reply");
+            let max=self.ends.get(phase).map(|end|(*end-at) as usize).unwrap_or(0).min(buf.len());
+            if max==0{return Ok(0)}
+            self.wire.read(&mut buf[..max])
+        }
+    }
+    struct CapturedOutput{wire:Vec<u8>,flushed:Rc<Cell<usize>>}
+    impl Write for CapturedOutput{
+        fn write(&mut self,buf:&[u8])->io::Result<usize>{self.wire.extend_from_slice(buf);Ok(buf.len())}
+        fn flush(&mut self)->io::Result<()>{self.flushed.set(self.flushed.get()+1);Ok(())}
+    }
+    #[test]
+    fn direct_serve_borrowed_streams_preserve_reverse_flush_and_serial_reply_order()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?.join("library");
+        drop(litshop_core::Library::open(&root)?);
+        let scope=ReadScope::open(&root,None)?;
+        let init=app(7,Method::Initialize(Initialize{protocol_version:1,client_name:"direct fixture".into(),
+            host:Some(HostCapabilities{preview_capability:true,native_owner_rules_read:true,native_research_review:true,..Default::default()})}));
+        let mut wire=vec![];let mut ends=vec![];
+        for frame in [init,host(1,preview_reply()),app(7,Method::Capabilities(Empty{})),app(8,Method::Capabilities(Empty{}))]{
+            write_frame(&mut wire,&frame)?;ends.push(wire.len() as u64);
+        }
+        let flushed=Rc::new(Cell::new(0));
+        let mut input=PhasedInput{wire:Cursor::new(wire),ends,flushed:flushed.clone()};
+        let mut output=CapturedOutput{wire:vec![],flushed:flushed.clone()};
+        serve(scope,&mut input,&mut output)?;
+        assert_eq!(flushed.get(),4);
+        let mut replies=output.wire.as_slice();
+        assert_eq!(read_frame(&mut replies)?,Some(Frame{direction:Some(Direction::HostRequest(HostRequest{
+            request_id:1,method:Some(preview_method())}))}));
+        let first=read_frame(&mut replies)?.context("Missing initialize reply")?;
+        let Some(Direction::ApplicationResponse(first))=first.direction else{panic!("Unexpected reply direction")};
+        assert_eq!(first.request_id,7);
+        let Some(Reply::Capabilities(caps))=first.result else{panic!("Missing capabilities")};
+        assert_eq!(caps.host_pdf_preview,PreviewAvailability::Supported as i32);
+        assert!(caps.library_read&&!caps.native_owner_rules_read&&!caps.native_research_owner&&!caps.mutation);
+        let duplicate=read_frame(&mut replies)?.context("Missing duplicate response")?;
+        assert_eq!(duplicate,reply(7,Err(RpcError::new(-32600,"Request ID must increase"))));
+        let last=read_frame(&mut replies)?.context("Missing subsequent capabilities")?;
+        assert_eq!(last,reply(8,Ok(Reply::Capabilities(caps))));
+        assert!(read_frame(&mut replies)?.is_none());
+        Ok(())
+    }
+
+    // An Initialize requesting a reverse preview is the only legal input.
+    // If the server attempts a second read after a failed challenge write or
+    // flush, the test must fail rather than quietly observing an EOF.
+    struct InitialOnlyInput{wire:Cursor<Vec<u8>>}
+    impl Read for InitialOnlyInput{
+        fn read(&mut self,buf:&mut [u8])->io::Result<usize>{
+            assert!(self.wire.position()<(self.wire.get_ref().len() as u64),"read attempted after failed reverse output");
+            self.wire.read(buf)
+        }
+    }
+    struct FailedChallengeOutput{fail_flush:bool,wire:Vec<u8>,flush_attempted:bool}
+    impl Write for FailedChallengeOutput{
+        fn write(&mut self,buf:&[u8])->io::Result<usize>{
+            if !self.fail_flush{return Err(io::Error::new(io::ErrorKind::BrokenPipe,"controlled reverse write failure"))}
+            self.wire.extend_from_slice(buf);Ok(buf.len())
+        }
+        fn flush(&mut self)->io::Result<()>{
+            self.flush_attempted=true;
+            Err(io::Error::new(io::ErrorKind::BrokenPipe,"controlled reverse flush failure"))
+        }
+    }
+    #[test]
+    fn direct_serve_reverse_output_failure_propagates_before_any_reverse_read()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?.join("library");
+        drop(litshop_core::Library::open(&root)?);
+        let frame=app(9,Method::Initialize(Initialize{protocol_version:1,client_name:"output fault fixture".into(),
+            host:Some(HostCapabilities{preview_capability:true,..Default::default()})}));
+        let mut wire=vec![];write_frame(&mut wire,&frame)?;
+        for fail_flush in [false,true]{
+            let scope=ReadScope::open(&root,None)?;
+            let mut input=InitialOnlyInput{wire:Cursor::new(wire.clone())};
+            let mut output=FailedChallengeOutput{fail_flush,wire:vec![],flush_attempted:false};
+            let failure=serve(scope,&mut input,&mut output).unwrap_err();
+            assert_eq!(input.wire.position(),wire.len() as u64);
+            assert_eq!(failure.downcast_ref::<io::Error>().map(io::Error::kind),Some(io::ErrorKind::BrokenPipe));
+            assert_eq!(failure.to_string(),if fail_flush{"controlled reverse flush failure"}else{"controlled reverse write failure"});
+            assert_eq!(output.flush_attempted,fail_flush);
+            if fail_flush{
+                // Bytes received by this sink are not a successful flush or
+                // a delivered review. There must be no application reply.
+                let mut written=output.wire.as_slice();
+                assert_eq!(read_frame(&mut written)?,Some(Frame{direction:Some(Direction::HostRequest(HostRequest{
+                    request_id:1,method:Some(preview_method())}))}));
+                assert!(read_frame(&mut written)?.is_none());
+            }else{assert!(output.wire.is_empty());}
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_transport_reverse_rejects_eof_wrong_direction_id_and_truncation_without_extra_reply()->Result<()>{
+        let challenge=Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:3,method:Some(preview_method())}))};
+        let mut wrong_id=vec![];write_frame(&mut wrong_id,&host(4,preview_reply()))?;
+        let mut wrong_direction=vec![];write_frame(&mut wrong_direction,&app(3,Method::Capabilities(Empty{})))?;
+        for (wire,expected) in [(vec![],Some("Exact reverse disconnected")),
+            (wrong_id,Some("Exact reverse identity mismatch")),(wrong_direction,Some("Unexpected Host RPC direction")),
+            (vec![0,0,0,2,0x0a],None)]{
+            let mut input=wire.as_slice();let mut output=vec![];
+            let err=DirectTransport{input:&mut input,output:&mut output}
+                .reverse(3,preview_method(),"Exact reverse disconnected","Exact reverse identity mismatch").unwrap_err();
+            if let Some(expected)=expected{assert_eq!(err.to_string(),expected)}
+            let mut frames=output.as_slice();assert_eq!(read_frame(&mut frames)?,Some(challenge.clone()));
+            assert!(read_frame(&mut frames)?.is_none());
+        }
+        let mut data=vec![];let unsolicited=host(1,preview_reply());write_frame(&mut data,&unsolicited)?;
+        let mut input=data.as_slice();let mut output=vec![];
+        let err=DirectTransport{input:&mut input,output:&mut output}.next_application().unwrap_err();
+        assert_eq!(err.to_string(),"Unexpected RPC direction");assert!(output.is_empty());
+        // The transport must not convert a valid Host error into approval
+        // or a framing error: the existing dispatcher decides the result.
+        let mut data=vec![];let error_reply=HostReply::Error(RpcError::new(-32602,"Fixture host declined"));
+        write_frame(&mut data,&host(3,error_reply.clone()))?;
+        let response=DirectTransport{input:data.as_slice(),output:Vec::new()}
+            .reverse(3,preview_method(),"Exact reverse disconnected","Exact reverse identity mismatch")?;
+        assert_eq!(response.result,Some(error_reply));
+        Ok(())
+    }
 }
