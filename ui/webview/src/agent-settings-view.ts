@@ -257,6 +257,27 @@ export class AgentSettingsView {
       select.disabled=!s.capabilities.editWorkspacePolicy||!row.allowedModes?.length||this.busy;select.setAttribute('aria-label',operationNames[lang][row.operation]+' · '+t.mode);select.addEventListener('change',()=>{const value=select.value as PolicyMode;select.value=row.mode!;this.request({kind:'set_policy_mode',operation:row.operation,mode:value})});mode.append(select)}tr.append(mode);table.append(tr)}
     body.append(table);return body;
   }
+  private ownerRules(s:SettingsSnapshot,lang:Lang){
+    const zh=lang==='zh-CN',body=el('div','agent-resource-list');
+    body.append(el('small','agent-settings-muted',zh?'已读取的 Rules 快照 · 仅用于后续启动，不更新运行中会话':'Saved Rules snapshot · future launches only; active sessions unchanged'));
+    for(const level of ['global','research','task'] as const){
+      const layer=s.ownerRules?.find(r=>r.level===level),group=el('section','agent-resource-group');
+      const label=level==='global'?(zh?'全局':'Global'):level==='research'?(zh?'研究':'Research'):(zh?'任务':'Task');
+      group.append(el('h4','',label+(layer?.title?' · '+layer.title:'')));
+      if(!layer)group.append(el('small','agent-settings-muted',zh?'未选中或不可读':'Not selected or unavailable'));
+      else{
+        group.append(el('small','agent-settings-muted',(zh?'已保存版本 ':'Saved revision ')+layer.savedRevision+' · '+(zh?'只读':'Read only')));
+        if(!layer.rules.length)group.append(el('small','agent-settings-muted',zh?'未设置规则':'No saved rules'));
+        for(const rule of layer.rules){
+          const line=el('div','agent-resource-row'),content=el('div','agent-rule-text',rule);
+          content.style.whiteSpace='pre-wrap';content.style.overflowWrap='anywhere';content.style.minWidth='0';
+          line.append(content);group.append(line);
+        }
+      }
+      body.append(group);
+    }
+    return body;
+  }
   private resources(s:SettingsSnapshot,lang:Lang,module:ResourceModule){
     const t=labels[lang],body=el('div','agent-resource-list');
     if(s.resources===undefined||!s.resources.some(r=>r.module===module)){body.append(el('small','agent-settings-muted',t.unavailable));return body;}
@@ -364,6 +385,7 @@ export class AgentSettingsView {
       if(s?.roleBindings){const b=el('div','agent-binding-list');for(const r of s.roleBindings){const row=el('div','agent-binding-row');row.append(el('span','agent-role-tag',fullRoleName(lang,r.role)),el('span','',r.name));if(r.preferred)row.append(el('small','',t.preferred));if(!r.available)row.append(el('small','agent-settings-muted',t.unavailable));b.append(row)}list.append(section(t.roles,[b]))}
       if(s?.scope?.workspaceId)list.append(section(t.policy,[this.policy(s,lang)]));
     }else if(!s)list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
+    else if(this.module==='rules'&&this.ownerChannel)list.append(this.ownerRules(s,lang));
     else list.append(this.resources(s,lang,this.module));
     if(s){const card=this.pending(s,lang);if(card)list.append(card)}
     detail.append(list);

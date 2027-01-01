@@ -15,9 +15,38 @@ fn fixture()->Result<Fixture>{let temp=tempfile::tempdir()?;let root=temp.path()
     let control=project.root().join("schedule");std::fs::create_dir(&control)?;let mut store=StudyStore::create(&control,"Native owner fixture","")?;let task_id=store.add_task(TaskSpec{title:"Terminal fixture".into(),prompt:"Synthetic historical authored input".into(),dependencies:vec![],parent_id:None,prompt_config:None})?;
     let before=store.snapshot()?.tasks[0].revision;let claim=store.claim_ready(1,&BTreeMap::from([(task_id.clone(),before)]))?.remove(0);store.mark_running(&task_id,&claim.run_id)?;store.finish(&task_id,&claim.run_id,TaskStatus::Succeeded,"Synthetic retained result")?;let task_revision=store.snapshot()?.tasks[0].revision;drop(store);
     Ok(Fixture{_temp:temp,library,root:project.root().to_owned(),config,project_id:p.id,generation:p.generation,task_id,task_revision})}
+#[test]
+fn native_scoped_rules_read_uses_exact_current_sole_runner_and_no_provider()->Result<()>{
+    use litshop_research::owner_rule_policy::OwnerRuleEditReview;
+    use litshop_plugins::execution_result_guard::ResultGuard;
+    struct RulesHost;
+    impl HostBridge for RulesHost{
+        fn capabilities(&self)->HostCapabilities{HostCapabilities{native_research_review:true,native_owner_rules_read:true,..Default::default()}}
+        fn preview_capability(&mut self,_:DocumentKind)->PreviewAvailability{PreviewAvailability::Unsupported}
+    }
+    let f=fixture()?;let guard=ResultGuard::default();let registry=f.config.join("agent-profiles.json");
+    let project=StudyProject::open(&f.root,&f.library)?;let snapshot=project.snapshot()?;
+    let store=StudyStore::open(&f.root.join("schedule"))?;
+    OwnerRuleEditReview::prepare_project(&registry,&project,&snapshot,&store,None,vec!["Research scoped rule".into()],&guard)?.approve_project(&store,true,&guard)?;
+    OwnerRuleEditReview::prepare_project(&registry,&project,&snapshot,&store,Some(&f.task_id),vec!["Task scoped rule".into()],&guard)?.approve_project(&store,true,&guard)?;
+    drop(store);let path=f.config.join("study-owner-rules.sqlite3");let before=std::fs::read(&path)?;
+    let mut c=Client::connect_with_native_research_owner(SpawnOptions::new(daemon(),f.library.clone(),"test-native-read-rules"),Box::new(RulesHost),f.root.clone(),f.config.clone(),f.project_id.clone(),f.generation)?;
+    assert!(c.capabilities().native_owner_rules_read);
+    let research=NativeOwnerRuleScope{owner_session:c.capabilities().native_research_session.clone(),level:NativeOwnerRuleLevel::Research as i32,
+        project_id:Some(f.project_id.clone()),project_generation:Some(f.generation),task_id:None,task_revision:None};
+    let project_rows=c.native_owner_rules_read(research.clone())?;assert_eq!(project_rows.rules,vec!["Research scoped rule"]);assert_eq!(project_rows.saved_revision,1);
+    let task=NativeOwnerRuleScope{level:NativeOwnerRuleLevel::Task as i32,task_id:Some(f.task_id.clone()),task_revision:Some(f.task_revision),..research.clone()};
+    let task_rows=c.native_owner_rules_read(task.clone())?;assert_eq!(task_rows.rules,vec!["Task scoped rule"]);assert_eq!(task_rows.saved_revision,1);
+    assert!(c.native_owner_rules_read(NativeOwnerRuleScope{task_revision:Some(f.task_revision+1),..task.clone()}).is_err());
+    assert!(c.native_owner_rules_read(NativeOwnerRuleScope{project_generation:Some(f.generation+1),..research}).is_err());
+    assert_eq!(std::fs::read(&path)?,before);c.stop();
+    let store=StudyStore::open(&f.root.join("schedule"))?;assert!(store.coordinator_progress()?.is_none());assert_eq!(store.snapshot()?.tasks[0].revision,f.task_revision);
+    Ok(())
+}
+
 struct Host{approve:Arc<AtomicBool>,reviews:Arc<AtomicUsize>}
 impl HostBridge for Host{
-    fn capabilities(&self)->HostCapabilities{HostCapabilities{native_research_review:true,..Default::default()}}
+    fn capabilities(&self)->HostCapabilities{HostCapabilities{native_research_review:true,native_owner_rules_read:true,..Default::default()}}
     fn preview_capability(&mut self,_:DocumentKind)->PreviewAvailability{PreviewAvailability::Unsupported}
     fn review_native_research_action(&mut self,review:&ReviewNativeResearchAction)->bool{self.reviews.fetch_add(1,Ordering::AcqRel);assert_eq!(review.request_sha256.len(),64);assert_eq!(review.review_sha256.len(),64);if review.operation==NativeResearchOperation::Start as i32{assert!(review.launch.as_ref().is_some_and(|l|!l.os_contained&&l.working_directory.is_none()));}self.approve.load(Ordering::Acquire)}
 }
@@ -35,6 +64,14 @@ fn native_research_owner_one_writer_review_main_and_manual_actual_actors()->Resu
     let start=ctl(&v,NativeResearchOperation::Start,None,Some(selected(&list)),Some(NativeResearchWorkflow::default()));assert!(c.native_research_control(start.clone()).is_err());assert!(c.native_research_control(start).is_err());assert_eq!(reviews.load(Ordering::Acquire),1);
     approve.store(true,Ordering::Release);let list=c.native_research_profiles(main.clone())?;let v=c.native_research_status(main.clone())?;let start=c.native_research_control(ctl(&v,NativeResearchOperation::Start,None,Some(selected(&list)),Some(NativeResearchWorkflow::default())))?;let epoch=start.session_epoch.context("Main epoch missing")?;
     let v=wait(&mut c,&main,|x|x.can_send)?;assert_eq!(v.session_epoch.as_deref(),Some(epoch.as_str()));assert!(!v.can_start);
+    // Same actual Coordinator progress revision, not the unrelated scheduler
+    // or manual chat revision. Reading saved Rules neither writes a catalog
+    // nor consumes the exact issued Send view or rebuilds its active prompt.
+    let rule_scope=NativeOwnerRuleScope{owner_session:c.capabilities().native_research_session.clone(),level:NativeOwnerRuleLevel::Task as i32,
+        project_id:Some(f.project_id.clone()),project_generation:Some(f.generation),task_id:v.conversation_id.clone(),task_revision:Some(v.revision)};
+    let rules=c.native_owner_rules_read(rule_scope)?;assert_eq!(rules.saved_revision,0);assert!(rules.rules.is_empty());
+    assert!(!f.config.join("study-owner-rules.sqlite3").exists());
+
     let sent=c.native_research_control(ctl(&v,NativeResearchOperation::Send,Some("Synthetic main message".into()),None,None))?;assert!(sent.admitted_turn.is_some()&&sent.history_pending&&!sent.history_persisted);
     let v=wait(&mut c,&main,|x|x.can_stop)?;c.native_research_control(ctl(&v,NativeResearchOperation::Stop,None,None,None))?;let _v=wait(&mut c,&main,|x|x.can_send)?;
     let list=c.native_research_profiles(manual.clone())?;let v=c.native_research_status(manual.clone())?;assert!(v.can_start);let started=c.native_research_control(ctl(&v,NativeResearchOperation::Start,None,Some(selected(&list)),None))?;

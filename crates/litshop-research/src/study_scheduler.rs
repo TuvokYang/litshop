@@ -1441,7 +1441,7 @@ fn safe_file(path: &Path, required: bool) -> Result<()> {
 // Bind the live lock and DB to physical file identities as well as paths.
 // This catches accidental directory/lock replacement, without claiming to
 // defend against a hostile local process with equivalent filesystem authority.
-fn file_identity(file: &File) -> Result<(u64, u64)> {
+pub(crate) fn file_identity(file: &File) -> Result<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

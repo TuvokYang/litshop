@@ -1,6 +1,6 @@
 # Owner Rules and event-driven task turns
 
-## Implemented owner backend (no authoring UI yet)
+## Implemented owner backend and native authoring source
 
 Global, research, and exact-task owner Rules are bounded lists of text in the
 device-private SQLite catalog beside the saved Agent registry. They are not
@@ -10,7 +10,16 @@ and saves a new version (including an empty version for clearing). The
 catalog is existing-only during launch capture; missing means no configured
 Rules, while an invalid/replaced catalog is an error. The v1 schema admits
 only the exact Rules table and its primary-key index, rechecked inside
-read/write transactions; triggers, views or added columns are rejected. Rules are portable
+read/write transactions; triggers, views or added columns are rejected.
+Both the held owner edit and frozen launch capture the physical identity of
+every existing local settings-parent directory component and its canonical
+spelling, independently from the catalog file's identity or absence. The
+same no-link/no-reparse chain and catalog witness are checked before and
+after opening (including first create), inside schema/read/write transactions
+and before/after commit; a new empty same-path directory or an unchanged
+catalog moved into different ancestry cannot reuse an older review. This
+is a cooperative owner-storage integrity fence, not an OS sandbox promising
+protection against every post-check concurrent filesystem race. Rules are portable
 text: the existing local-path and disclosure guards reject known credential
 content and private path patterns.
 
@@ -34,6 +43,28 @@ host-owned work batches. Historical/manual independent conversation
 replay is not a new delegated attempt; no implicit Rules injection into
 that recovery lane. This is device-local owner state, not an automatic
 portable research-archive Rules migration.
+
+Native GPUI Rules settings keep existing profile rules and expose a separate
+Global Rules action. The actual selected research has Research Rules in its
+existing task-board menu; exact Task Rules in the selected task menu; the
+Coordinator header exposes both research and actual Coordinator task scope.
+Standalone device settings do not synthesize a research or open another
+scheduler. The scoped dialog uses the sole current StudyRunner and its live
+result guard, captures the selected project generation and task revision, and
+refuses any changed selection, scope, registry or scheduler owner. The
+initial read pins the original row and database identity; editing only
+changes the proposed list without replacing that CAS. Each of the up to
+eight ordered entries preserves its own exact multiline text (maximum 1024
+UTF-8 bytes); the explicit review escapes controls and invisible formatting,
+shows current and proposed rows, and labels an empty proposal as clearing.
+Apply consumes one held review; Cancel does not save; no-change does not
+create or increment the catalog. Interactive SQLite waits are limited to
+75ms at each lock admission; busy or stale review requires reopening, rather
+than holding the UI for the standard backend's 2s timeout. Saving does not
+refresh prompts, profiles, graph bindings or active actors. A committed save
+returns a versioned receipt and notice; a later display failure cannot justify
+repeating the same edit. This is a source checkpoint pending locked actual
+GPUI/owner Rules acceptance. Native read/authoring RPC is separate.
 
 ## Next: typed event-to-turn templates (design only)
 

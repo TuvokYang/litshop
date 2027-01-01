@@ -62,7 +62,16 @@ export interface AgentProfileRow {
 export interface ResourceRow {id:string;revision:number;name:string;level:ResourceLevel;module:ResourceModule;selected:boolean;effective:boolean;applied?:boolean;editable:boolean}
 export interface WorkspacePolicyRow {operation:PolicyOperation;inside:boolean;outside:boolean;insideEditable:boolean;outsideEditable:boolean;effectiveInside?:boolean;effectiveOutside?:boolean;reviewerAvailable?:boolean;mode?:PolicyMode;allowedModes?:PolicyMode[]}
 export interface RoleBindingRow {id:string;revision:number;role:ResearchAgentRole;name:string;profileId:string;profileRevision?:number;preferred:boolean;available:boolean}
+/** Saved owner Rules, read-only native projection. No scope UUID, owner
+ * session, path, edit permission or active-prompt claim is shown to WebView. */
+export interface OwnerRuleLayer {
+  level:'global'|'research'|'task';savedRevision:string;title?:string;rules:string[];
+}
+export function validOwnerRuleText(v:unknown):v is string{
+  return typeof v==='string'&&!!v.trim()&&new TextEncoder().encode(v).length<=1024&&!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(v)&&!/\p{Cs}/u.test(v);
+}
 export interface SettingsSnapshot {
+  ownerRules?:OwnerRuleLayer[];
   version:1;viewId:string;revision:number;locale:'zh-CN'|'en-US';scope?:ScopeIdentity;
   profiles?:AgentProfileRow[];roleBindings?:RoleBindingRow[];
   resources?:ResourceRow[];workspacePolicy?:WorkspacePolicyRow[];
@@ -157,8 +166,14 @@ const workspace=(v:unknown)=>only(v,['operation','inside','outside','insideEdita
 const roleBinding=(v:unknown)=>only(v,['id','revision','role','name','profileId','profileRevision','preferred','available'])&&id(v.id)&&pos(v.revision)&&one(v.role,researchAgentRoles)&&text(v.name,256)&&id(v.profileId)&&opt(v.profileRevision,pos)&&bool(v.preferred)&&bool(v.available)&&(!v.available||v.profileRevision!==undefined);
 const capabilityKeys=['editRoles','editWorkspacePolicy','editResource','reviewPending','addProfile','editProfile','deleteProfile'] as const;
 const pending=(v:unknown)=>only(v,['id','revision','operation','title','description','target','scope','options'])&&id(v.id)&&pos(v.revision)&&one(v.operation,policyOperations)&&text(v.title,256)&&opt(v.description,x=>text(x,4096))&&opt(v.target,x=>text(x,1024))&&one(v.scope,['inside','outside'])&&rows(v.options,8,x=>only(x,['id','label'])&&id(x.id)&&text(x.label,128),'id')&&(v.options as unknown[]).length>0;
+function validOwnerRuleLayer(v:unknown):v is OwnerRuleLayer{
+ return only(v,['level','savedRevision','title','rules'])&&one(v.level,['global','research','task'])&&
+ typeof v.savedRevision==='string'&&/^(0|[1-9][0-9]{0,19})$/.test(v.savedRevision)&&BigInt(v.savedRevision)<=18446744073709551615n&&
+ opt(v.title,x=>text(x,256))&&(v.level!=='global'||v.title===undefined)&&list(v.rules,8,validOwnerRuleText)&&
+ (v.savedRevision!=='0'||(v.rules as unknown[]).length===0);
+}
 export function decodeAgentSettings(value:unknown,ownerChannel:boolean):SettingsSnapshot|undefined {
-  if(!only(value,['version','viewId','revision','locale','scope','profiles','roleBindings','resources','workspacePolicy','capabilities','pending'])||value.version!==1||!id(value.viewId)||!pos(value.revision)||!one(value.locale,['zh-CN','en-US'])||!opt(value.scope,identity)||!opt(value.profiles,x=>rows(x,64,profile,'id'))||!opt(value.roleBindings,x=>rows(x,256,roleBinding,'id'))||!opt(value.resources,x=>rows(x,1536,resource,'id'))||!opt(value.workspacePolicy,x=>rows(x,6,workspace,'operation'))||!only(value.capabilities,capabilityKeys)||!capabilityKeys.every(k=>bool((value.capabilities as Record<string,unknown>)[k]))||!opt(value.pending,pending))return;
+  if(!only(value,['version','viewId','revision','locale','scope','profiles','roleBindings','resources','workspacePolicy','capabilities','pending','ownerRules'])||value.version!==1||!id(value.viewId)||!pos(value.revision)||!one(value.locale,['zh-CN','en-US'])||!opt(value.scope,identity)||!opt(value.profiles,x=>rows(x,64,profile,'id'))||!opt(value.roleBindings,x=>rows(x,256,roleBinding,'id'))||!opt(value.resources,x=>rows(x,1536,resource,'id'))||!opt(value.workspacePolicy,x=>rows(x,6,workspace,'operation'))||!only(value.capabilities,capabilityKeys)||!capabilityKeys.every(k=>bool((value.capabilities as Record<string,unknown>)[k]))||!opt(value.pending,pending)||value.ownerRules!==undefined&&(!ownerChannel||!rows(value.ownerRules,3,validOwnerRuleLayer,'level')))return;
   const s=value as unknown as SettingsSnapshot,c=s.capabilities;
   // Even a forged payload with valid fields cannot turn the unprivileged lane
   // into an owner settings channel. It cannot carry pending private reviews.

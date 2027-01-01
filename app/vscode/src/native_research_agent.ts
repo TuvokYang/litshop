@@ -1,3 +1,5 @@
+import {projectNativeOwnerRules,mainTaskRulesWitness} from './native_owner_rules_model';
+import {NativeOwnerRuleLevel,NativeOwnerRuleScopeSchema} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 // Dedicated native owner stdio. The application read client and HTTP preview
 // cannot enable this lane. Every operation uses an exact consumed daemon view
 // plus native reverse review; never infer an epoch, admission or permission.
@@ -62,7 +64,7 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
  private static readonly actors=new Map<string,ChildProcessWithoutNullStreams>();
  private didExit=false;
  private pending?:Pending;private nextId=1n;private lastHost=0n;private closed=false;private closing?:Promise<void>;private readonly exited:Promise<void>;private callback?:()=>void;
- private originalEnabled=false;private originalIssued?:NativeResidentOriginalList;private residentEnabled=false;private residentIssued?:NativeResidentView;private residentKnown:NativeResidentReference[]=[];private replacementEnabled=false;private graphEnabled=false;private graphIssued?:NativeGraphView;private owner?:string;private selection?:NativeResearchSelection;private scope?:NativeResearchScope;private profileList?:NativeResearchProfiles;private issued?:Status;private views=new Map<string,Status>();private epochs=new Map<string,string>();private reviews=new Set<string>();
+ private rulesReadable=false;private originalEnabled=false;private originalIssued?:NativeResidentOriginalList;private residentEnabled=false;private residentIssued?:NativeResidentView;private residentKnown:NativeResidentReference[]=[];private replacementEnabled=false;private graphEnabled=false;private graphIssued?:NativeGraphView;private owner?:string;private selection?:NativeResearchSelection;private scope?:NativeResearchScope;private profileList?:NativeResearchProfiles;private issued?:Status;private views=new Map<string,Status>();private epochs=new Map<string,string>();private reviews=new Set<string>();
  private mainHistory?:{key:string;result:MainHistoryRead;sampledAt:number};private manualHistory?:{id:string;revision:bigint;history:StandaloneHistory};
  private constructor(private readonly child:ChildProcessWithoutNullStreams,private readonly host:NativeResearchHost,private readonly project:ResearchProject,private readonly projectRoot:string,private readonly configRoot:string,private readonly timeout:number){
   this.exited=new Promise(resolve=>child.once('close',()=>{this.didExit=true;if(NativeResearchAgentClient.actors.get(this.projectRoot)===child)NativeResearchAgentClient.actors.delete(this.projectRoot);resolve();this.callback?.()}));const decoder=new FrameDecoder(f=>this.receive(f));
@@ -78,9 +80,9 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
   NativeResearchAgentClient.actors.set(exact.projectRoot,child);
   const c=new NativeResearchAgentClient(child,host,Object.freeze({...project}),exact.projectRoot,exact.configRoot,timeout),abort=()=>void c.dispose();signal?.addEventListener('abort',abort,{once:true});
   try{
-   const r=await c.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode-native-research',host:{nativeResearchReview:true,nativeTaskReplacementReview:!!host.confirmReplacement,nativeGraphReview:!!host.confirmGraph,nativeResidentReview:!!host.confirmResident,nativeResidentOriginalEditor:!!host.confirmResident&&host.nativeOriginalEditor===true}}});demand(r.case==='capabilities');const v=r.value;
+   const r=await c.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode-native-research',host:{nativeResearchReview:true,nativeOwnerRulesRead:true,nativeTaskReplacementReview:!!host.confirmReplacement,nativeGraphReview:!!host.confirmGraph,nativeResidentReview:!!host.confirmResident,nativeResidentOriginalEditor:!!host.confirmResident&&host.nativeOriginalEditor===true}}});demand(r.case==='capabilities');const v=r.value;
    demand(v.protocolVersion===1&&v.maxFrameBytes===MAX_FRAME&&v.maxPage===64&&v.libraryRead&&v.nativeResearchOwner&&uuid(v.nativeResearchSession)&&!v.researchRead&&!v.researchProgress&&!v.researchProgressSession&&!v.researchCoordinatorProgress&&!v.researchCoordinatorHistory&&!v.researchTaskHistory&&!v.researchHandoffHistory&&!v.researchEvidence&&!v.researchBoardSignals&&!v.researchArchiveOwner&&!v.researchArchiveSession&&!v.researchProgressEvents&&!v.agentSettingsOwner&&!v.agentSettingsSession&&!v.inboundMcpOwner&&!v.inboundMcpSession&&!v.independentChatRead&&!v.independentChatCreate&&!v.independentChatSession&&!v.independentAgentRuntime&&!v.independentAgentSession&&!v.nativeIndependentAgentOwner&&!v.nativeIndependentAgentSession&&!v.nativeIndependentAgentAuth&&!v.syntheticAgentRuntime&&!v.syntheticAgentSession&&!v.mutation&&!v.ownerSession&&!v.eventSubscription&&!v.committedEventPoll&&!v.metadataRecovery&&!v.workspaceBridge&&!v.agentRuntimeBridge&&!signal?.aborted);
-   demand((!v.nativeTaskReplacement||!!host.confirmReplacement)&&(!v.nativeGraphControl||!!host.confirmGraph)&&(!v.nativeResidentVerification||!!host.confirmResident)&&(!v.nativeResidentOriginalSelection||v.nativeResidentVerification&&!!host.confirmResident&&host.nativeOriginalEditor===true));c.replacementEnabled=v.nativeTaskReplacement;c.originalEnabled=v.nativeResidentOriginalSelection;c.residentEnabled=v.nativeResidentVerification;c.graphEnabled=v.nativeGraphControl;c.owner=v.nativeResearchSession;return c;
+   demand((!v.nativeTaskReplacement||!!host.confirmReplacement)&&(!v.nativeGraphControl||!!host.confirmGraph)&&(!v.nativeResidentVerification||!!host.confirmResident)&&(!v.nativeResidentOriginalSelection||v.nativeResidentVerification&&!!host.confirmResident&&host.nativeOriginalEditor===true));c.rulesReadable=v.nativeOwnerRulesRead;c.replacementEnabled=v.nativeTaskReplacement;c.originalEnabled=v.nativeResidentOriginalSelection;c.residentEnabled=v.nativeResidentVerification;c.graphEnabled=v.nativeGraphControl;c.owner=v.nativeResearchSession;return c;
   }catch(error){await c.dispose();throw error}finally{signal?.removeEventListener('abort',abort)}
  }
  get isClosed(){return this.closed}
@@ -97,6 +99,26 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
   demand(this.owner&&!this.closed&&!this.pending&&safe(selection.title,512)&&!!selection.title.trim()&&(selection.kind==='coordinator'?selection.role==='coordinator':canonicalId(selection.taskId)&&positive(selection.taskRevision)&&selection.role in roles));
   this.selection=Object.freeze(structuredClone(selection));this.scope=create(NativeResearchScopeSchema,{ownerSession:this.owner,projectId:this.project.id,projectGeneration:this.project.generation,target:selection.kind==='coordinator'?Target.MAIN:Target.MANUAL,...(selection.kind==='manual'?{taskId:selection.taskId,taskRevision:selection.taskRevision}:{})});
   this.issued=undefined;this.profileList=undefined;this.manualHistory=undefined;
+ }
+ /** No arbitrary WebView scope: only the exact selected native owner
+  * project and, when selected, the held historical task revision. */
+ async readOwnerRules(configRoot:string,projectTitle:string,coordinatorTitle:string){
+  if(!this.rulesReadable||this.closed||configRoot!==this.configRoot||!this.scope||!this.selection||this.pending)return [];
+  const held=this.scope,selection=this.selection;
+  const witness=selection.kind==='manual'?{taskId:selection.taskId,taskRevision:selection.taskRevision}:mainTaskRulesWitness(held,this.issued);
+  const base={ownerSession:held.ownerSession,projectId:held.projectId,projectGeneration:held.projectGeneration};
+  const projectScope=create(NativeOwnerRuleScopeSchema,{...base,level:NativeOwnerRuleLevel.RESEARCH});
+  const read=async(scope:typeof projectScope,title:string)=>{
+   try{const r=await this.exchange({case:'nativeOwnerRulesRead',value:{scope}});demand(r.case==='nativeOwnerRulesView'&&held===this.scope&&selection===this.selection);return projectNativeOwnerRules(scope,r.value,title)}
+   catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e}
+  };
+  const rows=[];
+  try{rows.push(await read(projectScope,projectTitle))}catch(e){if(this.closed||held!==this.scope)throw e}
+  if(witness&&held===this.scope&&!this.closed){
+   const taskScope=create(NativeOwnerRuleScopeSchema,{...base,level:NativeOwnerRuleLevel.TASK,...witness});
+   try{rows.push(await read(taskScope,selection.kind==='manual'?selection.title:coordinatorTitle))}catch(e){if(this.closed||held!==this.scope)throw e}
+  }
+  return held===this.scope&&selection===this.selection?rows:[];
  }
  private key(){demand(this.scope);return this.scope.target===Target.MAIN?'main':this.scope.taskId!+':'+this.scope.taskRevision!}
  async choices(){

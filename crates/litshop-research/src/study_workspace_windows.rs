@@ -1215,6 +1215,14 @@ impl Lease {
         );
         Ok(())
     }
+    pub(super) fn verify_ptc_root_review(&self,lease:&WorkspaceLease,review:&WorkspaceRootReview)->Result<()>{
+        let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+        self.verify(lease)?;review.root.verify()?;
+        ensure!(self.binding.path==review.root.path&&self.binding.literature==review.root.literature
+            &&ids(&self.binding.root)?==ids(&review.root.root)?&&ids(&self.binding.library)?==ids(&review.root.library)?,
+            "PTC workspace binding differs");
+        self.verify(lease)
+    }
     pub(super) fn ptc_workspace_stamp(&self,lease:&WorkspaceLease)->Result<String>{
         let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
         self.verify(lease)?;

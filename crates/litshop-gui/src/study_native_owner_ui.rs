@@ -768,6 +768,14 @@ impl AgentWindow{
                 }).unwrap_or_else(|_|div().id("coordinator-checklist-unavailable"))
             })))
     }
+    fn coordinator_owner_rules_action(&self,cx:&mut Context<Self>)->impl IntoElement{
+        let weak=cx.weak_entity();let has_main=self.scheduler_ui.native_owner.main_id().is_some();
+        Button::new("coordinator-owner-rules").ghost().small().label(i18n::compact("agent.rules.title")).dropdown_menu(move|menu,_,_|{
+            let mut menu=menu;for (scope,key,available) in [(super::super::owner_rules_ui::RuleScope::Research,"agent.rules.research",true),(super::super::owner_rules_ui::RuleScope::Task,"agent.rules.task",has_main)]{
+                let owner=weak.clone();menu=menu.item(PopupMenuItem::new(i18n::text(key)).disabled(!available).on_click(move|_,w,cx|{let _=owner.update(cx,|this,cx|{let r=this.open_owner_rules(scope,w,cx);this.report(r,cx);});}));
+            }menu
+        })
+    }
     pub(super) fn render_native_coordinator(&self,window:&Window,cx:&mut Context<Self>)->Div{
         let ui=&self.scheduler_ui.native_owner;
         let title=ui.main_title().unwrap_or_else(||i18n::text("study.agent.coordinator").to_string());
@@ -779,7 +787,7 @@ impl AgentWindow{
         let live=ui.main_live.as_ref().filter(|(epoch,turn,text)|follow&&!text.is_empty()&&ui.main.as_ref().is_some_and(|v|&v.epoch==epoch&&v.active_turn==Some(*turn))&&!ui.history.iter().any(|h|&h.session_epoch==epoch&&h.turn==*turn&&h.origin==HistoryOrigin::Assistant));
         div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().items_center()
             .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex().items_center().gap_2().py_2()
-                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)).children(self.graph_control_action(cx)).children(self.resident_verification_action(cx)))
+                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)).children(self.graph_control_action(cx)).children(self.resident_verification_action(cx)).child(self.coordinator_owner_rules_action(cx)))
             .children(self.render_coordinator_checklist(cx))
             .children(ui.progress.as_ref().and_then(|p|p.summary.as_ref()).map(|v|div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).text_sm().text_color(rgb(ds::MUTED)).child(approval_visible(&v.value))))
             .child(div().id("native-coordinator-transcript").w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()

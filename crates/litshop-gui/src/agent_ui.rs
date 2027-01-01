@@ -2602,6 +2602,8 @@ mod workspace_policy_ui;
 mod agent_composer_palette;
 #[path="agent_settings_view.rs"]
 mod settings_view;
+#[path="owner_rules_ui.rs"]
+mod owner_rules_ui;
 #[path="agent_settings_extensions_ui.rs"]
 mod settings_extensions;
 #[path="agent_catalog_ui.rs"]

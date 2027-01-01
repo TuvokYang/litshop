@@ -37,6 +37,14 @@ export class NativeResearchBridge<T extends NativeResearchChoice>{
   if(this.disposed||this.retired||this.active)return;this.active=true;this.stopTimer();
   try{await this.read();this.publish(false)}catch{this.fail('unavailable')}finally{this.active=false;this.schedule()}
  }
+ /** Serialize a native-only Rules read with ordinary status polls. No UI
+  * message can call this; it does not rebind or consume an actor view. */
+ async runNativeRead<T>(work:()=>Promise<T>):Promise<T|undefined>{
+  if(this.disposed||this.retired||this.active||!this.ready||!this.current||this.client.isClosed)return;
+  this.active=true;this.stopTimer();this.publish(true);
+  try{const value=await work();return this.disposed||this.client.isClosed?undefined:value}
+  finally{this.active=false;if(!this.disposed&&!this.client.isClosed)this.publish(false);this.schedule()}
+ }
  /** A real native editor command shares the same poll/control serialization.
   * No WebView can call this or supply a source. Do not silently retry. */
  async runNativeExclusive(work:()=>Promise<void>):Promise<boolean>{

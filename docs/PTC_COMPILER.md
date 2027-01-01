@@ -98,3 +98,35 @@ diag codes/positions and `PACKAGE_CHANGED` are separately classified under
 `log/compile.log`. No source snippet, path, schema prose or raw compiler stderr
 is emitted. The exact local workspace stamp is host-only and device-specific;
 it is not a replacement for reviewed current task/generation/transport authority.
+
+## Owner preparation, not compiler execution
+
+`PtcCompilePreparation` accepts the actual already-held reviewed workspace
+lease, a host-selected `StudyProject`, one package ID, the current owner guard
+and the existing `ResultGuard`. It independently compares the physical reviewed
+workspace/library binding even for a matching project UUID, re-observes the
+project generation and exact manifest/source/package identity, and guards raw
+manifest bytes, decoded manifest (including escaped strings and all fields),
+source bytes and the exact owner preview. The displayed decoded authored
+manifest keys and strings must also pass the existing portable-text local
+locator check; recognized POSIX, drive, UNC, file and home locators are refused
+with a fixed error rather than rewritten. Relative paths, normal scientific
+text and public HTTPS references remain unchanged. This is a recognizable
+locator check and not exhaustive path detection; code is not displayed and
+is not subject to the display-only path rule. It never acquires a fresh competing
+workspace lease or grants write rights; review expires within 120 seconds and
+revalidation rejects changed scope/package or a withdrawn owner. The preview
+shows bounded manifest and digests, not source, local absolute paths or credentials.
+
+The application has no accepted managed compiler installation/worker witness or
+production compiler callsite. Therefore `available()` is false and a consumed
+approved `acknowledge_unavailable` returns only `PTC_MANAGED_TOOLCHAIN_UNVERIFIED`
+with `attempted=false` and the exact package digest. It creates **no** log,
+artifact, persistent execution receipt or authority. It cannot be reused as
+permission to compile or execute later. The planned relative log location is
+shown for review, not fabricated as an existing compiler result. Future real
+compile must use a fresh exact owner review including authenticated installed
+runtime/driver/compiler files, bounded safe parser/scratch environment and
+exact diagnostic-write grant/version attribution; no arbitrary interpreter
+paths or automatic native/XML registration. Existing direct compiler fixture
+APIs and declarative recipe behavior are unchanged.

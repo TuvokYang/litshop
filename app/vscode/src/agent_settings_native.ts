@@ -1,3 +1,5 @@
+import {projectNativeOwnerRules} from './native_owner_rules_model';
+import {NativeOwnerRuleLevel,NativeOwnerRuleScopeSchema} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 // Native extension-host transport only. Ordinary ApplicationClient, the
 // browser preview and the progress webview remain unable to initialize this
 // authority. No shell, network listener, agent process or credential access.
@@ -106,6 +108,7 @@ export class NativeAgentSettingsClient{
   private exiting:Promise<void>;
   private closing?:Promise<void>;
   private settingsSession?:string;
+  private rulesReadable=false;
   private issued?:{view:AgentSettingsProfiles;wire:Uint8Array};
   private callback?:()=>void;
   private constructor(child:ChildProcessWithoutNullStreams,private readonly owner:NativeRoleReviewHost,private readonly allowRoleWrites:boolean,private readonly timeout:number){
@@ -130,11 +133,11 @@ export class NativeAgentSettingsClient{
     const c=new NativeAgentSettingsClient(child,owner,exact.roleWrites,timeout);
     const abort=()=>void c.dispose();signal?.addEventListener('abort',abort,{once:true});
     try{
-      const r=await c.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode-owner-settings',host:{agentSettingsOwner:true,agentRoleReview:exact.roleWrites}}});
+      const r=await c.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode-owner-settings',host:{agentSettingsOwner:true,agentRoleReview:exact.roleWrites,nativeOwnerRulesRead:true}}});
       demand(r.case==='capabilities','Expected settings capability');
       const v=r.value;
       demand(v.protocolVersion===1&&!v.nativeResidentOriginalSelection&&!v.nativeResidentVerification&&!v.nativeGraphControl&&!v.nativeTaskReplacement&&!v.nativeResearchOwner&&!v.nativeResearchSession&&v.libraryRead&&!v.researchRead&&!v.mutation&&!v.ownerSession&&!v.committedEventPoll&&!v.metadataRecovery&&!v.eventSubscription&&!v.workspaceBridge&&!v.agentRuntimeBridge&&!v.researchHandoffHistory&&!v.researchEvidence&&!v.researchBoardSignals&&!v.researchProgress&&!v.researchProgressEvents&&v.maxFrameBytes===MAX_FRAME&&v.maxPage===64&&!v.syntheticAgentRuntime&&!v.syntheticAgentSession&&!v.nativeIndependentAgentOwner&&!v.nativeIndependentAgentSession&&!v.nativeIndependentAgentAuth&&!v.inboundMcpOwner&&!v.inboundMcpSession&&v.agentSettingsOwner&&uuid(v.agentSettingsSession)&&v.agentRoleReview===exact.roleWrites&&!signal?.aborted,'Owner settings capability differs from reviewed startup');
-      c.settingsSession=v.agentSettingsSession;return c;
+      c.settingsSession=v.agentSettingsSession;c.rulesReadable=v.nativeOwnerRulesRead;return c;
     }catch(e){await c.dispose();throw e;}finally{signal?.removeEventListener('abort',abort)}
   }
   get isClosed(){return this.closed}
@@ -151,6 +154,18 @@ export class NativeAgentSettingsClient{
       const r=await this.exchange({case:'listAgentSettingsProfiles',value:{settingsSession:this.settingsSession}});
       demand(r.case==='agentSettingsProfiles','Expected actual settings catalog');return this.hold(r.value);
     }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;}
+  }
+  /** Native local owner list only; does not disturb the exact role view. */
+  async readOwnerRules(){
+    if(!this.rulesReadable)return undefined;
+    demand(!this.closed&&this.settingsSession&&!this.current,'Rules connection closed or busy');
+    const scope=create(NativeOwnerRuleScopeSchema,{ownerSession:this.settingsSession,level:NativeOwnerRuleLevel.GLOBAL});
+    try{
+      const r=await this.exchange({case:'nativeOwnerRulesRead',value:{scope}});
+      demand(r.case==='nativeOwnerRulesView','Expected saved owner Rules');
+      return projectNativeOwnerRules(scope,r.value);
+    }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e}
+
   }
   async changeRole(view:AgentSettingsProfiles,profileId:string,profileRevision:number,role:AgentRole,enabled:boolean):Promise<AgentSettingsRoleResult>{
     const issued=this.issued,p=view.profiles.find(row=>row.id===profileId);

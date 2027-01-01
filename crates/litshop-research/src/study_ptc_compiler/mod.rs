@@ -14,6 +14,8 @@ use std::{
 
 mod public_contract;
 pub use public_contract::DeclaredPtcContract;
+mod owner_compile_preview;
+pub use owner_compile_preview::{PtcCompilePreparation,PtcCompilePreview,PtcCompileNotAttempted};
 
 const DIR: &str = ".agents/tools";
 const SOURCE_MAX: usize = 65536;
@@ -88,6 +90,12 @@ fn digest(parts:&[&[u8]])->String {
     let mut h=Sha256::new();
     for p in parts { h.update((p.len() as u64).to_be_bytes());h.update(p); }
     format!("{:x}",h.finalize())
+}
+fn package_sha256(project:uuid::Uuid,scope:&str,snap:&Snapshot)->String{
+    let manifest_path=format!("{DIR}/{}/manifest.json",snap.manifest.id);
+    let entry_path=format!("{DIR}/{}/{}",snap.manifest.id,snap.manifest.entry);
+    digest(&[b"litshop-ptc-package-v1",project.as_bytes(),scope.as_bytes(),manifest_path.as_bytes(),
+        &snap.metadata,entry_path.as_bytes(),&snap.src])
 }
 fn directory(ws:&WorkspaceLease,dir:&str)->Result<Vec<crate::study_workspace::WorkspaceEntry>> {
     let ls=ws.list(Some(&RelativePath::new(dir)?),crate::study_ptc::MAX_TOOL_DIRECTORY_ENTRIES)?;
@@ -208,10 +216,7 @@ impl PtcCompiler {
             log="PACKAGE_CHANGED\n".into();
             let latest=snapshot(ws,id)?;
             ensure!(latest.metadata==snap.metadata&&latest.src==snap.src&&scope==ws.ptc_workspace_stamp()?,"tool source or workspace changed during check");
-            let manifest_path=format!("{DIR}/{id}/manifest.json");
-            let entry_path=format!("{DIR}/{id}/{}",snap.manifest.entry);
-            let package_digest=digest(&[b"litshop-ptc-package-v1",ws.project_id().as_bytes(),scope.as_bytes(),
-                manifest_path.as_bytes(),&snap.metadata,entry_path.as_bytes(),&snap.src]);
+            let package_digest=package_sha256(ws.project_id(),&scope,&snap);
             log="CHECK_OK\n".into(); Ok(CheckedPtcArtifact {
                 id:id.to_owned(),lang:snap.manifest.language,version,sha,bytes,tools:snap.manifest.allowed_tools,
                 project_id:ws.project_id(),workspace_stamp:scope,package_digest,manifest_digest:format!("{:x}",Sha256::digest(&snap.metadata)),
@@ -393,6 +398,69 @@ mod tests {
             assert_eq!(fs::read(s.base.join("log/compile.log"))?,b"CHECK_OK\n");
         }
         Ok(())
+    }
+    fn packaged_starter_fixture()->Result<(tempfile::TempDir,crate::study_project::StudyProject)> {
+        // Use the actual default-enabled authoring asset, not a separately
+        // maintained lookalike manifest or program.
+        let author=crate::study_extensions::builtins().into_iter().find(|r|r.id=="builtin/skills/author-ptc").context("missing PTC authoring asset")?;
+        let body=author.content();
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let library=temp.path().join("library");litshop_core::Library::open(&library)?;
+        let project=crate::study_project::StudyProject::create(&temp.path().join("projects"),&library,"Packaged starters","")?;
+        let root=project.workspace().join(DIR);fs::create_dir_all(&root)?;
+        let manifests=body.split("```json\n").skip(1).map(|s|s.split("```\n").next().unwrap_or(""));
+        let mut count=0;
+        for raw in manifests {
+            let value=decode_manifest(raw.as_bytes())?;
+            if value["version"]==1&&value["schema"].is_null(){
+                let name=value["name"].as_str().context("missing recipe name")?;assert_eq!(name,"ptc_project_brief");
+                fs::write(root.join(format!("{name}.json")),raw.as_bytes())?;
+            }else{
+                let id=value["id"].as_str().context("missing executable package id")?;assert!(is_name(id));
+                let (language,fence,entry)=match id{
+                    "ptc_normalize_title_ts"=>("typescript","```typescript\n","index.ts"),
+                    "ptc_normalize_title_py"=>("python","```python\n","main.py"),
+                    _=>anyhow::bail!("unexpected packaged starter"),
+                };
+                assert_eq!(value["language"],language);assert_eq!(value["entry"],entry);
+                let source=body.split_once(fence).and_then(|(_,v)|v.split_once("```\n")).map(|(v,_)|v).context("missing packaged source")?;
+                let folder=root.join(id);fs::create_dir(&folder)?;fs::write(folder.join("manifest.json"),raw.as_bytes())?;fs::write(folder.join(entry),source.as_bytes())?;
+            }
+            count+=1;
+        }
+        assert_eq!(count,3);
+        Ok((temp,project))
+    }
+    #[test] fn packaged_ptc_starters_are_exact_candidates_not_runtime_registration()->Result<()> {
+        let (_temp,project)=packaged_starter_fixture()?;
+        let review=crate::study_ptc::PtcReview::discover(&project)?;
+        let descriptors=review.descriptors();assert_eq!(descriptors.len(),1);assert_eq!(descriptors[0]["name"],"ptc_project_brief");
+        let ws=project.review_workspace()?.approve(true,WorkspaceRights::READ_ONLY)?;
+        let ids=discover_executable_tools(&ws)?;assert_eq!(ids,["ptc_normalize_title_py","ptc_normalize_title_ts"]);
+        for id in ids {
+            let source=snapshot(&ws,&id)?;let contract=source.manifest.declared_contract()?.context("missing Schema 2 contract")?;
+            validate_manifest_dependencies(&source.manifest.allowed_tools)?;assert!(source.manifest.allowed_tools.is_empty());
+            contract.validate_input(&serde_json::json!({"title":"  Example  "}))?;
+            assert!(contract.validate_input(&serde_json::json!({})).is_err());
+            assert!(contract.validate_input(&serde_json::json!({"title":"x".repeat(257)})).is_err());
+            assert!(!project.workspace().join(DIR).join(&id).join("log").exists());
+        }
+        assert_eq!(crate::study_ptc_runtime::admission(),crate::study_ptc_runtime::Admission::Unavailable);Ok(())
+    }
+    #[test] #[ignore="requires explicitly supplied trusted test toolchains"]
+    fn real_packaged_ptc_starters_pass_offline_compiler_without_execution()->Result<()> {
+        let (_temp,project)=packaged_starter_fixture()?;
+        let ws=project.review_workspace()?.approve(true,WorkspaceRights{list:true,read:true,write:true,delete:false})?;
+        let compiler=install()?;
+        for id in discover_executable_tools(&ws)? {
+            let before=snapshot(&ws,&id)?;let checked=compiler.compile(&ws,&id,true)?;
+            assert!(checked.declared_contract().is_some());
+            let folder=project.workspace().join(DIR).join(&id);
+            assert_eq!(fs::read(folder.join("log/compile.log"))?,b"CHECK_OK\n");
+            assert!(!folder.join("log/execution.log").exists());
+            assert_eq!(snapshot(&ws,&id)?.src,before.src);
+        }
+        assert_eq!(crate::study_ptc_runtime::admission(),crate::study_ptc_runtime::Admission::Unavailable);Ok(())
     }
     #[test] fn linked_entry_and_traversal_rejected()->Result<()>{
         use std::os::unix::fs::symlink;

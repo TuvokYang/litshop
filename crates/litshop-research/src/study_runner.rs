@@ -1148,6 +1148,18 @@ impl NativeHistoricalClaimSettlementReview{
     pub fn task_title(&self)->&str{&self.task_title}
 }
 
+/// A reviewed owner Rules edit belongs to exactly this retained StudyRunner
+/// and the explicitly reviewed device registry. It is not a model tool or
+/// permission. No active attempt/prompt is refreshed when it is saved.
+pub struct NativeOwnerRuleReview{
+    owner:Arc<()>,registry:PathBuf,review:crate::owner_rule_policy::OwnerRuleEditReview,
+}
+impl NativeOwnerRuleReview{
+    pub fn current_rules(&self)->&[String]{self.review.current_rules()}
+    pub fn proposed_rules(&self)->&[String]{self.review.proposed_rules()}
+    pub fn expected_revision(&self)->u64{self.review.expected_revision()}
+    pub fn task_revision(&self)->Option<u64>{self.review.task_revision()}
+}
 /// Native owner-only move-only task replacement preview. No executable
 /// launch or Coordinator tool authority follows from this receipt.
 pub struct NativeTaskReplacementReview {
@@ -1311,6 +1323,29 @@ impl StudyRunner {
     pub fn native_owner_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.live())}
     pub fn root(&self) -> &Path { self.state().store.root() }
     pub fn permanent_task_descriptor_title(&self,id:&str)->Result<Option<String>>{self.state().store.permanent_task_descriptor_title(id)}
+    /// Owner-only Rules read/edit via the existing sole scheduler lease. Do
+    /// not use store_mut(): an already-active attempt retains frozen Rules,
+    /// but the owner may author settings for separately reviewed future work.
+    pub fn prepare_owner_rules_project(&self,registry:&Path,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,task:Option<&str>,next:Vec<String>)->Result<NativeOwnerRuleReview>{
+        let s=self.state();ensure!(!s.faulted&&s.checkpoint_writer.is_some()&&registry.is_absolute(),"Owner rule scheduler unavailable");
+        let review=crate::owner_rule_policy::OwnerRuleEditReview::prepare_project(registry,project,snapshot,&s.store,task,next,&s.sessions.result_guard())?;
+        Ok(NativeOwnerRuleReview{owner:s.owner.clone(),registry:registry.to_owned(),review})
+    }
+    /// GUI click lane: same CAS but at most a short SQLite busy wait. The
+    /// original active attempt remains frozen; a busy owner can reopen.
+    pub fn prepare_owner_rules_project_interactive(&self,registry:&Path,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,task:Option<&str>,next:Vec<String>)->Result<NativeOwnerRuleReview>{
+        let s=self.state();ensure!(!s.faulted&&s.checkpoint_writer.is_some()&&registry.is_absolute(),"Owner rule scheduler unavailable");
+        let review=crate::owner_rule_policy::OwnerRuleEditReview::prepare_project_interactive(registry,project,snapshot,&s.store,task,next,&s.sessions.result_guard())?;
+        Ok(NativeOwnerRuleReview{owner:s.owner.clone(),registry:registry.to_owned(),review})
+    }
+    pub fn set_owner_rules_draft(&self,registry:&Path,review:&mut NativeOwnerRuleReview,next:Vec<String>)->Result<()>{
+        let s=self.state();ensure!(!s.faulted&&s.checkpoint_writer.is_some()&&Arc::ptr_eq(&s.owner,&review.owner)&&registry==review.registry.as_path(),"Owner rule edit binding changed");
+        review.review.set_proposed_rules(next,&s.sessions.result_guard())
+    }
+    pub fn approve_owner_rules_project(&self,registry:&Path,review:NativeOwnerRuleReview,approved:bool)->Result<crate::owner_rule_policy::OwnerRuleEditReceipt>{
+        let s=self.state();ensure!(approved&&!s.faulted&&s.checkpoint_writer.is_some()&&Arc::ptr_eq(&s.owner,&review.owner)&&registry==review.registry.as_path(),"Owner rule approval binding changed");
+        review.review.approve_project(&s.store,true,&s.sessions.result_guard())
+    }
     /// Exact status-only eligibility, suitable for a bounded native owner
     /// poll, never render/model work. No fake draft, launch review or grant.
     pub fn native_task_replacement_available(&self,project:&StudyProject,task:&str,expected:u64)->Result<bool>{

@@ -233,6 +233,7 @@ impl ReadScope {
             native_resident_verification:self.native_research_owner.as_ref().is_some_and(|r|r.resident_enabled()),
             native_resident_original_selection:self.native_research_owner.as_ref().is_some_and(|r|r.resident_original_enabled()),
             native_task_replacement:self.native_research_owner.as_ref().is_some_and(|r|r.replacement_enabled()),
+            native_owner_rules_read:self.agent_settings.as_ref().is_some_and(|r|r.rules_read_enabled())||self.native_research_owner.as_ref().is_some_and(|r|r.rules_read_enabled()),
             desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
@@ -297,6 +298,16 @@ impl ReadScope {
             Method::NativeResidentOriginalOpen(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_original_enabled()).ok_or_else(||RpcError::new(-32164,"Native original source unavailable"))?.resident_original_open(req).map(Reply::NativeResidentOriginalDisplay),
             Method::NativeResidentView(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_enabled()).ok_or_else(||RpcError::new(-32164,"Native resident verification unavailable"))?.resident_view(req).map(Reply::NativeResidentView),
             Method::NativeTaskReplacement(_)=>Err(crate::native_task_replacement::unavailable()),
+            Method::NativeOwnerRulesRead(req)=>{
+                // Only the explicitly active, private owner lane corresponding
+                // to the typed scope may inspect saved Rules.
+                let scope=req.scope.as_ref().ok_or_else(crate::owner_rules_read::invalid)?;
+                match crate::owner_rules_read::scope_level(scope)?{
+                    NativeOwnerRuleLevel::Global=>self.agent_settings.as_ref().filter(|o|o.rules_read_enabled()).ok_or_else(crate::owner_rules_read::unavailable)?.owner_rules_read(req).map(Reply::NativeOwnerRulesView),
+                    NativeOwnerRuleLevel::Research|NativeOwnerRuleLevel::Task=>self.native_research_owner.as_ref().filter(|o|o.rules_read_enabled()).ok_or_else(crate::owner_rules_read::unavailable)?.owner_rules_read(req).map(Reply::NativeOwnerRulesView),
+                    _=>Err(crate::owner_rules_read::invalid()),
+                }
+            },
             Method::NativeResidentControl(_)=>Err(RpcError::new(-32164,"Exact native resident owner review unavailable")),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;

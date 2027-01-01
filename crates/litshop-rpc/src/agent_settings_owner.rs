@@ -90,12 +90,13 @@ pub(crate) struct AgentSettingsOwner{
     startup_role_writes:bool,
     owner_active:bool,
     role_review_active:bool,
+    rules_read_active:bool,
     view:Option<View>,
 }
 impl AgentSettingsOwner{
     pub(crate) fn open(root:&Path,allow_role_writes:bool)->Result<Self>{
         let value=Self{root:RootBinding::open(root)?,session:uuid(),startup_role_writes:allow_role_writes,
-            owner_active:false,role_review_active:false,view:None};
+            owner_active:false,role_review_active:false,rules_read_active:false,view:None};
         // Read and validate only; absent registry is a truthful empty catalog,
         // not creation. Root must already exist and be physically bound.
         value.read_registry()?;
@@ -104,10 +105,24 @@ impl AgentSettingsOwner{
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>){
         self.owner_active=host.is_some_and(|h|h.agent_settings_owner);
         self.role_review_active=self.owner_active&&self.startup_role_writes&&host.is_some_and(|h|h.agent_role_review);
+        self.rules_read_active=self.owner_active&&host.is_some_and(|h|h.native_owner_rules_read);
     }
     pub(crate) fn active(&self)->bool{self.owner_active}
     pub(crate) fn session(&self)->&str{if self.owner_active{&self.session}else{""}}
     pub(crate) fn can_review(&self)->bool{self.role_review_active}
+    pub(crate) fn rules_read_enabled(&self)->bool{self.owner_active&&self.rules_read_active}
+    pub(crate) fn owner_rules_read(&self,request:NativeOwnerRulesRead)->Wire<NativeOwnerRulesView>{
+        use crate::owner_rules_read as rules;
+        if !self.rules_read_enabled(){return Err(rules::unavailable())}
+        let scope=request.scope.ok_or_else(rules::invalid)?;
+        if rules::scope_level(&scope)?!=NativeOwnerRuleLevel::Global||scope.owner_session!=self.session{return Err(rules::invalid())}
+        rules::verify_rules_store(&self.root).map_err(|_|rules::stale())?;
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        let review=litshop_research::owner_rule_policy::OwnerRuleEditReview::prepare_global(&self.registry_path(),vec![],&guard).map_err(|_|rules::stale())?;
+        let view=rules::checked_view(scope,review.expected_revision(),review.current_rules(),&guard).map_err(|_|rules::stale())?;
+        rules::verify_rules_store(&self.root).map_err(|_|rules::stale())?;
+        Ok(view) // inert read; drop review without approval or write
+    }
     fn registry_path(&self)->std::path::PathBuf{self.root.path().join("agent-profiles.json")}
     fn verify_controls(&self,profile_id:Option<&str>)->Result<()>{
         self.root.verify_optional_plain_file("agent-profiles.json")?;
