@@ -2,7 +2,7 @@
 //! bounded strict JSON-RPC 2.0 message. No resynchronization after a bad
 //! frame (a real stream owner must retire the connection).
 use anyhow::{bail,ensure,Context,Result};
-use serde::de::{self,Deserialize,Deserializer,MapAccess,SeqAccess,Visitor};
+use serde::de::{self,DeserializeSeed,Deserializer,MapAccess,SeqAccess,Visitor};
 use serde_json::{Map,Number,Value,json};
 use std::{fmt,io::{Read,Write}};
 
@@ -13,10 +13,14 @@ const MAX_ID_BYTES:usize=256;
 const MAX_METHOD_BYTES:usize=256;
 
 struct StrictValue(Value);
-impl<'de> Deserialize<'de> for StrictValue{
-    fn deserialize<D:Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{
-        struct V;
-        impl<'de> Visitor<'de> for V{
+struct StrictSeed<'a>{remaining:&'a mut usize}
+impl<'de> DeserializeSeed<'de> for StrictSeed<'_>{
+    type Value=StrictValue;
+    fn deserialize<D:Deserializer<'de>>(self,d:D)->std::result::Result<Self::Value,D::Error>{
+        if *self.remaining==0{return Err(de::Error::custom("LSP JSON node budget exceeded"));}
+        *self.remaining-=1;
+        struct V<'a>{remaining:&'a mut usize}
+        impl<'de> Visitor<'de> for V<'_>{
             type Value=StrictValue;
             fn expecting(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str("one strict JSON value")}
             fn visit_bool<E:de::Error>(self,v:bool)->std::result::Result<Self::Value,E>{Ok(StrictValue(Value::Bool(v)))}
@@ -31,7 +35,7 @@ impl<'de> Deserialize<'de> for StrictValue{
             fn visit_none<E:de::Error>(self)->std::result::Result<Self::Value,E>{Ok(StrictValue(Value::Null))}
             fn visit_seq<A:SeqAccess<'de>>(self,mut a:A)->std::result::Result<Self::Value,A::Error>{
                 let mut values=Vec::new();
-                while let Some(v)=a.next_element::<StrictValue>()?{
+                while let Some(v)=a.next_element_seed(StrictSeed{remaining:&mut *self.remaining})?{
                     if values.len()>=MAX_JSON_NODES{return Err(de::Error::custom("LSP JSON array limit"));}
                     values.push(v.0);
                 }Ok(StrictValue(Value::Array(values)))
@@ -42,29 +46,23 @@ impl<'de> Deserialize<'de> for StrictValue{
                     if key.len()>1024||values.len()>=MAX_JSON_NODES||values.contains_key(&key){
                         return Err(de::Error::custom("Duplicate or excessive LSP JSON object key"));
                     }
-                    values.insert(key,a.next_value::<StrictValue>()?.0);
+                    values.insert(key,a.next_value_seed(StrictSeed{remaining:&mut *self.remaining})?.0);
                 }Ok(StrictValue(Value::Object(values)))
             }
         }
-        d.deserialize_any(V)
+        d.deserialize_any(V{remaining:self.remaining})
     }
 }
 fn strict_json(body:&[u8])->Result<Value>{
     ensure!(!body.is_empty()&&body.len()<=MAX_FRAME_BYTES,"LSP body size outside limit");
     let text=std::str::from_utf8(body).context("LSP body is not UTF-8")?;
     let mut decoder=serde_json::Deserializer::from_str(text);
-    let value=StrictValue::deserialize(&mut decoder).context("Invalid strict LSP JSON")?.0;
+    // Shared seed enforces the total nested budget *before* constructing
+    // each node; compact hostile JSON cannot first allocate an arbitrary
+    // tree and only then be rejected by a post-parse traversal.
+    let mut remaining=MAX_JSON_NODES;
+    let value=StrictSeed{remaining:&mut remaining}.deserialize(&mut decoder).context("Invalid strict LSP JSON")?.0;
     decoder.end().context("Trailing LSP JSON")?;
-    // Bound total nested work rather than only an individual object/array.
-    let mut stack=vec![&value];let mut nodes=0usize;
-    while let Some(value)=stack.pop(){
-        nodes+=1;ensure!(nodes<=MAX_JSON_NODES,"LSP JSON node budget exceeded");
-        match value{
-            Value::Array(values)=>{ensure!(stack.len().saturating_add(values.len())<=MAX_JSON_NODES,"LSP JSON node budget exceeded");stack.extend(values);}
-            Value::Object(values)=>{ensure!(stack.len().saturating_add(values.len())<=MAX_JSON_NODES,"LSP JSON node budget exceeded");stack.extend(values.values());}
-            _=>{}
-        }
-    }
     Ok(value)
 }
 
@@ -134,7 +132,9 @@ fn content_length(header:&[u8])->Result<usize>{
             ensure!(parts.next().is_some_and(|v|v.trim().eq_ignore_ascii_case("application/vscode-jsonrpc")),"Unsupported LSP content type");
             if let Some(param)=parts.next(){
                 let (key,charset)=param.trim().split_once('=').context("Invalid LSP charset")?;
-                ensure!(key.trim().eq_ignore_ascii_case("charset")&&matches!(charset.trim().trim_matches('"').to_ascii_lowercase().as_str(),"utf-8"|"utf8"),"Unsupported LSP charset");
+                let charset=charset.trim();
+                let charset=if let Some(q)=charset.strip_prefix('"'){q.strip_suffix('"').context("Invalid LSP charset quoting")?}else{charset};
+                ensure!(key.trim().eq_ignore_ascii_case("charset")&&matches!(charset.to_ascii_lowercase().as_str(),"utf-8"|"utf8"),"Unsupported LSP charset");
             }
             ensure!(parts.next().is_none(),"Unknown LSP content type parameter");
         }else{bail!("Unknown LSP header field")}
@@ -188,6 +188,15 @@ mod tests{
         assert_eq!(read_frame(&mut r)?,Some(Message::Response{id:RpcId::Number(2),result:Ok(Value::Null)}));
         assert_eq!(read_frame(&mut r)?,None);Ok(())
     }
+    #[test]fn shared_nested_json_budget_is_enforced_during_decode(){
+        let mut body=String::from(r#"{"jsonrpc":"2.0","method":"nested","params":["#);
+        for i in 0..MAX_JSON_NODES/2+1{
+            if i>0{body.push(',');}body.push_str("[0]");
+        }
+        body.push_str("]}");
+        assert!(body.len()<MAX_FRAME_BYTES);
+        assert!(read_frame(&mut Cursor::new(raw(body.as_bytes()))).is_err());
+    }
     #[test]fn rejects_ambiguous_json_and_bad_headers(){
         for body in [
             br#"{"jsonrpc":"2.0","id":1,"id":2,"result":null}"#.as_slice(),
@@ -205,6 +214,7 @@ mod tests{
             "Content-Length: -1\r\n\r\n",
             "Content-Length: 10\r\n\r\n{}",
             "Content-Length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-16\r\n\r\n{}",
+            "Content-Length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=\"utf-8\r\n\r\n{}",
             "Content-Length: 1\n\n",
         ]{assert!(read_frame(&mut Cursor::new(header.as_bytes())).is_err());}
         assert!(read_frame(&mut Cursor::new(vec![b'x';MAX_HEADER_BYTES+1])).is_err());

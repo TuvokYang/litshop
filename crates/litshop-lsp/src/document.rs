@@ -22,7 +22,7 @@ impl DocumentUri{
     pub fn from_absolute_path(path:&Path)->Result<Self>{
         ensure!(path.is_absolute()&&!path.components().any(|c|matches!(c,Component::ParentDir)),
             "LSP document requires an absolute local path without parent traversal");
-        ensure!(path.to_str().is_some(),"LSP path is not UTF-8");
+        ensure!(path.to_str().is_some_and(|s|!s.contains('\0')),"Invalid LSP UTF-8 path");
         let url=Url::from_file_path(path).map_err(|_|anyhow::anyhow!("Invalid LSP local file path"))?;
         ensure!(url.scheme()=="file"&&url.host_str().is_none()&&url.query().is_none()&&url.fragment().is_none()
             &&url.as_str().len()<=MAX_URI_BYTES,"LSP remote/invalid file URI refused");
@@ -59,7 +59,7 @@ impl TextSnapshot{
         let bytes=text.as_bytes();
         loop{
             ensure!(lines.len()<MAX_DOCUMENT_LINES,"LSP document has too many lines");
-            let end=bytes[start..].iter().position(|b|matches!(b,b'\r'|b'\n')).map_or(bytes.len(),|i|start+i);
+            let end=bytes[start..].iter().position(|b|matches!(*b,b'\r'|b'\n')).map_or(bytes.len(),|i|start+i);
             let first=checkpoints.len();let mut utf16=0u32;let mut last=0u32;
             for (at,ch) in text[start..end].char_indices(){
                 if utf16-last>=CHECKPOINT_UTF16{

@@ -11,6 +11,8 @@ pub const MAX_DIAGNOSTICS:usize=4096;
 const MAX_DIAGNOSTIC_TEXT_BYTES:usize=1024*1024;
 const MAX_DIAGNOSTIC_MESSAGE_BYTES:usize=16*1024;
 pub const MAX_SEMANTIC_TOKENS:usize=65_536;
+const MAX_SEMANTIC_LABEL_BYTES:usize=4*1024*1024;
+const MAX_SEMANTIC_MODIFIER_ENTRIES:usize=262_144;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Severity{Error,Warning,Information,Hint}
@@ -51,7 +53,7 @@ pub fn normalize_diagnostics(snapshot:&TextSnapshot,value:&Value)->Result<Vec<Di
         }).transpose()?;
         let message=plain_display(item.get("message").and_then(Value::as_str).context("Missing LSP diagnostic message")?,MAX_DIAGNOSTIC_MESSAGE_BYTES)?;
         let source=optional_string(item.get("source"),1024)?;
-        let code=item.get("code").map(|v|{
+        let code=item.get("code").map(|v|->Result<DiagnosticCode>{
             if let Some(n)=v.as_i64(){Ok(DiagnosticCode::Integer(i32::try_from(n).context("Invalid LSP diagnostic code")?))}
             else{Ok(DiagnosticCode::String(plain_display(v.as_str().context("Invalid LSP diagnostic code")?,1024)?))}
         }).transpose()?;
@@ -107,6 +109,7 @@ pub fn normalize_semantic_tokens(snapshot:&TextSnapshot,legend:&SemanticLegend,v
     ensure!(data.len()%5==0&&data.len()/5<=MAX_SEMANTIC_TOKENS,"Invalid or excessive semantic token data");
     let mut line=0u32;let mut start=0u32;let mut previous:Option<Position>=None;
     let mut tokens=Vec::with_capacity(data.len()/5);
+    let mut label_bytes=0usize;let mut modifier_entries=0usize;
     for chunk in data.chunks_exact(5){
         let delta_line=uinteger(&chunk[0])?;let delta_start=uinteger(&chunk[1])?;let length=uinteger(&chunk[2])?;
         let kind=uinteger(&chunk[3])? as usize;let mask=uinteger(&chunk[4])?;
@@ -122,7 +125,16 @@ pub fn normalize_semantic_tokens(snapshot:&TextSnapshot,legend:&SemanticLegend,v
         let token_type=legend.token_types.get(kind).context("Unnegotiated semantic token type")?.clone();
         let valid=if legend.token_modifiers.len()==32{u32::MAX}else{(1u32<<legend.token_modifiers.len())-1};
         ensure!(mask&!valid==0,"Unnegotiated semantic modifier bits");
-        let modifiers=legend.token_modifiers.iter().enumerate().filter(|(i,_)|mask&(1u32<<*i)!=0).map(|(_,s)|s.clone()).collect();
+        // A compact bitset cannot cause millions of allocated modifier
+        // strings. Bound expanded metadata before cloning actual labels.
+        let selected=legend.token_modifiers.iter().enumerate().filter(|(i,_)|mask&(1u32<<*i)!=0);
+        let count=selected.clone().count();
+        let bytes=selected.clone().map(|(_,s)|s.len()).sum::<usize>();
+        modifier_entries=modifier_entries.saturating_add(count);
+        label_bytes=label_bytes.saturating_add(bytes).saturating_add(token_type.len());
+        ensure!(modifier_entries<=MAX_SEMANTIC_MODIFIER_ENTRIES&&label_bytes<=MAX_SEMANTIC_LABEL_BYTES,
+            "LSP expanded semantic metadata budget exceeded");
+        let modifiers=selected.map(|(_,s)|s.clone()).collect();
         previous=Some(range.end);tokens.push(SemanticToken{range,bytes,token_type,modifiers});
     }
     Ok(NormalizedSemanticTokens{tokens,result_id:result_id(value.get("resultId"))?})
@@ -147,6 +159,15 @@ mod tests{
         assert_eq!(rows[1].severity,None);assert!(rows[1].message.contains("\\u{202E}"));
         let mut invalid=items.clone();invalid[0]["range"]["end"]["character"]=json!(2);
         assert!(normalize_diagnostics(&doc,&invalid).is_err());Ok(())
+    }
+    #[test]fn bitset_semantic_expansion_is_bounded()->Result<()>{
+        let doc=TextSnapshot::from_text("a".repeat(4096))?;
+        let modifiers=(0..31).map(|i|format!("modifier{i}_{}","x".repeat(48))).collect::<Vec<_>>();
+        let legend=SemanticLegend::from_wire(&json!({"tokenTypes":["variable"],"tokenModifiers":modifiers}))?;
+        let mut data=Vec::new();
+        for i in 0..4096{data.extend_from_slice(&[0,if i==0{0}else{1},1,0,i32::MAX]);}
+        assert!(normalize_semantic_tokens(&doc,&legend,&json!({"data":data})).is_err());
+        Ok(())
     }
     #[test]fn semantic_relative_full_exact_types_and_negative_offsets()->Result<()>{
         let doc=TextSnapshot::from_text("a😀 b\n中文".into())?;
