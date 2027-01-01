@@ -919,6 +919,9 @@ mod persistent_history_tests{
         assert!(!exact_transition_candidate(Some(&stale),&candidate,&terminal));
         let unrelated=ReaderAssistantRecord::new(candidate.key.clone(),candidate.selected_text.clone(),pair("New question","New answer",3))?;
         assert!(!exact_transition_candidate(Some(&old),&unrelated,&terminal));
+        let mut refused=terminal;refused.save_authority=ReaderSaveAuthority::SourceChanged;
+        assert!(!exact_transition_candidate(Some(&old),&candidate,&refused),
+            "a genuine completed reply may lack persistence authority");
         Ok(())
     }
     #[test]

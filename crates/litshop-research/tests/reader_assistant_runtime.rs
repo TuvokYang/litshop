@@ -669,6 +669,7 @@ for line in sys.stdin:
 #[ignore="requires pinned LIT_PDFIUM_PATH and isolated HOME/XDG_CONFIG_HOME/TMPDIR"]
 fn actual_full_pdf_text_requires_reported_capacity_and_fresh_owner_review()->Result<()>{
     use litshop_core::reader_assistant::ReaderAssistantRect;
+    use litshop_research::reader_assistant_runtime::ReaderModelTransitionOutcome;
     fn pdf()->Vec<u8>{
         let stream=|s:&str|format!("<< /Length {} >>\nstream\n{}\nendstream",s.len(),s);
         let objects=vec![
@@ -696,7 +697,7 @@ fn actual_full_pdf_text_requires_reported_capacity_and_fresh_owner_review()->Res
     let executable=root.path().join("full-pdf-peer");let script=r#"#!/usr/bin/python3
 import json,sys,pathlib,threading,time
 base=pathlib.Path(__file__).parent
-sid='full-pdf-fixture'; count=0
+model=sys.argv[1] if len(sys.argv)>1 else 'fixture-model';sid='full-pdf-'+model; count=0
 def send(o): print(json.dumps(dict(jsonrpc='2.0',**o)),flush=True)
 def report():
  for flag,size,used in [('small-context',32,0),('large-context',120000,0),('after-first-save',120000,1200),('after-second-turn',120000,2400)]:
@@ -709,12 +710,17 @@ for line in sys.stdin:
  if m=='initialize':result={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
  elif m=='session/new':
   assert not p.get('mcpServers') and '_meta' not in p
-  result={'sessionId':sid,'models':{'currentModelId':'fixture-model','availableModels':[{'modelId':'fixture-model','name':'Fixture'}]}}
+  result={'sessionId':sid,'models':{'currentModelId':model,'availableModels':[{'modelId':model,'name':'Fixture'}]}}
   threading.Thread(target=report,daemon=True).start()
  elif m=='session/prompt':
   assert '_meta' not in p and len(p['prompt'])==1 and p['prompt'][0]['type']=='text'
   instruction,body=p['prompt'][0]['text'].split('\n',1);data=json.loads(body)
-  assert set(data)=={'document','pdf_text','selection','reading_request'}
+  expected={'document','pdf_text','selection','reading_request'}
+  if model=='fixture-model-v2':
+   expected.add('retained_dialogue')
+   assert count==0 and data['retained_dialogue']==[{'role':'user','text':'Explain this PDF'},{'role':'assistant','text':'Exact full text response.'}]
+   assert data['reading_request']=={'action':'discuss','question':'New model reviews full PDF'}
+  assert set(data)==expected
   assert 'whole-file upload' in instruction and data['document']['title']=='Full PDF fixture'
   assert data['selection']=='A selected reading passage.'
   pages=data['pdf_text']['pages'];assert len(pages)==2 and [v['page'] for v in pages]==[1,2]
@@ -819,7 +825,56 @@ for line in sys.stdin:
     let actual=fs::read_to_string(root.path().join("actual-wire"))?;
     assert_eq!(actual.lines().count(),3);assert_eq!(fs::read(&stored)?,bytes);
     // The refused-save actor is already closing; wait for real teardown.
-    reap(&mut runtime,session)?;Ok(())
+    reap(&mut runtime,session)?;
+
+    // CROSS-FEATURE: exact retained generation plus explicitly selected
+    // full native PDF text on a fresh, different actual model. Its first
+    // completed transition candidate MUST carry and use the same full-PDF
+    // save authority, not fall through to an ordinary unlinked record.
+    let mut changed_profile=profile.fresh_copy("Full PDF changed model fixture".into())?;
+    changed_profile.args=vec!["fixture-model-v2".into()];
+    registry.insert(changed_profile.clone())?;registry.save(&registry_path)?;
+    let launch=ReaderAssistantLaunch::prepare(&registry_path,&changed_profile.id,source.clone(),anchor.clone(),
+        SELECTION.into(),ReaderAssistantKind::Conversation,Some("fixture-model-v2"))?
+        .with_verified_full_pdf_context(&reader,&guard,&||true)?;
+    let reviewed=launch.review_retained_launch(&reader,&record,&guard,false)?;
+    assert!(reviewed.is_transition());assert_eq!(reviewed.full_pdf_review_summary(),Some((a.size,2,0,true)));
+    let new_session=runtime.open(reviewed.approve(true)?,true,Arc::new(||true))?;
+    wait(&mut runtime,new_session,|p|p.phase==ReaderPhase::Ready)?;
+    let next_action=||ReaderAction::Chat{question:"New model reviews full PDF".into()};
+    let prepare_new=|runtime:&ReaderAssistantRuntime|->Result<_>{
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop{if let Ok(review)=runtime.prepare_request(new_session,next_action()){return Ok(review);}
+            ensure!(Instant::now()<deadline,"Actual changed configuration/full PDF review unavailable");thread::sleep(Duration::from_millis(10));}
+    };
+    let before_notice=prepare_new(&runtime)?;
+    assert!(before_notice.includes_retained_history()&&before_notice.includes_full_pdf_context());
+    assert!(runtime.submit(before_notice,true).is_err());
+    assert_eq!(fs::read_to_string(root.path().join("actual-wire"))?.lines().count(),3);
+    let review=prepare_new(&runtime)?;
+    let stamp=review.model_transition_notice().context("Actual changed PDF model notice missing")?;
+    assert!(review.outgoing_prompt().contains("Exact second page.")&&!review.outgoing_prompt().contains(&unit));
+    let req=runtime.submit(review.acknowledge_model_transition_notice(stamp)?,true)?;
+    let polled=wait(&mut runtime,new_session,|p|p.terminal.is_some())?;
+    let terminal=polled.terminal.context("Actual changed PDF terminal missing")?;
+    assert_eq!(terminal.request,req);assert_eq!(terminal.disposition,ReaderDisposition::Completed);
+    assert!(terminal.save_authority.requires_full_pdf_proof()&&terminal.save_authority.permits_save());
+    let Some(ReaderModelTransitionOutcome::Candidate(successor))=polled.model_transition else{anyhow::bail!("Missing exact changed PDF generation")};
+    assert_eq!(successor.key,terminal.key);assert_eq!(&successor.messages[..record.messages.len()],record.messages.as_slice());
+    assert_eq!(successor.model_transitions().last().unwrap().previous_record_id(),record.id.as_str());
+    let proof=terminal.save_authority;
+    let before=lib.load(&unit)?.revision;
+    assert!(proof.check(&library_root,&record.key,&guard,&||true).is_err());
+    assert!(lib.save_reader_assistant(&successor,None,&||proof.check(&library_root,&record.key,&guard,&||true).is_ok()).is_err());
+    assert_eq!(lib.load(&unit)?.revision,before);
+    assert!(reader.load_reader_assistant(&unit,&successor.id).is_err());
+    // Wrong-key denial did not consume/extend the actual local save witness.
+    // Existing sole writer checks the correct proof at all staging fences.
+    lib.save_reader_assistant(&successor,None,&||proof.check(&library_root,&successor.key,&guard,&||true).is_ok())?;
+    assert_eq!(reader.load_reader_assistant(&unit,&record.id)?,record);
+    assert_eq!(reader.load_reader_assistant(&unit,&successor.id)?,successor);
+    assert_eq!(fs::read_to_string(root.path().join("actual-wire"))?.lines().count(),4);
+    runtime.close(new_session)?;reap(&mut runtime,new_session)?;Ok(())
 }
 
 
