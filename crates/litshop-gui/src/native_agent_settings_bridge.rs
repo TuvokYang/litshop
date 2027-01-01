@@ -80,7 +80,7 @@ enum IntentKind{#[serde(rename="agent.settings.review")] Review}
 #[derive(Debug,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum NativeSettingsCommand{
-    AddProfile,
+    AddProfile{},
     EditProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     DeleteProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     SetRole{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,role:AgentRoleKind,enabled:bool},
@@ -88,7 +88,7 @@ enum NativeSettingsCommand{
 impl NativeSettingsCommand{
     fn matches(&self,snapshot:&NativeAgentSettingsSnapshot)->bool{
         match self{
-            Self::AddProfile=>snapshot.value()["profiles"].as_array().is_some_and(|p|p.len()<64),
+            Self::AddProfile{}=>snapshot.value()["profiles"].as_array().is_some_and(|p|p.len()<64),
             Self::EditProfile{profile_id,profile_revision}|Self::DeleteProfile{profile_id,profile_revision}=>
                 snapshot.matches_selection(profile_id,*profile_revision,None),
             Self::SetRole{profile_id,profile_revision,role,enabled}=>
@@ -208,7 +208,7 @@ impl NativeSettingsFormHandoff{
         let run=(||->Result<bool>{
             use NativeSettingsCommand::*;
             match self.command{
-                AddProfile=>{
+                AddProfile{}=>{
                     open_agent_add_owned(owner.library_root.clone(),window,cx)?;
                 },
                 EditProfile{profile_id,profile_revision}=>{
@@ -249,6 +249,7 @@ mod tests{
         let good:NativeSettingsIntent=serde_json::from_value(base.clone()).unwrap();
         assert!(request_uuid(&good.request_id).is_some());
         for command in [
+            json!({"kind":"add_profile","program":"/private"}),
             json!({"kind":"set_role","profileId":"profile-1","profileRevision":2,"role":"researcher","enabled":false,"approved":true}),
             json!({"kind":"edit_profile","profileId":"profile-1","profileRevision":2,"program":"/private"}),
             json!({"kind":"answer_permission","reviewId":"a","reviewRevision":1,"optionId":"approve"}),
