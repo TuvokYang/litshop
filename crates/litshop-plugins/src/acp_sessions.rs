@@ -164,7 +164,15 @@ pub struct AgentOptionView {
     pub values:Vec<(ConfigValue,String)>,
     research_control_allowed:bool,
 }
+pub use crate::research_controls::ModelCapacityControl;
 impl AgentOptionView {
+    /// A genuine currently parsed provider selection, neither measured
+    /// usage nor a guessed catalog model limit. Other options keep their
+    /// existing generic presentation; legacy/read-only values do not qualify.
+    pub fn model_capacity_control(&self)->Option<ModelCapacityControl>{
+        if !self.research_control_allowed||self.legacy.is_some()||!matches!(&self.current,ConfigValue::Select(_)){return None;}
+        crate::research_controls::capacity_control(self.category.as_deref(),&self.id)
+    }
     /// Explicit composer policy, including original grouped metadata.
     /// Provider option display is not a host authorization.
     pub fn research_control_allowed(&self)->bool{self.research_control_allowed}
@@ -272,6 +280,18 @@ impl NegotiatedCapabilities {
     pub(crate) fn reported_current_model(&self)->Option<&str>{
         self.current_model_reported.then_some(self.current_model.as_deref()).flatten()
     }
+    /// A stale historical legacy label is not a current reader model.
+    pub fn reviewed_reader_model(&self)->Option<&str>{
+        let mut models=self.options.iter().filter(|o|o.category.as_deref()==Some("model")||o.legacy==Some(LegacySelector::Model));
+        if let Some(first)=models.next(){if models.next().is_some(){return None;}if let ConfigValue::Select(id)=&first.current{return Some(id);}return None;}
+        self.reported_current_model()
+    }
+    pub fn reviewed_reader_accepts_choices(&self,choices:&[crate::agent_profiles::ProfileChoice])->bool{
+        choices.iter().all(|choice|{
+            let mut matches=self.options.iter().filter(|o|o.id==choice.id);
+            matches.next().is_some_and(|o|o.current==choice.value)&&matches.next().is_none()
+        })
+    }
     fn project_legacy(&mut self,state:&Value){
         for selector in [LegacySelector::Model,LegacySelector::Mode]{
             if let Some((current,choices))=crate::acp::legacy_selection(state,selector){
@@ -372,6 +392,10 @@ pub struct SessionStatus{
     pub transport_observation:Option<crate::transport_probe::ObservedToolCapabilities>,
     /// Compare-and-set revision of the provider's full editable config state.
     pub config_revision:u64,
+    /// Owner-only advisory for a positively observed changed model/setting.
+    /// Not a provider cache statistic or a permission. Cleared only by
+    /// evidence of a prompt actually beginning with this change revision.
+    pub cache_reuse_warning_revision:Option<u64>,
     /// Any runtime data change, including telemetry on an idle session.
     pub runtime_revision:u64,
     pub config_pending:bool,pub quota_pending:bool,
@@ -392,6 +416,11 @@ pub struct SessionStatus{
 pub enum QueueResumeReadiness{Running,Completed,NeedsNewCompletedTurn,Unavailable}
 #[derive(Clone,Debug)]
 pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpEvent}
+// Stable final observation, available only after the actual owned worker
+// returned but before its handle/entry is joined and removed. No grant.
+pub struct ReturnedOwnedWorkerObservation{
+    pub status:SessionStatus,pub updates:Vec<SessionUpdate>,pub last_turn:Option<SavedTurn>,
+}
 #[path="session_logical.rs"] mod session_logical;
 use session_logical::SessionLoop;
 pub use session_logical::XmlExecution;
@@ -410,6 +439,7 @@ struct State{
     result_guard:crate::execution_result_guard::ResultGuard,
     lazy_view:Option<Arc<dyn crate::acp::LazyNativeView>>,
     environment: Option<Arc<dyn TurnEnvironment>>,
+    reader_history_actor:Option<String>,
     logical:SessionLoop,
     status:SessionStatus,cancel:Option<CancelHandle>,cancel_requested:bool,next_turn:u64,
     queue:Option<QueueStore>,turn_observer:Option<TurnAccumulator>,
@@ -428,7 +458,23 @@ struct State{
     updates:VecDeque<SessionUpdate>,update_bytes:usize,
     #[cfg(target_os="linux")] verification_job:Option<Arc<VerificationJobState>>,
 }
+// A label, candidate-list replacement or disappearance of an unsupported
+// descriptor is not evidence of an actual effective selection change. Only
+// compare positive, previously and currently reported selections; the more
+// conservative existing telemetry invalidation remains separate.
+fn cache_selection_changed(previous:&NegotiatedCapabilities,next:&NegotiatedCapabilities)->bool{
+    let model_changed=previous.reviewed_reader_model().zip(next.reviewed_reader_model())
+        .is_some_and(|(old,new)|old!=new);
+    model_changed||previous.options.iter().filter(|o|o.research_control_allowed()).any(|old|
+        next.options.iter().any(|new|new.research_control_allowed()&&new.id==old.id
+            &&new.legacy==old.legacy&&new.current!=old.current))
+}
 impl State{
+    fn cache_reuse_started(&mut self,revision:Option<u64>){
+        if revision.is_some()&&self.status.cache_reuse_warning_revision==revision{
+            self.status.cache_reuse_warning_revision=None;self.runtime_changed();
+        }
+    }
     fn queue_owner(&self,scope:QueueScope)->Result<QueueOwner>{
         Ok(QueueOwner{local_id:self.status.local_id.clone(),session_epoch:self.status.session_epoch.clone(),
             remote_sha256:format!("{:x}",Sha256::digest(self.status.remote_id.as_ref().context("session not attached")?.as_bytes())),
@@ -472,6 +518,7 @@ impl State{
     }
     fn config_changed(&mut self,next:NegotiatedCapabilities){
         if self.status.negotiated.as_deref()==Some(&next){return;}
+        let cache_changed=self.status.negotiated.as_deref().is_some_and(|previous|cache_selection_changed(previous,&next));
         let selection_changed=self.status.negotiated.as_deref().is_none_or(|previous|{
             previous.current_model!=next.current_model||previous.current_model_reported!=next.current_model_reported||previous.current_mode!=next.current_mode
                 ||previous.options.len()!=next.options.len()
@@ -479,6 +526,7 @@ impl State{
         });
         self.status.negotiated=Some(Arc::new(next));
         self.status.config_revision=self.status.config_revision.saturating_add(1);
+        if cache_changed{self.status.cache_reuse_warning_revision=Some(self.status.config_revision);}
         self.logical.revoke();self.publish_logical();
         // Merely changing a display label or available list still invalidates
         // stale menus. An actual selection change additionally invalidates
@@ -679,16 +727,38 @@ impl ReviewedTaskEvidenceGuard{
         Self{before_journal,before_writer}
     }
 }
+/// Owner-held original/record identity and same complete-wire guard. Only
+/// the reader's one new first turn consumes this release proof.
+pub struct ReviewedReaderHistoryGuard{expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard}
+impl ReviewedReaderHistoryGuard{
+    pub fn new(expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
+        Self::for_turn(1,expected_config_revision,expected_model,current)
+    }
+    /// The resumed reader pins the exact first accepted configuration on
+    /// every following owner-reviewed turn without resending its history.
+    pub fn for_turn(expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
+        ensure!(expected_turn>0&&expected_turn<u64::MAX&&expected_config_revision>0&&expected_config_revision<u64::MAX&&!expected_model.trim().is_empty()&&expected_model.len()<=256&&!expected_model.chars().any(char::is_control),"Invalid exact reader turn/model/config review");
+        Ok(Self{expected_turn,expected_config_revision,expected_model,current})
+    }
+    fn config_current(&self,s:&State)->bool{
+        s.status.config_revision==self.expected_config_revision&&!s.status.config_pending
+            &&s.status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model())==Some(self.expected_model.as_str())
+    }
+    fn admitted_current(&self,s:&State,turn:u64)->bool{
+        s.reader_history_actor.as_deref()==Some(s.status.local_id.as_str())&&turn==self.expected_turn&&s.next_turn==turn+1&&s.status.active_turn==Some(turn)&&s.status.phase==SessionPhase::Running&&!s.cancel_requested&&self.config_current(s)
+    }
+}
 enum TurnRelease{
     XmlRead(crate::acp::OwnedTurnGuard),
     ExactTaskEvidence(ReviewedTaskEvidenceGuard),
+    ReaderHistory(ReviewedReaderHistoryGuard),
 }
 impl TurnRelease{
     fn before_journal(&self)->&crate::acp::OwnedTurnGuard{match self{
-        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_journal,
+        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_journal,Self::ReaderHistory(g)=>&g.current,
     }}
     fn before_writer(&self)->&crate::acp::OwnedTurnGuard{match self{
-        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_writer,
+        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_writer,Self::ReaderHistory(g)=>&g.current,
     }}
 }
 enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,release:Option<TurnRelease>},Close,
@@ -862,6 +932,7 @@ impl SessionManager{
         // Reject the entire forged research ceiling before the ACP child
         // opens or a lazy discovery response reaches the model.
         setup.validate_workload_catalog()?;
+        if setup.reader_history_actor.is_some(){ensure!(saved.is_none()&&matches!(&attach,AcpAttach::New{..})&&setup.xml_guard().is_some(),"Reader history requires a fresh owner-bound session");}
         if setup.has_tool_catalog(){setup=setup.with_effective_tool_transport(review.effective_tool_transport()?)?;}
         ensure!(setup.manager_workspace_binding_current(&local_id),
             "Workspace or XML main Coordinator requires exact project or independent conversation binding");
@@ -900,7 +971,7 @@ impl SessionManager{
         let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,reader_history_actor:setup.reader_history_actor.clone(),logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.independent_workspace_id.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,transport_observation:None,config_revision:0,cache_reuse_warning_revision:None,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,compacted_context:None,compacted_pending:false,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
@@ -1140,9 +1211,16 @@ impl SessionManager{
                             // Writer admission is not a provider acknowledgement.
                             let dispatch=client.cancel_handle();
                             let mut archive=None;
+                            let mut cache_reuse_revision=None;
                             let mut partial=String::new();
                             let mut partial_truncated=false;
                             let result=guard.verify(&review).and_then(|_|{
+                                // Actual idle notifications have just been drained.
+                                if let Some(TurnRelease::ReaderHistory(g))=&release{
+                                    let s=worker_state.lock().map_err(|_|anyhow::anyhow!("Reader actor unavailable"))?;
+                                    if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
+                                    ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before journaling");
+                                }
                                 // Recheck after queue claim and policy rotation, before
                                 // the local transcript write or provider dispatch.
                                 result_guard.check_bytes(visible.as_bytes())?;
@@ -1155,6 +1233,7 @@ impl SessionManager{
                                 // Publish the owner-facing request before any wire dispatch.
                                 let (local,epoch,scope)={let s=worker_state.lock().unwrap();
                                     ensure!(matches!(s.status.phase,SessionPhase::Running|SessionPhase::Closing)&&s.status.active_turn==Some(turn),"Admitted turn identity changed before journaling");
+                                    if let Some(TurnRelease::ReaderHistory(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before journaling");}
                                     (s.status.local_id.clone(),s.status.session_epoch.clone(),s.transcript_scope.clone().unwrap_or_default())};
                                 let started=TurnTranscriptStore::default_device().and_then(|store|{
                                     let start=store.begin(local,epoch,turn,scope,visible.clone())?;Ok((store,start))
@@ -1189,9 +1268,19 @@ impl SessionManager{
                                 {let s=worker_state.lock().unwrap();
                                     if s.cancel_requested{drop(s);return client.finish_unsent_cancel();}
                                     ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn),"Admitted turn identity changed before provider claim");
+                                    if let Some(TurnRelease::ReaderHistory(g))=&release{ensure!(g.admitted_current(&s,turn),"Reviewed reader model/config changed before provider claim");}
                                     s.logical.claim_provider(turn,&bound)?;
+                                    // Pin before the actual writer call; a newer provider config
+                                    // arriving during this prompt belongs to the NEXT turn.
+                                    cache_reuse_revision=s.status.cache_reuse_warning_revision;
                                 }
-                                client.prompt_with_environment(&id,wire_text,&attachments,environment_data,release.as_ref().map(|r|r.before_writer().as_ref()),|event|{
+                                // Source and credential I/O outside State lock; observed exact
+                                // model/config fence rechecked at actual writer admission.
+                                let reader_writer=||{if let Some(TurnRelease::ReaderHistory(g))=&release{
+                                    (g.current)()&&worker_state.lock().is_ok_and(|s|g.admitted_current(&s,turn))
+                                }else{false}};
+                                let writer_release=if matches!(&release,Some(TurnRelease::ReaderHistory(_))){Some(&reader_writer as &(dyn Fn()->bool+Send+Sync))}else{release.as_ref().map(|r|r.before_writer().as_ref())};
+                                client.prompt_with_environment(&id,wire_text,&attachments,environment_data,writer_release,|event|{
                                 if let AcpEvent::AgentText{text:chunk}=&event{
                                     if chunk.len()<=8*1024*1024-partial.len()&&!partial_truncated{partial.push_str(chunk);}else{partial_truncated=true;}
                                 }
@@ -1199,7 +1288,17 @@ impl SessionManager{
                                 // local transcript. Do not render an ACP echo
                                 // of the compatibility envelope as user text.
                                 if compatibility&&matches!(&event,AcpEvent::UserText{..}){return;}
-                                let mut s=cb.lock().unwrap();if s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn){s.event(Some(turn),event);}
+                                let mut s=cb.lock().unwrap();if s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn){
+                                    // Writer admission alone is insufficient. A real prompt-scoped
+                                    // agent response or verified native call establishes progress;
+                                    // never consume on user echoes, idle/config updates or quota.
+                                    if dispatch.prompt_enqueued()&&matches!(&event,AcpEvent::AgentText{text} if !text.is_empty()){
+                                        s.cache_reuse_started(cache_reuse_revision);
+                                    }else if dispatch.prompt_enqueued()&&matches!(&event,AcpEvent::NativeResearchTool{..}|AcpEvent::NativeResearchReceipt{..}){
+                                        s.cache_reuse_started(cache_reuse_revision);
+                                    }
+                                    s.event(Some(turn),event);
+                                }
                             })});
                             let prompt_attempted=dispatch.prompt_enqueued();
                             let cancelled_before_dispatch=!prompt_attempted&&result.as_ref().is_ok_and(|r|r.stop_reason=="cancelled");
@@ -1214,6 +1313,13 @@ impl SessionManager{
                             }
                             let mut s=worker_state.lock().unwrap();
                             s.cancel=Some(client.cancel_handle());
+                            // Some successful providers report no text (e.g. a
+                            // tool-only or empty response). A real accepted
+                            // end-turn is sufficient; refusal, local cancel or
+                            // transport failure without progress is not.
+                            if prompt_attempted&&result.as_ref().is_ok_and(|r|matches!(r.stop_reason.as_str(),"end_turn"|"max_tokens"|"max_turn_requests")){
+                                s.cache_reuse_started(cache_reuse_revision);
+                            }
                             s.status.active_turn=None;
                             let normal=matches!(&result,Ok(r) if r.stop_reason=="end_turn")&&!s.cancel_requested&&s.status.phase!=SessionPhase::Closing;
                             let queue_outcome=match &result{Ok(_) if normal=>QueueEntryState::Completed{turn},Ok(_)=>QueueEntryState::Stopped{turn},Err(_) if !prompt_attempted=>QueueEntryState::Stopped{turn},Err(_)=>QueueEntryState::Uncertain{turn}};
@@ -1626,11 +1732,46 @@ impl SessionManager{
         ensure!(exact(&s),"Reviewed evidence actor changed");
         Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,release.map(TurnRelease::ExactTaskEvidence))
     }
+    /// Exact owner-reviewed turn of a new tool-free retained-history reader.
+    /// Its first turn sends the history; following turns retain the model/
+    /// configuration fence. Ordinary chats/tasks cannot claim this path.
+    pub fn send_exact_reader_history_guarded(&self,id:&str,epoch:&str,text:String,visible:String,approved:bool,release:ReviewedReaderHistoryGuard)->Result<u64>{
+        ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Explicit reader history approval required");
+        let entry=self.entries.get(id).context("Unknown reader actor")?;
+        let exact=|s:&State|s.reader_history_actor.as_deref()==Some(id)&&s.status.session_epoch==epoch&&s.next_turn==release.expected_turn
+            &&s.status.completed_turn==release.expected_turn.checked_sub(1).filter(|n|*n>0)&&s.runtime_idle()&&s.transcript_scope.is_none()&&s.queue.is_none()
+            &&s.environment.is_none()&&s.fallback_prompt.is_none()&&!s.compacted_pending&&release.config_current(s);
+        {let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Reader actor unavailable"))?;ensure!(exact(&s),"Reader history actor or reviewed configuration changed");}
+        ensure!((release.current)(),"Reviewed reader history unavailable");
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Reader actor unavailable"))?;
+        ensure!(exact(&s),"Reader history actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,Some(TurnRelease::ReaderHistory(release)))
+    }
+    /// Exact guarded owner text for a privately held, tool-free quick
+    /// actor. This is stricter than generic send: no task/queue/attachments,
+    /// environment or compaction can be admitted here. No new launch/grant.
+    /// The caller has already projected the user text and may persist it
+    /// only after exact admission. Any re-projection difference denies.
+    pub fn send_exact_quick_owner_text(&self,id:&str,epoch:&str,text:String,approved:bool)->Result<u64>{
+        ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT,"Explicit bounded Quick Assistant send approval required");
+        let entry=self.entries.get(id).context("Unknown Quick Assistant actor")?;
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&s.status.local_id==id&&s.status.session_epoch==epoch&&s.runtime_idle()
+            &&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
+            &&s.reader_history_actor.is_none()&&!s.logical.enabled()&&!s.compacted_pending&&s.compacted_context.is_none(),
+            "Quick Assistant exact actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text.clone(),text,vec![],None,None,true,true,None)
+    }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
         Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false,None)
     }
     fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool,release:Option<TurnRelease>)->Result<u64>{
+        if s.reader_history_actor.is_some(){ensure!(matches!(&release,Some(TurnRelease::ReaderHistory(_))),"Retained-history reader prompt requires exact owner review");}
         match &release{
+            Some(TurnRelease::ReaderHistory(g))=>ensure!(g.config_current(s)&&s.reader_history_actor.is_some()&&s.next_turn==g.expected_turn
+                &&s.status.completed_turn==g.expected_turn.checked_sub(1).filter(|n|*n>0)&&continuation.is_none()&&fresh&&exact
+                &&attachments.is_empty()&&queue_claim.is_none()&&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
+                &&s.fallback_prompt.is_none()&&!s.compacted_pending,"Reader history release requires exact fresh tool-free reader"),
             Some(TurnRelease::XmlRead(_))=>ensure!(continuation.is_some()&&!fresh&&!exact&&attachments.is_empty()&&queue_claim.is_none(),"Read result release guard requires an exact continuation"),
             Some(TurnRelease::ExactTaskEvidence(_))=>ensure!(continuation.is_none()&&fresh&&exact&&attachments.is_empty()&&queue_claim.is_none()&&s.queue.is_none()
                 &&s.transcript_scope.as_ref().is_some_and(|scope|s.logical.reviewed_tool_free_task(scope))&&!s.compacted_pending,"Evidence release guard requires exact reviewed tool-free research task"),
@@ -1699,6 +1840,35 @@ impl SessionManager{
     /// reaper. A returned worker is still counted until joined/forgotten.
     pub fn owned_worker_count(&self)->usize{self.entries.len()}
     pub fn owned_worker_present(&self,id:&str)->bool{self.entries.contains_key(id)}
+    /// Observe physical thread return independently of a possibly poisoned
+    /// projection. The caller still has to join it and retain final history.
+    pub fn owned_worker_returned(&self,id:&str)->bool{
+        self.entries.get(id).is_some_and(|e|e.worker.is_finished())
+    }
+    pub fn observe_returned_owned_worker(&self,id:&str)->Result<ReturnedOwnedWorkerObservation>{
+        let entry=self.entries.get(id).context("unknown returned conversation")?;
+        ensure!(entry.worker.is_finished(),"Owned conversation worker still active");
+        let mut state=entry.shared.lock().map_err(|_|anyhow::anyhow!("Returned conversation observation unavailable"))?;
+        let status=state.status.clone();let last_turn=state.last_turn.clone();
+        state.update_bytes=0;let updates=state.updates.drain(..).collect();
+        Ok(ReturnedOwnedWorkerObservation{status,updates,last_turn})
+    }
+    /// Exact current provider cancellation capability, not a promise that
+    /// the same session will be reusable after cancellation.
+    pub fn can_cancel_owned_turn(&self,id:&str,epoch:&str,turn:u64)->bool{
+        self.entries.get(id).is_some_and(|entry|!entry.worker.is_finished()&&entry.shared.try_lock().ok().is_some_and(|s|
+            s.status.local_id==id&&s.status.session_epoch==epoch&&s.status.phase==SessionPhase::Running
+            &&s.status.active_turn==Some(turn)&&s.cancel.is_some()&&!s.cancel_requested))
+    }
+    pub fn cancel_owned_turn_exact(&self,id:&str,epoch:&str,turn:u64)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Conversation cancellation unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&s.status.local_id==id&&s.status.session_epoch==epoch
+            &&s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested,"Stale owned cancellation");
+        let handle=s.cancel.as_ref().context("Cancel unavailable")?.clone();
+        s.cancel_requested=true;handle.cancel();s.logical.stop();s.queue_pause("Active turn cancelled; queue paused");
+        s.runtime_changed();Ok(())
+    }
     pub fn try_observed_status(&self,id:&str)->Option<SessionStatus>{
         self.entries.get(id)?.shared.try_lock().ok().map(|s|s.status.clone())
     }
@@ -2082,6 +2252,19 @@ impl Drop for SessionManager{
 #[cfg(test)]
 mod negotiated_tests {
     use super::*;
+    #[test]
+    fn reader_history_review_requires_actual_model_and_all_explicit_saved_choices(){
+        use crate::agent_profiles::ProfileChoice;
+        let caps=NegotiatedCapabilities::from_attach(&serde_json::json!({}),&serde_json::json!({"configOptions":[
+            {"id":"model","name":"Model","category":"model","type":"select","currentValue":"actual","options":[{"value":"actual","name":"Actual"}]},
+            {"id":"thinking","name":"Thinking","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}
+        ]}),0);
+        assert_eq!(caps.reviewed_reader_model(),Some("actual"));
+        assert!(caps.reviewed_reader_accepts_choices(&[ProfileChoice{id:"model".into(),value:ConfigValue::Select("actual".into())},ProfileChoice{id:"thinking".into(),value:ConfigValue::Select("low".into())}]));
+        assert!(!caps.reviewed_reader_accepts_choices(&[ProfileChoice{id:"thinking".into(),value:ConfigValue::Select("high".into())}]));
+        assert!(!caps.reviewed_reader_accepts_choices(&[ProfileChoice{id:"missing".into(),value:ConfigValue::Boolean(false)}]));
+    }
+
     #[test]
     fn agy_append_is_new_session_instruction_support_not_native_tool_support(){
         for (value,supported) in [(serde_json::json!(true),true),(serde_json::json!(false),false),(serde_json::json!("true"),false),(Value::Null,false)]{

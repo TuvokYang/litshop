@@ -1,4 +1,27 @@
 {
+  "reader.inspector.info": {"compact":"Info","full":"Info"},
+  "reader.inspector.abstract": {"compact":"Abstract","full":"Abstract"},
+  "reader.inspector.activity": {"compact":"Reading activity","full":"Reading activity"},
+  "reader.inspector.ai-summary": {"compact":"AI summary","full":"AI summary"},
+  "reader.inspector.assistant": {"compact":"Assistant","full":"Assistant"},
+  "reader.inspector.no-ai-summary": {"compact":"No saved AI summary","full":"No saved AI summary"},
+  "quick-assistant.review-configuration": {"compact":"Configuration","full":"Configuration"},
+  "quick-assistant.review-program": {"compact":"Program","full":"Program"},
+  "quick-assistant.review-full-program": {"compact":"Local program path","full":"Local program path"},
+  "quick-assistant.review-digest": {"compact":"SHA-256 digest","full":"SHA-256 digest"},
+  "quick-assistant.review-arguments": {"compact":"Arguments","full":"Arguments"},
+  "quick-assistant.review-auxiliary": {"compact":"Auxiliary files and digests","full":"Auxiliary files and digests"},
+  "quick-assistant.review-environment": {"compact":"Environment names (not values)","full":"Environment names (not values)"},
+  "quick-assistant.review-choices": {"compact":"Saved model options","full":"Saved model options"},
+  "quick-assistant.review-route": {"compact":"Provider route","full":"Provider route"},
+  "quick-assistant.review-auth": {"compact":"Persistent program authentication","full":"Persistent program authentication"},
+  "quick-assistant.review-yes": {"compact":"Yes","full":"Yes"},
+  "quick-assistant.review-no": {"compact":"No","full":"No"},
+  "quick-assistant.review-show-details": {"compact":"Review launch details","full":"Review launch details"},
+  "quick-assistant.review-hide-details": {"compact":"Hide details","full":"Hide details"},
+  "quick-assistant.review-none": {"compact":"None","full":"None"},
+  "quick-assistant.review-empty": {"compact":"(empty value)","full":"(empty value)"},
+  "quick-assistant.launch-not-admitted": {"compact":"Local configuration review did not pass. No provider connection was started. Check the configuration and start a new conversation.","full":"Local configuration review did not pass. No provider connection was started. Check the configuration and start a new conversation."},
   "agent.cancelled-before-dispatch": {"compact": "Cancelled before dispatch", "full": "Cancelled before dispatch"},
   "agent.subagent.profile": {"compact": "Local Agent configuration", "full": "Local Agent configuration"},
   "agent.subagent.program": {"compact": "Executable", "full": "Executable"},
@@ -1901,6 +1924,10 @@
     "compact": "Library",
     "full": "Open my literature library"
   },
+  "library-reference-load": {
+    "compact": "Load",
+    "full": "Load references"
+  },
   "desktop-load-more": {
     "compact": "More",
     "full": "Show more items"
@@ -3394,6 +3421,10 @@
   "footer.items": {
     "compact": "Items",
     "full": "items"
+  },
+  "footer.open-literature": {
+    "compact": "Open",
+    "full": "Open literature: {count}"
   },
   "footer.library": {
     "compact": "Library",
@@ -7171,6 +7202,11 @@
     "compact": "Settings",
     "full": "Agent settings"
   },
+  "agent.live.context-tier": {"compact":"Context","full":"Context tier"},
+  "agent.live.output-tier": {"compact":"Output","full":"Max output tier"},
+  "agent.live.input-capabilities": {"compact":"Inputs","full":"Available inputs"},
+  "agent.live.context-window-choice": {"compact":"Context","full":"Context window"},
+  "agent.live.max-output-choice": {"compact":"Output","full":"Max output"},
   "agent.live.context": {
     "compact": "Context",
     "full": "Context tokens used and capacity"
@@ -7211,6 +7247,8 @@
     "compact": "Quota",
     "full": "Quota reported by Agent"
   },
+  "agent.live.cache-reuse-warning-label": {"compact":"Cache","full":"Cache may not be reused"},
+  "agent.live.cache-reuse-warning": {"compact":"Cache","full":"Model or settings changed. The provider may not reuse its prior prompt cache. Sending is still available; this advisory clears after the next turn actually begins."},
   "agent.live.unreported": {
     "compact": "Unknown",
     "full": "Not provided"
@@ -7417,7 +7455,7 @@
   },
   "agent.disconnect": {
     "compact": "Disconnect",
-    "full": "Disconnect this Agent"
+    "full": "Disconnect"
   },
   "agent.limit": {
     "compact": "Limit",
@@ -8179,6 +8217,22 @@
     "compact": "Unverified",
     "full": "Needs revalidation"
   },
+  "agent.settings.acp-context-choice": {
+    "compact": "Context",
+    "full": "Actual ACP provider context selection"
+  },
+  "agent.settings.acp-output-choice": {
+    "compact": "Output",
+    "full": "Actual ACP provider maximum output selection"
+  },
+  "agent.settings.acp-choice-unavailable": {
+    "compact": "Unavailable",
+    "full": "The current ACP provider did not advertise a supported editable choice."
+  },
+  "agent.settings.acp-capacity-note": {
+    "compact": "Tiers",
+    "full": "Only actual current ACP advertised choices can be selected. These choices are distinct from reported model capacity, catalog references and the Litshop host budget."
+  },
   "agent.settings.options-none": {
     "compact": "None",
     "full": "Agent returned no supported session options"
@@ -8614,6 +8668,22 @@
   "agent.catalog.failed": {
     "compact": "Failed",
     "full": "Agent verification failed"
+  },
+  "agent.catalog.managed-integrity": {
+    "compact": "Managed issue",
+    "full": "Managed installation integrity check failed."
+  },
+  "agent.catalog.managed-integrity-local": {
+    "compact": "Managed issue",
+    "full": "Managed installation integrity check failed. An independent local program was found."
+  },
+  "agent.catalog.managed-unsupported": {
+    "compact": "Managed issue",
+    "full": "Managed installation launch configuration is unsupported."
+  },
+  "agent.catalog.managed-unsupported-local": {
+    "compact": "Managed issue",
+    "full": "Managed launch configuration is unsupported. An independent local program was found."
   },
   "agent.catalog.review": {
     "compact": "Review",
@@ -10550,6 +10620,10 @@
     "compact": "Unsaved",
     "full": "A research conversation could not be saved. Close without these unsaved changes?"
   },
+  "agent.chat.quick-origin": {
+    "compact": "Assistant chat",
+    "full": "Read-only conversation archived from the quick assistant"
+  },
   "agent.chat.file-readonly": {
     "compact": "File",
     "full": "File a read-only copy under the selected research project"
@@ -11395,6 +11469,22 @@
     "full": "Use configured isolated authentication home",
     "compact": "Auth"
   },
+  "reader.assistant.continue": {
+    "full": "Continue saved conversation",
+    "compact": "Continue"
+  },
+  "reader.assistant.continue-policy": {
+    "full": "Continue only with the same identified model and unchanged saved profile. A different or unknown model needs a new conversation; oversized or changed history cannot continue.",
+    "compact": "Same model required"
+  },
+  "reader.assistant.history-current-config": {
+    "full": "Current reported model and options. Historic unrecorded provider defaults are not proven identical; approve only if this current configuration is suitable.",
+    "compact": "Review current configuration"
+  },
+  "reader.assistant.history-egress-review": {
+    "full": "Review the exact complete history and new question to be sent to the selected provider. Escapes make invisible characters explicit.",
+    "compact": "Review history disclosure"
+  },
   "reader.assistant.prompt-review": {
     "full": "Review the exact selected text and prompt sent to the provider",
     "compact": "Review"
@@ -11566,5 +11656,101 @@
   "agent.rules.unchanged": {"compact": "Rules v{revision} unchanged.", "full": "Rules v{revision} unchanged."},
   "agent.catalog.path-recognized": {"compact": "Known local ACP component found. Select Test for explicit review.", "full": "Known local ACP component found. Select Test for explicit review."},
   "agent.catalog.path-not-recognized": {"compact": "No matching ACP component in this path. Check the location; nothing is installed automatically.", "full": "No matching ACP component in this path. Check the location; nothing is installed automatically."},
-  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."}
+  "agent.catalog.path-custom-file": {"compact": "No built-in component recognized; keep custom program settings.", "full": "No built-in component recognized; keep custom program settings."},
+  "reader.text-status.lines": {"compact": "{count} lines", "full": "{count} lines"},
+  "reader.text-status.invalid-utf8": {"compact": "Non-UTF-8", "full": "Non-UTF-8"},
+  "reader.text-status.invalid-utf8-bom": {"compact": "UTF-8 BOM (invalid)", "full": "UTF-8 BOM (invalid)"},
+  "reader.text-status.mixed-endings": {"compact": "Mixed line endings", "full": "Mixed line endings"},
+  "reader.text-status.no-endings": {"compact": "No line endings", "full": "No line endings"},
+  "reader.text-status.tooltip": {"compact": "Encoding {encoding} · {ending} · {lines} lines · {cursor} · {bytes} B", "full": "Encoding {encoding} · {ending} · {lines} lines · {cursor} · {bytes} B"},
+  "reader.encoding.original-only": {"compact":"Encoding","full":"Cannot open this file using the current encoding. Right-click the tab to choose another encoding."},
+  "reader.encoding.decoded-text": {"compact":"Decoded","full":"Decoded text (not original byte coordinates)"},
+  "reader.encoding.reopen": {"compact":"Encoding","full":"Open with another encoding"},
+  "reader.encoding.preference-failed": {"compact":"Warning","full":"Opened, but could not save encoding preference"},
+  "reader.text-status.decoded-tooltip": {"compact": "Decoded text · {encoding} · {ending} · {lines} lines · {cursor} · original {bytes} B", "full": "Decoded text · {encoding} · {ending} · {lines} lines · {cursor} · original {bytes} B"},
+  "reader.publication.view-source": {"compact": "View read-only source", "full": "View read-only source"},
+  "reader.publication.view-rendered": {"compact": "View rendered document", "full": "View rendered document"},
+  "reader.publication.part": {"compact":"{part} / {parts}","full":"{part} / {parts}"},
+  "reader.publication.previous-part": {"compact":"Prev","full":"Previous part"},
+  "reader.publication.next-part": {"compact":"Next","full":"Next part"},
+  "reader.publication.copy-source": {"compact": "Copy current source text", "full": "Copy current source text"},
+  "reader.publication.source-loading": {"compact": "Verifying original and reading source range…", "full": "Verifying original and reading source range…"},
+  "reader.publication.source-unavailable": {"compact": "Source range could not be verified. Select the source icon to retry.", "full": "Source range could not be verified. Select the source icon to retry."},
+  "reader.publication.source-escaped": {"compact": "Not complete UTF-8 text; shown as reversible byte escapes, not rendered content.", "full": "Not complete UTF-8 text; shown as reversible byte escapes, not rendered content."},
+  "reader.publication.source-empty": {"compact": "Empty source", "full": "Empty source"},
+  "reader.compare.open": {"compact": "Read side by side", "full": "Read side by side"},
+  "reader.compare.close": {"compact": "Close comparison", "full": "Close comparison"},
+  "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"},
+  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"},
+  "agent.composer.capabilities": {"full":"Conversation capabilities (enabled at launch; calls check current permissions)","compact":"Capabilities"},
+  "agent.composer.capabilities-frozen": {"full":"Enabled at launch; calls check current permissions","compact":"Launch snapshot"},
+  "agent.composer.capabilities-unavailable": {"full":"Capabilities unavailable for this session","compact":"Unavailable"},
+  "agent.composer.capabilities-empty": {"full":"No enabled capabilities in this category","compact":"None selected"},
+  "agent.composer.capabilities-loaded": {"full":"Loaded","compact":"Loaded"},
+  "agent.composer.capabilities-selected": {"full":"Enabled","compact":"Enabled"},
+  "reader.text.open": {"compact":"Text","full":"Open editable ordinary text…"},
+  "reader.text.files": {"compact":"Text","full":"Supported text, source code and configurations"},
+  "reader.text.finish-first": {"compact":"Unsaved","full":"Save or explicitly discard the existing ordinary text draft before opening another file."},
+  "reader.text.ordinary": {"compact":"Local","full":"Ordinary editable text · not a literature attachment"},
+  "reader.text.edit": {"compact":"Edit","full":"Edit text"},
+  "reader.text.save": {"compact":"Save","full":"Save to the selected file"},
+  "reader.text.saving": {"compact":"Saving","full":"Saving the exact selected local file…"},
+  "reader.text.unsaved": {"compact":"Unsaved","full":"Unsaved changes"},
+  "reader.text.local-only": {"compact":"Local","full":"Local text file · no library history or index changes"},
+  "reader.text.unsupported": {"compact":"Read-only","full":"Safe atomic replacement is unavailable on this platform; read-only."},
+  "reader.text.decode-failed": {"compact":"Encoding","full":"This file cannot be opened as permitted text with the selected encoding. Try a correct encoding for an ordinary text file; nothing was changed."},
+  "reader.text.encode-failed": {"compact":"Encoding","full":"The edited text cannot be encoded exactly in the selected encoding. Nothing was saved."},
+  "reader.text.discard-question": {"compact":"Unsaved","full":"Close this text tab without saving the draft?"},
+  "reader.text.keep": {"compact":"Keep","full":"Keep editing"},
+  "reader.text.discard": {"compact":"Discard","full":"Discard unsaved changes"},
+  "reader.text.close": {"compact":"Close","full":"Close text tab"},
+  "reader.text.status-plain-text": {"compact":"Plain Text","full":"Plain Text"},
+  "reader.text.status-saved-size": {"compact":"Saved {size}","full":"Saved file size {size}"},
+  "reader.library.show": {"compact":"Library","full":"Show literature pane"},
+  "reader.library.hide": {"compact":"Collapse","full":"Collapse literature pane"},
+  "reader.library.expand": {"compact":"Expand","full":"Expand full literature management"},
+  "reader.library.pdf-navigation": {"compact":"PDF navigation","full":"PDF navigation"},
+  "reader.text.preference-failed": {"compact":"Encoding preference","full":"The text encoding preference could not be read or saved. The document bytes are unchanged."},
+  "reader.text.preference-save-failed": {"compact":"Saved","full":"The file was saved successfully; its encoding preference could not be saved."},
+  "reader.text.relocation-finish-first": {"full":"Save or discard the ordinary text draft and wait for any pending save before changing libraries.","compact":"Finish draft"},
+  "reader.text.relocation-active": {"full":"Ordinary text editing is paused while the library location changes.","compact":"Changing library"},
+  "reader.text.relocation-copy-not-activated": {"full":"The target copy or merge is prepared but the ordinary text draft changed. The default library was not switched and this window stays open. Finish the draft before selecting the target again.","compact":"Not switched"},
+  "reader.text.close-range-first": {"full":"Other tabs are still open. Save or discard the ordinary text draft, then repeat the bulk close.","compact":"Finish text draft"},
+  "reader.text.indent-preference-failed": {"compact":"Indentation preference","full":"The indentation preference could not be read or saved. Document contents are unchanged."},
+  "reader.text.indent-save-failed": {"compact":"Saved","full":"The file was saved successfully; its indentation preference could not be saved."},
+  "quick-assistant.open": {"compact":"Open quick assistant","full":"Open quick assistant"},
+  "quick-assistant.title": {"compact":"Assistant","full":"Assistant"},
+  "quick-assistant.placeholder": {"compact":"Ask the assistant…","full":"Ask the assistant…"},
+  "quick-assistant.new": {"compact":"New conversation","full":"New conversation"},
+  "quick-assistant.collapse": {"compact":"Collapse assistant","full":"Collapse assistant"},
+  "quick-assistant.close": {"compact":"Close assistant session","full":"Close assistant session"},
+  "quick-assistant.send": {"compact":"Send message","full":"Send message"},
+  "quick-assistant.pause": {"compact":"Pause current response","full":"Pause current response"},
+  "quick-assistant.material-unavailable": {"compact":"Materials not available in this assistant session","full":"Materials not available in this assistant session"},
+  "quick-assistant.unavailable": {"compact":"Assistant session is not connected yet.","full":"Assistant session is not connected yet."},
+  "quick-assistant.stale": {"compact":"Assistant session changed. Waiting for current state.","full":"Assistant session changed. Waiting for current state."},
+  "quick-assistant.review": {"compact":"Awaiting the reviewed owner action.","full":"Awaiting the reviewed owner action."},
+  "quick-assistant.rejected": {"compact":"Request was not admitted. Draft kept.","full":"Request was not admitted. Draft kept."},
+  "quick-assistant.unconfirmed": {"compact":"Request outcome is uncertain. No automatic retry.","full":"Request outcome is uncertain. No automatic retry."},
+  "quick-assistant.awaiting-receipt": {"compact":"Waiting for the actual session status…","full":"Waiting for the actual session status…"},
+  "quick-assistant.close-unconfirmed": {"compact":"Close request is not confirmed. Please check the session.","full":"Close request is not confirmed. Please check the session."},
+  "quick-assistant.choose-profile": {"compact":"Create a conversation, then choose a configured Assistant model.","full":"Create a conversation, then choose a configured Assistant model."},
+  "quick-assistant.no-profiles": {"compact":"No eligible Assistant configuration. Add one in Agent settings.","full":"No eligible Assistant configuration. Add one in Agent settings."},
+  "quick-assistant.profile-changed": {"compact":"The configured profile changed. Select it again.","full":"The configured profile changed. Select it again."},
+  "quick-assistant.review-failed": {"compact":"Launch review could not be prepared or expired.","full":"Launch review could not be prepared or expired."},
+  "quick-assistant.opening": {"compact":"Connecting to the reviewed assistant…","full":"Connecting to the reviewed assistant…"},
+  "quick-assistant.authentication": {"compact":"The agent requires login. Authenticate in Agent settings and start a new conversation.","full":"The agent requires login. Authenticate in Agent settings and start a new conversation."},
+  "quick-assistant.failed": {"compact":"Assistant connection failed. No automatic reconnect.","full":"Assistant connection failed. No automatic reconnect."},
+  "quick-assistant.archive-uncertain": {"compact":"Assistant shutdown or archive needs inspection. No cleanup or replay was inferred.","full":"Assistant shutdown or archive needs inspection. No cleanup or replay was inferred."},
+  "quick-assistant.cleanup-pending": {"compact":"Assistant stopped; cleanup is still pending.","full":"Assistant stopped; cleanup is still pending."},
+  "quick-assistant.stopped": {"compact":"Response stopped. Start a new conversation to continue.","full":"Response stopped. Start a new conversation to continue."},
+  "quick-assistant.withheld": {"compact":"The text or transcript could not pass the host disclosure check.","full":"The text or transcript could not pass the host disclosure check."},
+  "quick-assistant.history-truncated": {"compact":"Only recent verified messages are shown; full history remains in Conversations.","full":"Only recent verified messages are shown; full history remains in Conversations."},
+  "quick-assistant.live-incomplete": {"compact":"Live response incomplete; waiting for the verified saved result.","full":"Live response incomplete; waiting for the verified saved result."},
+  "quick-assistant.launch-review": {"compact":"Review assistant launch","full":"Review assistant launch"},
+  "quick-assistant.launch-approve": {"compact":"Allow","full":"Allow"},
+  "quick-assistant.launch-deny": {"compact":"Cancel","full":"Cancel"},
+  "quick-assistant.retiring": {"compact":"Stopping the previous assistant…","full":"Stopping the previous assistant…"},
+  "quick-assistant.text-only-review": {"compact":"Text only, using the configured provider route. Not an OS sandbox. No literature, research workspace, file, code execution, artifact or independent network tools. Environment names only.","full":"Text only, using the configured provider route. Not an OS sandbox. No literature, research workspace, file, code execution, artifact or independent network tools. Environment names only."},
+  "quick-assistant.pausing": {"compact":"Pausing the current response…","full":"Pausing the current response…"}
 }

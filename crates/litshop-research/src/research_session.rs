@@ -410,6 +410,20 @@ impl ResearchSessionLease {
             .map(|p| (p.project_id(), p.generation()))
     }
 
+    /// Owner-only frozen composer lineage. A scope-only filing lease does
+    /// not confer project data permission; it identifies the actual ordinary
+    /// session's reviewed filing destination. Compare both witnesses if they
+    /// exist, and reject an expired/revoked or mismatched selected context.
+    /// This is cheap presentation state, not live disk/dispatch authorization;
+    /// existing `authorized` polling invalidates the exact physical lease.
+    pub fn composer_scope_matches(&self,root:&std::path::Path,project:&str,generation:u64,conversation:&str)->bool{
+        let matches=|p:&StudyToolLease|p.bound_project_root()==root&&p.project_id()==project&&p.generation()==generation&&p.is_locally_live();
+        self.is_live()&&(self.project.is_some()||self.filing.is_some())
+            &&self.project.as_ref().is_none_or(matches)&&self.filing.as_ref().is_none_or(matches)
+            &&self.lifecycle.as_ref().is_none_or(|l|{let b=l.binding();b.project.as_deref()==Some(project)&&b.task.is_none()&&b.conversation==conversation})
+            &&self.is_live()
+    }
+
     /// Local owner review descriptors. Never include the host project or
     /// workspace paths as agent-visible arguments, context or results.
     pub fn project_root(&self) -> Option<&std::path::Path> {
@@ -692,6 +706,11 @@ mod filed_lifecycle_tests {
         let grant=host.issue(host.prepare(false,"Reviewed library")?,true)?;
         let lease=ResearchSessionLease::new(Some(grant),None)?.with_filed_lifecycle(scope(&p)?,lifecycle(&p,false)?)?;
         assert!(!lease.has_project());
+        let snapshot=p.snapshot()?;
+        assert!(lease.project_binding().is_none());
+        assert!(lease.composer_scope_matches(p.root(),&snapshot.id,snapshot.generation,"chat"));
+        assert!(!lease.composer_scope_matches(p.root(),&snapshot.id,snapshot.generation,"other-chat"));
+        assert!(!lease.composer_scope_matches(library.root(),&snapshot.id,snapshot.generation,"chat"));
         assert!(lease.tool_names().contains(&"search_library".to_owned()));
         assert!(!lease.tool_names().contains(&"get_study_project".to_owned()));
         let registrations=lease.tool_registrations()?;
@@ -704,6 +723,7 @@ mod filed_lifecycle_tests {
         assert!(lease.authorized());
         lease.revoke()?;
         assert!(!lease.authorized());
+        assert!(!lease.composer_scope_matches(p.root(),&snapshot.id,snapshot.generation,"chat"));
         // Metadata is unchanged after revocation. It must never become a
         // new source of authority or reactivate the verified tool handler.
         assert_eq!(lease.tool_registrations()?,registrations);
@@ -715,9 +735,15 @@ mod filed_lifecycle_tests {
         let lease=ResearchSessionLease::filed_lifecycle_only(scope(&p)?,lifecycle(&p,false)?)?;
         assert_eq!(lease.tool_names(),&["complete"]);
         assert!(!lease.has_project()&&lease.authorized());
+        let old=p.snapshot()?;
+        assert!(lease.composer_scope_matches(p.root(),&old.id,old.generation,"chat"));
         let stale=scope(&p)?;
         p.update_metadata(p.snapshot()?.generation,"Renamed","")?;
+        let current=p.snapshot()?;
+        assert!(!lease.composer_scope_matches(p.root(),&current.id,current.generation,"chat"));
         assert!(!lease.authorized());
+        // Existing exact grant verification marks the physical filing stale.
+        assert!(!lease.composer_scope_matches(p.root(),&old.id,old.generation,"chat"));
         assert!(ResearchSessionLease::filed_lifecycle_only(stale,lifecycle(&p,false)?).is_err());
         Ok(())
     }

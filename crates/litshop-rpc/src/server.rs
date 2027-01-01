@@ -96,6 +96,7 @@ pub struct ReadScope {
     agent_settings:Option<crate::agent_settings_owner::AgentSettingsOwner>,
     research_archive:Option<crate::research_archive_owner::Owner>,
     independent_chat:Option<crate::independent_chat_owner::Owner>,
+    quick_assistant_history:Option<crate::quick_assistant_history::Owner>,
     pub(crate) independent_agent:Option<crate::independent_agent_runtime::Runtime>,
     native_independent_agent:Option<crate::native_independent_agent::NativeIndependentAgent>,
     native_research_owner:Option<crate::native_research_owner::NativeResearchOwner>,
@@ -134,6 +135,7 @@ impl ReadScope {
             inbound_mcp:None,
             research_archive:None,
             independent_chat:None,
+            quick_assistant_history:None,
             independent_agent:None,
             native_independent_agent:None,
             native_research_owner:None,
@@ -200,6 +202,14 @@ impl ReadScope {
         ensure!(self.studies.is_none()&&self.writer.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none()&&self.research_archive.is_none()&&self.synthetic_agent.is_none()&&self.independent_agent.is_none()&&self.native_independent_agent.is_none()&&self.independent_chat.is_none()&&self.native_research_owner.is_none(),"Native Research owner requires separate private daemon");
         self.native_research_owner=Some(crate::native_research_owner::NativeResearchOwner::open(project,config,self.library.path(),project_id,generation)?);Ok(self)
     }
+    /// Dedicated read-only owner daemon. Reviewed path is provided only at
+    /// trusted local startup, never by a browser or by an RPC request.
+    pub fn with_reviewed_quick_assistant_history_root(mut self,root:&Path)->Result<Self>{
+        ensure!(self.studies.is_none()&&self.writer.is_none()&&self.progress.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none()
+            &&self.research_archive.is_none()&&self.independent_chat.is_none()&&self.independent_agent.is_none()&&self.native_independent_agent.is_none()
+            &&self.native_research_owner.is_none()&&self.synthetic_agent.is_none()&&self.quick_assistant_history.is_none(),"Quick Assistant history requires a separate private readonly daemon");
+        self.quick_assistant_history=Some(crate::quick_assistant_history::Owner::new(root,&self.library)?);Ok(self)
+    }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,
@@ -222,6 +232,8 @@ impl ReadScope {
             independent_chat_read:self.independent_chat.as_ref().is_some_and(|c|c.active()),
             independent_chat_create:self.independent_chat.as_ref().is_some_and(|c|c.writable()),
             independent_chat_session:self.independent_chat.as_ref().map(|c|c.session().to_owned()).unwrap_or_default(),
+            quick_assistant_history_read:self.quick_assistant_history.as_ref().is_some_and(|owner|owner.active()),
+            quick_assistant_history_session:self.quick_assistant_history.as_ref().map(|owner|owner.session().to_owned()).unwrap_or_default(),
             independent_agent_runtime:self.independent_agent.as_ref().is_some_and(|r|r.active()),
             independent_agent_session:self.independent_agent.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
             native_independent_agent_owner:self.native_independent_agent.as_ref().is_some_and(|r|r.active()),
@@ -283,6 +295,9 @@ impl ReadScope {
             Method::CancelResearchArchive(req)=>self.research_archive.as_ref().ok_or_else(||RpcError::new(-32110,"Research archive owner mode unavailable"))?.poll(req,true).map(Reply::ResearchArchiveStatus),
             Method::ListIndependentChats(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.list(req).map(Reply::IndependentChatPage),
             Method::ReadIndependentChat(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.read(req).map(Reply::IndependentChatHistory),
+            Method::ListQuickAssistantArchives(req)=>self.quick_assistant_history.as_ref().ok_or_else(crate::quick_assistant_history::denied)?.list(req).map(Reply::QuickAssistantArchivePage),
+            Method::ReadQuickAssistantArchive(req)=>self.quick_assistant_history.as_ref().ok_or_else(crate::quick_assistant_history::denied)?.read(req).map(Reply::QuickAssistantArchiveHistory),
+            Method::ListQuickAssistantArtifacts(req)=>self.quick_assistant_history.as_ref().ok_or_else(crate::quick_assistant_history::denied)?.artifacts(req).map(Reply::QuickAssistantArtifactIndex),
             Method::CreateIndependentChat(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.create(&self.library,req).map(Reply::IndependentChatCreated),
             Method::IndependentAgentStatus(req)=>self.independent_agent.as_mut().ok_or_else(||RpcError::new(-32130,"Standalone ACP runtime unavailable"))?.status(req).map(Reply::IndependentAgentStatus),
             Method::IndependentAgentControl(req)=>self.independent_agent.as_mut().ok_or_else(||RpcError::new(-32130,"Standalone ACP runtime unavailable"))?.control(req).map(Reply::IndependentAgentControlResult),
@@ -636,6 +651,10 @@ impl<R:Read,W:Write> ServerTransport for DirectTransport<R,W>{
 /// synchronous borrowed-stream semantics; no Send/'static bound, background
 /// reader, extra capability, or different shutdown semantics are introduced.
 pub fn serve(scope:ReadScope,input:impl Read,output:impl Write)->Result<()>{
+    // Even a trusted local caller composing ReadScope builders in an unusual
+    // order cannot combine this dedicated archive owner with a write or live
+    // Agent scope. CLI admission alone is not the host boundary.
+    ensure!(scope.quick_assistant_history.is_none()||(scope.studies.is_none()&&scope.writer.is_none()&&scope.progress.is_none()&&scope.agent_settings.is_none()&&scope.inbound_mcp.is_none()&&scope.research_archive.is_none()&&scope.independent_chat.is_none()&&scope.independent_agent.is_none()&&scope.native_independent_agent.is_none()&&scope.native_research_owner.is_none()&&scope.synthetic_agent.is_none()),"Quick Assistant history requires a separate private readonly daemon");
     dispatch_transport(scope,DirectTransport{input,output})
 }
 fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->Result<()>{
@@ -676,6 +695,7 @@ fn dispatch_transport(mut scope:ReadScope,mut transport:impl ServerTransport)->R
                         if let Some(mcp)=scope.inbound_mcp.as_mut(){mcp.activate(p.host.as_ref());}
                         if let Some(agent)=scope.synthetic_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if let Some(chat)=scope.independent_chat.as_mut(){chat.activate(p.host.as_ref());}
+                        if let Some(owner)=scope.quick_assistant_history.as_mut(){owner.activate(p.host.as_ref());}
                         if let Some(agent)=scope.independent_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if let Some(agent)=scope.native_independent_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if let Some(owner)=scope.native_research_owner.as_mut(){owner.activate(p.host.as_ref())?;}

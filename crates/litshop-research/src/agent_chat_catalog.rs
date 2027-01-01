@@ -9,6 +9,15 @@ use std::{fs, path::{Path, PathBuf}, time::Duration};
 use uuid::Uuid;
 #[path="chat_message_storage.rs"]
 mod message_storage;
+#[path="quick_chat_archive.rs"]
+mod quick_chat_archive;
+pub use quick_chat_archive::{FinalizedQuickChat,QuickChatArchiveWitness,QuickChatOutcome,QuickChatWriter};
+#[path="quick_chat_artifact.rs"]
+mod quick_chat_artifact;
+#[path="quick_catalog_identity.rs"]
+mod quick_catalog_identity;
+pub(crate) use quick_catalog_identity::QuickCatalogBinding;
+pub use quick_chat_artifact::{QuickArtifactHeader,QuickArtifactReview,QuickArtifactSeal,MAX_QUICK_ARTIFACT_BYTES,MAX_QUICK_ARTIFACTS,MAX_QUICK_ARTIFACT_TOTAL_BYTES};
 #[path="task_manual_chat_storage.rs"]
 mod manual_storage;
 // Inert owner journal foundation. No production caller until an independent
@@ -142,7 +151,7 @@ pub(crate) fn regular(path:&Path) -> Result<()> {
     Ok(())
 }
 pub struct ChatPresence { file: fs::File, id: String, db: PathBuf }
-pub struct ChatCatalog { db: Connection, path: PathBuf, writable:bool }
+pub struct ChatCatalog { db: Connection, path: PathBuf, writable:bool,quick_binding:Option<QuickCatalogBinding> }
 impl ChatPresence {
     pub fn id(&self)->&str{&self.id}
     /// Revalidate the live owner-only lock and persisted scope without opening
@@ -163,6 +172,16 @@ impl ChatPresence {
 }
 
 impl ChatCatalog {
+    /// Internal native lease/archival boundary, never a model locator.
+    pub(crate) fn physical_catalog_path(&self)->&Path{&self.path}
+    pub(crate) fn quick_catalog_binding(&self)->Result<QuickCatalogBinding>{
+        let binding=self.quick_binding.as_ref().context("Quick archive physical catalog unavailable")?;
+        ensure!(binding.path()==self.path,"Quick archive catalog path changed");binding.verify()?;Ok(binding.clone())
+    }
+    pub(super) fn verify_quick_binding(&self,expected:&QuickCatalogBinding)->Result<()>{
+        let actual=self.quick_catalog_binding()?;
+        ensure!(actual.same(expected),"Quick archive catalog physical identity changed");expected.verify()
+    }
     pub fn device() -> Result<Self> {
         let registry=litshop_plugins::agent_profiles::default_registry_path()?;
         let root=registry.parent().context("Missing device config directory")?;
@@ -211,6 +230,7 @@ impl ChatCatalog {
             Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>regular(path)?,
             Err(e)=>return Err(e.into()),
         }
+        let quick_binding=QuickCatalogBinding::capture(path).ok();
         let mut db=Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         db.busy_timeout(Duration::from_millis(350))?;
         db.pragma_update(None,"synchronous","FULL")?;
@@ -233,8 +253,14 @@ impl ChatCatalog {
             }
         }
         if schema<3{message_storage::migrate(&tx)?;}
+        // Additive owner-only quick origin ledger. Keep normalized v3
+        // transcript/association encoding and legacy read-only readers intact.
+        quick_chat_archive::ensure_schema(&tx)?;
+        quick_chat_artifact::ensure_schema(&tx)?;
         tx.commit()?;
-        Ok(Self { db, path:fs::canonicalize(path)?, writable:true })
+        let path=fs::canonicalize(path)?;
+        let quick_binding=quick_binding.filter(|b|b.path()==path&&b.verify().is_ok());
+        Ok(Self { db, path, writable:true,quick_binding })
     }
     /// Read-only owner inspection: no schema migration, directory creation
     /// or lock publication. A legacy v1 catalog has no standalone chats.
@@ -244,13 +270,16 @@ impl ChatCatalog {
         for ext in ["-journal","-wal","-shm"]{
             let mut side=path.as_os_str().to_os_string();side.push(ext);regular(Path::new(&side))?;
         }
+        let quick_binding=QuickCatalogBinding::capture(path).ok();
         let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         db.busy_timeout(Duration::from_millis(350))?;
         db.pragma_update(None,"trusted_schema","OFF")?;
         let schema:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
         let app:i64=db.pragma_query_value(None,"application_id",|r|r.get(0))?;
         ensure!(matches!(schema,1|2|3)&&app==1280525123,"Unsupported chat catalog");
-        Ok(Self{db,path:fs::canonicalize(path)?,writable:false})
+        let path=fs::canonicalize(path)?;
+        let quick_binding=quick_binding.filter(|b|b.path()==path&&b.verify().is_ok());
+        Ok(Self{db,path,writable:false,quick_binding})
     }
     fn read_legacy(db:&Connection,id:&str)->Result<Option<ChatRecord>> {
         uuid(id)?;
@@ -397,7 +426,8 @@ impl ChatCatalog {
         let id=&p.id;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior=Self::read(&tx,id)?.context("Conversation no longer exists")?;
-        ensure!(prior.project.is_none()&&prior.readonly&&prior.revision==expected_revision,"Legacy conversation changed");
+        ensure!(prior.project.is_none()&&prior.readonly&&prior.revision==expected_revision
+            &&!quick_chat_archive::has_origin(&tx,id)?,"Legacy conversation changed or has a retained quick-assistant origin");
         let (workspace,identity)=crate::study_project::create_independent_chat_workspace(base,id,library)?;
         let root=workspace.to_str().context("Invalid independent workspace path")?;
         let mut next=prior.clone();
@@ -477,7 +507,8 @@ impl ChatCatalog {
         valid_project(target)?;valid_body(body)?;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior=Self::read(&tx,id)?.context("Chat no longer exists")?;
-        ensure!(prior.revision==expected_revision && prior.project.as_ref()==expected_project,"Chat ownership changed; reload");
+        ensure!(prior.revision==expected_revision && prior.project.as_ref()==expected_project
+            &&!quick_chat_archive::has_origin(&tx,id)?,"Chat ownership changed or is a retained quick-assistant conversation; reload");
         ensure!(!prior.project.as_ref().is_some_and(|p|p.id==target.id || p.root==target.root),"Same or conflicting project identity");
         ensure!(if prior.readonly { body==&prior.body } else { body.messages.starts_with(&prior.body.messages) },
             "A prior transcript cannot be replaced during association");

@@ -74,13 +74,14 @@ impl Workbench {
         let unit_id = self.selected_id()?;
         let tab_part = format!("pdf:{}", delta_id.as_deref().unwrap_or("original"));
         self.prepare_reader_open(&unit_id, &attachment_id, &tab_part)?;
+        let memory=self.tabs.pending_memory.clone();let probe=self.literature_default_probe_pending();
         if !self.reader_comment_input.read(cx).value().trim().is_empty() {
             return Err(anyhow!("{}",crate::i18n::text("reader-label.reader.pending-draft")));
         }
         self.start_job(
             crate::i18n::text("reader-label.reader.open-verifying"),
             false,
-            move |lib, _| {
+            move |lib, control| {
                 let item = lib.load(&unit_id)?;
                 let a = item
                     .attachments
@@ -109,6 +110,18 @@ impl Workbench {
                         a.file_name.clone(),a.sha256.clone(),a.size,
                     )
                 };
+                if let Some(memory)=&memory{memory.match_original(&unit_id,&attachment_id,a,delta_id.as_deref(),&sha256)?;}
+                if probe{
+                    control.check()?;
+                    let runtime=env::var_os("LIT_PDFIUM_PATH").map(PathBuf::from);
+                    let pdf=litshop_pdf::PdfEngine::bind(runtime.as_deref())?;
+                    let actual=pdf.inspect_viewport_source(&path,&sha256,bytes,None)?;
+                    let focus=page.clamp(1,actual.page_count);
+                    let request=litshop_pdf::ViewportPageRequest{page:focus,width:64,embedded_annotations:true,include_text:false};
+                    let batch=pdf.render_viewport_batch(&path,&actual,&[request],64*1024*1024,None,|_,_|control.check())?;
+                    anyhow::ensure!(batch.pages.len()==1&&batch.pages[0].request.page==focus,"Initial PDF page could not be rendered");
+                    control.check()?;
+                }
                 let source = reader::Source {
                     unit_id,
                     attachment_id,
@@ -135,14 +148,15 @@ impl Workbench {
         }
         self.reader_serial = self.reader_serial.wrapping_add(1);
         let mut viewer = reader::Reader::new(source, page, self.reader_serial);
+        if self.literature_default_probe_pending(){viewer.right_open=true;}
         if let Some(reader_tabs::Location {
-            cursor: reader_tabs::Cursor::Pdf { zoom, offset_milli,.. },
+            cursor: reader_tabs::Cursor::Pdf { zoom, fit, offset_milli,.. },
             ..
         }) = self.tabs.pending_location.as_ref()
         {
             viewer.zoom_percent = *zoom;
             viewer.restore_fraction=*offset_milli;
-            viewer.fit_pending=false;viewer.auto_fit=false;
+            viewer.fit_pending=*fit;viewer.auto_fit=*fit;
         }
         let weak=cx.weak_entity();let open_serial=viewer.open_serial;
         viewer.list.set_scroll_handler(move|event,_,app|{
@@ -188,13 +202,16 @@ impl Workbench {
             }
             self.reset_reader_page_input=false;
         }
-        if self.reader.is_none() || cx.has_active_drag() { return; }
-        let (panes, total, _) = self.library_split_metrics(window);
-        let Some(r)=self.reader.as_mut() else{return;};
-        if !r.fit_pending || r.loading||r.selection.is_some()||r.region_loading||!self.reader_comment_input.read(cx).value().trim().is_empty(){return;}
-        let width=(total-panes.left-panes.right-40.-if r.sidebar_open{240.}else{0.}).max(220.);
-        let page=r.visible_page;let fraction=(f32::from(r.list.logical_scroll_top().offset_in_item)/r.page_size(page).1.max(1.)).clamp(0.,1.);
+        if !self.pdf_reader_in_center() || cx.has_active_drag() || self.desktop.split_drag.is_some() { return; }
+        let (panes,total,_)=self.library_split_metrics(window);
+        let width=panes.reader_fit_width(total);
         let desired=((width/620.*100.).floor() as u32).clamp(35,250);
+        let Some(r)=self.reader.as_mut() else{return;};
+        // A live auto-fit follows constrained/clamped pane widths and actual
+        // window resize. A manually zoomed document keeps its reviewed zoom.
+        if (!r.fit_pending&&(!r.auto_fit||r.zoom_percent==desired))
+            ||r.loading||r.selection.is_some()||r.region_loading||!self.reader_comment_input.read(cx).value().trim().is_empty(){return;}
+        let page=r.visible_page;let fraction=(f32::from(r.list.logical_scroll_top().offset_in_item)/r.page_size(page).1.max(1.)).clamp(0.,1.);
         let changed=r.zoom_percent!=desired;
         r.zoom_percent=desired;r.fit_pending=false;
         if changed&&r.pages>0{r.list.reset(r.pages as usize);r.list.scroll_to(gpui::ListOffset{item_ix:(page-1) as usize,offset_in_item:px(fraction*r.page_size(page).1)});}
@@ -268,7 +285,8 @@ impl Workbench {
         if let Some(p)=missing{let _=self.request_viewport_page(p,draft||p!=visible,cx);}
         cx.notify();
     }
-    fn request_reader_thumbnails(&mut self,page:u32,cx:&mut Context<Self>)->Result<()>{
+    pub(super) fn request_reader_thumbnails(&mut self,page:u32,cx:&mut Context<Self>)->Result<()>{
+        if !self.desktop.reader_sidebar{return Ok(());}
         let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
         if !r.sidebar_open||r.sidebar_tab!=reader::ReaderSidebar::Thumbnails{return Ok(());}
         if r.loading||r.thumb_loading{r.requested_thumb=Some(page);return Ok(());}
@@ -293,7 +311,8 @@ impl Workbench {
     /// Schedule one native outline read for the exact current PDF source.
     /// Deferred while page/thumbnail work is active; callbacks check both
     /// open-tab and per-request serial plus the complete exact source proof.
-    fn request_reader_outline(&mut self,cx:&mut Context<Self>)->Result<()>{
+    pub(super) fn request_reader_outline(&mut self,cx:&mut Context<Self>)->Result<()>{
+        if !self.desktop.reader_sidebar{return Ok(());}
         let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
         if !r.sidebar_open||r.sidebar_tab!=reader::ReaderSidebar::Outline||r.outline.is_some()||r.outline_loading||r.loading||r.thumb_loading{return Ok(());}
         let Some(identity)=r.viewport_source.clone()else{return Ok(());};
@@ -321,6 +340,24 @@ impl Workbench {
                 cx.notify();
             });
         }).detach();Ok(())
+    }
+    /// PDF's existing navigation control switches the contents of the
+    /// single outer left slot. The separate literature-pane control owns
+    /// visibility, so thumbnails/outline/annotations are never a fourth pane.
+    pub(super) fn toggle_reader_navigation(&mut self,cx:&mut Context<Self>){
+        if self.pdf_reader_in_center(){
+            let page=if let Some(r)=self.reader.as_mut(){
+                r.sidebar_open=!(r.sidebar_open&&self.desktop.reader_sidebar);r.fit_pending=r.auto_fit;
+                if !r.sidebar_open{r.cancel_outline();}
+                r.visible_page
+            }else{return;};
+            self.desktop.reader_sidebar=true;
+            self.desktop.split_drag=None;
+            let _=self.request_reader_thumbnails(page,cx);let _=self.request_reader_outline(cx);
+        }else{
+            self.toggle_library_pane(cx);
+        }
+        cx.notify();
     }
     fn show_reader_sidebar_tab(&mut self,tab:reader::ReaderSidebar,cx:&mut Context<Self>){
         if let Some(r)=self.reader.as_mut(){
@@ -1095,10 +1132,10 @@ impl Workbench {
         }
         Ok(())
     }
-    fn render_reader_sidebar(&self,cx:&mut Context<Self>)->Div{
+    pub(super) fn render_reader_sidebar(&self,width:f32,cx:&mut Context<Self>)->Div{
         use crate::design_system as ds;
         let Some(r)=self.reader.as_ref()else{return div();};
-        let mut panel=div().w(px(240.)).h_full().flex_shrink_0().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
+        let mut panel=div().w(px(width)).min_w_0().min_h_0().flex_1().overflow_hidden().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
             .child(div().flex().items_center().gap_1().h(px(40.)).px_1()
                 .child(ds::action("pdf-thumbs","grid",crate::i18n::action("pdf-thumbs"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Thumbnails{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Thumbnails,cx))))
                 .child(ds::action("pdf-annotations","note",crate::i18n::action("pdf-annotations"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Annotations{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Annotations,cx))))
@@ -1138,14 +1175,14 @@ impl Workbench {
                     } else {
                         ds::chat_action("reader-ann-next-page","chevron-right",crate::i18n::action("reader-ann-next-page"),false)
                     }));
-            panel=panel.child(div().flex().gap_1().items_center().px_1()
+            panel=panel.child(div().w_full().min_w_0().flex().flex_wrap().gap_1().items_center().px_1()
                 .children(reader::AnnotationStyle::FILTERS.into_iter().enumerate().map(|(i,style)|ds::action(("ann-style",i),style.icon(),crate::i18n::action(style.label()),false)
                     .bg(rgb(if r.sidebar_ann_filter.style==Some(style){ds::SELECTED}else{ds::SIDEBAR}))
                     .on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter.style=if r.sidebar_ann_filter.style==Some(style){None}else{Some(style)};r.sidebar_ann_limit=100;}cx.notify();}))))
                 .child(div().flex_1())
                 .children((r.sidebar_ann_filter!=Default::default()).then(||ds::action("ann-filter-reset","close",crate::i18n::action("reader.annotation.reset"),false)
                     .on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter=Default::default();r.sidebar_ann_limit=100;}cx.notify();})))))
-                .child(div().flex().gap_1().items_center().px_2().pb_1()
+                .child(div().w_full().min_w_0().flex().flex_wrap().gap_1().items_center().px_2().pb_1()
                     .children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("ann-filter-color",i),color,label,r.sidebar_ann_filter.color==Some(color)).on_click(cx.listener(move|this,_,_,cx|{
                         if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter.color=if r.sidebar_ann_filter.color==Some(color){None}else{Some(color)};r.sidebar_ann_limit=100;}cx.notify();
                     })))));
@@ -1195,15 +1232,16 @@ impl Workbench {
         panel
     }
 
-    pub(super) fn render_reader(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_reader(&self,cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = self.reader.as_ref() else {
             return div().into_any_element();
         };
         let pages=r.pages;
+        let sidebar_visible=self.library_pane_visibility().left==crate::library_split::LeftPane::PdfNavigation;
         use crate::{design_system as ds,pdf_view_history::Direction};
         let toolbar=div().flex().flex_col().bg(rgb(0xF7F7F7)).border_b_1().border_color(rgb(BORDER))
             .child(div().h(px(41.)).items_center().flex().gap_1().px_1()
-                .child(ds::action("reader-sidebar","layout",crate::i18n::action("reader-sidebar"),false).bg(rgb(if r.sidebar_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_open=!r.sidebar_open;r.fit_pending=r.auto_fit;let p=r.visible_page;if !r.sidebar_open{r.cancel_outline();}let _=this.request_reader_thumbnails(p,cx);let _=this.request_reader_outline(cx);}cx.notify();})))
+                .child(ds::action("reader-sidebar","layout",crate::i18n::action("reader-sidebar"),false).bg(rgb(if sidebar_visible{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|this.toggle_reader_navigation(cx))))
                 .child(ds::action("reader-zoom-out","zoom-out",crate::i18n::action("reader-zoom-out"),false).on_click(cx.listener(|this,_,_,cx|{let res=this.change_zoom(-15,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
                 .child(ds::action("reader-zoom-in","zoom-in",crate::i18n::action("reader-zoom-in"),false).on_click(cx.listener(|this,_,_,cx|{let res=this.change_zoom(15,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
                 .child(ds::action("reader-fit","expand",crate::i18n::action("reader-fit"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){if !r.auto_fit && r.pages>0{let previous=r.view();r.view_history.visit(previous);}r.auto_fit=true;r.fit_pending=true;}cx.notify();})))
@@ -1241,7 +1279,7 @@ impl Workbench {
                     if let Err(e)=this.review_save_annotated(window,cx){this.report(Err(e),"");}cx.notify();
                 })))
                 .child(ds::action("reader-tools-toggle","more",crate::i18n::action("reader-tools-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.tools_expanded=!r.tools_expanded;}cx.notify();})))
-                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}this.reader_assistant.hide_history();this.desktop.inspector=crate::desktop_ui::Inspector::Info;cx.notify();}))))
+                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).bg(rgb(if r.right_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();cx.notify();}))))
             .children((r.search_open || r.tools_expanded || r.search_loading).then(|| {
                 div()
                     .flex()
@@ -1385,8 +1423,7 @@ impl Workbench {
             .child(toolbar)
             .children(r.error.as_ref().map(|e|div().p_2().text_color(rgb(0xB42318)).child(e.clone())))
              .children((r.loading && r.viewport_source.is_none()).then(||muted(crate::i18n::text("ui.reader-ui.loading-page-in-the-background"))))
-            .child(div().flex().flex_1().min_h_0().min_w_0()
-                .children(r.sidebar_open.then(||self.render_reader_sidebar(cx)))
+            .child(div().flex().flex_1().min_h_0().min_w_0().relative()
                 .child(div().id("pdf-horizontal").bg(crate::native_theme::pdf_surround()).flex_1().min_w_0().min_h_0().overflow_x_scroll().flex().child(gpui::list(r.list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_continuous_page(i,cx))).flex_1().min_h_0().min_w(px(r.logical_width()+24.)))))
             .children((r.composer_open||r.select_region||!self.reader_comment_input.read(cx).value().trim().is_empty()).then(||div().border_t_1().border_color(rgb(BORDER)).p_1().bg(rgb(0xffffff)).flex().flex_col().gap_1()
                 .children(r.select_region.then(||div().flex().flex_col().gap_1()

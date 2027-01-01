@@ -65,6 +65,9 @@ impl NativeResearchOwnerRuntime{
     /// main Coordinator actor. Never expose its SessionManager to the model
     /// or construct a second Coordinator to service bibliographic work.
     pub(crate) fn coordinator_sessions(&self)->&SessionManager{&self.coordinator_sessions}
+    pub(crate) fn composer_capabilities(&self,project:&str,generation:u64,id:&str,epoch:&str)->Option<Vec<crate::lazy_capabilities::ComposerCapability>>{
+        self.coordinator.as_ref()?.composer_capabilities(&self.coordinator_sessions,project,generation,id,epoch)
+    }
     pub(crate) fn check(&self,project:&StudyProject,store:&StudyStore)->Result<()>{
         self.project.revalidate()?;project.revalidate()?;
         ensure!(self.project.root()==project.root()&&self.project.try_snapshot()?.id==project.try_snapshot()?.id&&store.root()==self.project.root().join("schedule"),

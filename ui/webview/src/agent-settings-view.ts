@@ -221,6 +221,11 @@ export class AgentSettingsView {
           if(p.thinking||p.thinkingConfigured)rows.push(metric(t.thinking,p.thinking??t.configured));
           if(p.contextBudget!==undefined){const budget=metric(t.hostBudget,compact(p.contextBudget));budget.title=overviewLabels[lang].hostNote;rows.push(budget);}
           if(p.modelOverview)rows.push(...modelOverviewRows(p.modelOverview,lang));
+          // This projection has no provider option-write capability. Do not
+          // derive editable token input from catalog or reported capacity.
+          rows.push(el('small','agent-settings-muted',lang==='zh-CN'?
+            '提供方档位：此处仅显示参考/报告容量；只有 ACP 实际报告支持的可编辑档位时，原生设置才可选择。':
+            'Provider choices: capacities here are read-only; native settings offer only actual ACP advertised editable choices.'));
           for(const badge of p.capabilities??[])rows.push(metric(badge,t.available));break;
         case 'tools':if(p.toolCount!==undefined)rows.push(metric(t.tools,String(p.toolCount)));break;
         case 'prompt':if(p.prompt)rows.push(metric(t.template,templateNames[lang][p.prompt.template]),metric(t.customPrompt,p.prompt.customConfigured?t.configured:t.unconfigured));break;
