@@ -59,3 +59,14 @@ menu click acceptance remain unverified because the MSVC `lib.exe` build
 tool is unavailable in the current environment. No permission grant, file
 mutation, provider call, or actual Windows interaction is inferred from
 these results.
+
+The same integrated candidate `0c678fa5b2661795d5e4a3b2f2943d72a815048e`
+also passed the full locked **Linux default** GUI test build (5m07s).
+The targeted actual regression batch passed **28/28**, including native
+menu workflow parity (1/1), exact menu owner scope/replay/closed wire and
+wired subset (4/4), notification (2/2), reader (4/4), tabs (5/5), Agent
+settings (2/2), translation (2/2), owner (3/3), selection (1/1), and design
+system (4/4). This default Linux build does not activate the opt-in Windows
+WebView host. The separate full default suite was still running when this
+receipt was recorded; neither a full-suite result nor physical Windows
+menu interaction is claimed here.
