@@ -25,6 +25,13 @@ impl Peer{
         let Reply::Capabilities(c)=p.call(init)? else{panic!("initialize failed")};
         assert_eq!(c.synthetic_agent_runtime,expected);assert_eq!(c.synthetic_agent_session.is_empty(),!expected);
         assert!(!c.agent_runtime_bridge&&!c.workspace_bridge&&!c.mutation&&!c.agent_settings_owner&&!c.inbound_mcp_owner);
+        if args.first()==Some(&std::ffi::OsStr::new("--synthetic-agent-owner")){
+            assert!(!c.research_read&&!c.research_progress&&!c.research_progress_events&&!c.research_coordinator_progress
+                &&!c.research_progress_coordinator_events&&!c.research_coordinator_history&&!c.research_task_history
+                &&!c.research_handoff_history&&!c.research_board_signals&&!c.research_evidence);
+            assert!(c.research_progress_session.is_empty());
+            assert_eq!((c.research_progress_max_views,c.research_progress_max_page,c.research_progress_idle_ms),(0,0,0));
+        }
         p.session=c.synthetic_agent_session;Ok(p)
     }
     fn call(&mut self,method:Method)->Result<Reply>{
@@ -97,10 +104,19 @@ fn existing_root_and_mixed_startup_never_adopt_or_modify_library()->Result<()>{
 fn actual_compiled_acp_peer_send_stream_stop_history_and_eof_reap()->Result<()>{
     let td=tempfile::tempdir()?;let root=create_root(td.path());let mut p=Peer::spawn(&fixture_args(&root),true,true)?;
     let initial=p.status()?;assert!(phase(&initial,SyntheticAgentPhase::Disconnected));assert!(!initial.can_send&&!initial.can_stop);
-    let projects=p.call(Method::ListResearch(ListResearch{after:None,limit:4}))?;
-    let Reply::ResearchPage(projects)=projects else{panic!("actual synthetic research project unavailable")};
-    assert_eq!(projects.projects.len(),1);assert_eq!(projects.projects[0].id,initial.project_id);
-    assert_eq!(projects.projects[0].generation,initial.project_generation);
+    // Dedicated controlled runtime owns its actual project internally. The
+    // initialized synthetic scope cannot call ordinary read-side methods,
+    // irrespective of a fabricated progress session or valid project UUID.
+    error(p.call(Method::ListResearch(ListResearch{after:None,limit:4}))?,-32003);
+    error(p.call(Method::OpenResearchProgress(OpenResearchProgress{progress_session:initial.owner_session.clone(),project_id:initial.project_id.clone(),expected_project_generation:initial.project_generation}))?,-32003);
+    error(p.call(Method::ReadResearchProgressPage(ReadResearchProgressPage::default()))?,-32003);
+    error(p.call(Method::ReadResearchProgressEvents(ReadResearchProgressEvents::default()))?,-32003);
+    error(p.call(Method::ReadCoordinatorProgress(ReadCoordinatorProgress::default()))?,-32003);
+    error(p.call(Method::ReadCoordinatorHistory(ReadCoordinatorHistory::default()))?,-32003);
+    error(p.call(Method::ReadTaskHistory(ReadTaskHistory::default()))?,-32003);
+    error(p.call(Method::ReadHandoffHistory(ReadHandoffHistory::default()))?,-32003);
+    error(p.call(Method::ReadBoardSignals(ReadBoardSignals::default()))?,-32003);
+    error(p.call(Method::ReadResearchEvidence(ReadResearchEvidence::default()))?,-32003);
     let first_connect=op(&initial,SyntheticAgentOperation::Connect,None);
     assert_eq!(ctrl(&mut p,&initial,SyntheticAgentOperation::Connect,None)?.admitted_turn,None);
     error(p.call(Method::SyntheticAgentControl(first_connect))?,-32101);
@@ -145,6 +161,16 @@ fn actual_compiled_acp_peer_send_stream_stop_history_and_eof_reap()->Result<()>{
     assert_eq!(coordinator.phase,CoordinatorPhase::Closed);assert_eq!(coordinator.conversation_id,conversation);
     assert!(store.snapshot()?.tasks.is_empty());assert_eq!(std::fs::read_dir(root.join("library/units"))?.count(),0);
     assert!(!root.join("config/litshop/network-routes.json").exists());
+    // Actual fixture metadata remains inspectable through a separate
+    // ordinary read-only daemon only after the actual synthetic worker is
+    // reaped. This does not revive its synthetic owner authority.
+    drop(store);
+    let library=root.join("library");let studies=root.join("studies");
+    let mut ordinary=Peer::spawn(&[std::ffi::OsStr::new("--library"),library.as_os_str(),std::ffi::OsStr::new("--research-base"),studies.as_os_str()],true,false)?;
+    let Reply::ResearchPage(projects)=ordinary.call(Method::ListResearch(ListResearch{after:None,limit:4}))? else{panic!("Actual reaped synthetic research project unavailable")};
+    assert_eq!(projects.projects.len(),1);assert_eq!(projects.projects[0].id,initial.project_id);
+    assert_eq!(projects.projects[0].generation,initial.project_generation);
+    error(ordinary.call(ordinary.status_request())?,-32100);ordinary.close()?;
     Ok(())
 }
 

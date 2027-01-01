@@ -51,7 +51,7 @@ export function decodeNativeTaskSnapshot(raw:unknown):NativeTaskSnapshot|undefin
  if(selection.kind==='coordinator'&&kind!=='coordinator'||selection.kind==='independent'&&kind!=='independent'||
   selection.kind==='task'&&kind!=='manual'&&kind!=='pending_task'&&kind!=='running_task'||
   (kind==='pending_task'||kind==='running_task')&&(p.canConnect||p.canSend||p.canStop||p.canClose)||
-  p.canConnect&&(kind!=='coordinator'&&kind!=='manual'||p.canSend||p.canStop||p.canClose))return;
+  p.canConnect&&(kind!=='coordinator'&&kind!=='manual'&&kind!=='independent'||p.canSend||p.canStop||p.canClose))return;
  if(kind!=='coordinator'&&kind!=='independent'&&kind!=='manual'&&kind!=='pending_task'&&kind!=='running_task')return;
  return {version:1,type:'nativeOwner.snapshot',selection,projection:{revision:p.revision,kind,canConnect:p.canConnect,canSend:p.canSend,canStop:p.canStop,canClose:p.canClose,canReviewTask:false,canCancelTask:false}};
 }

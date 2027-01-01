@@ -383,3 +383,14 @@ initialization, existing actual separately created catalog unchanged,
 all four fixed DB/sidecar aliases, hardlink and same-path root replacement
 refused. Pending coordinated actual locked RPC tests; no read-side
 creation authorization is added.
+
+Actual chat root witness acceptance: exact feature source
+`a90be503ffe30f9c8bcd085d5779e46ddf67002e` normally merged in the root
+as `c2a3834cf073f6bf1acaffdc7436ea1c30b083a0` / tree
+`2ccf1440629deb7cd677b038096ecc16b832de4a`. All three affected Rust
+files match exactly. Locked RPC compilation 38.66s; full RPC unit suite
+**48 passed, 0 failed, 3 ignored** (13.16s), including both new actual
+chat-root witness tests (exact and absent config/no initialization;
+fixed controls alias/hardlink and replaced-root denial). These establish
+the positive read-side physical precondition, not actual native creation,
+workspace/Agent launch or Windows GUI acceptance.

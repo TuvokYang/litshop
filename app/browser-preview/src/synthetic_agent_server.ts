@@ -10,7 +10,7 @@ import {SyntheticAgentSessionModel} from '../../vscode/src/synthetic_agent_sessi
 import {decodeSyntheticControl} from '../../../ui/webview/src/synthetic-agent-contract';
 import {RpcProblem} from '../../vscode/src/rpc';
 const MAX_JSON=512*1024,MAX_BODY=16384;
-const scripts=['synthetic-agent.html','synthetic-agent-preview.js','synthetic-agent-contract.js','research-view.js','rich-content.js','api-statistics.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-hover.js','task-card-details.js','gallery.css','research.css','rich-content.css','api-statistics.css','synthetic-agent.css'];
+const scripts=['synthetic-agent.html','synthetic-agent-preview.js','synthetic-agent-contract.js','research-view.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','handoff-presentation.js','handoff-card.js','native-research-contract.js','native-task-port.js','rich-content.js','api-statistics.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-hover.js','task-card-details.js','gallery.css','research.css','rich-content.css','api-statistics.css','synthetic-agent.css'];
 const contentType=(name:string)=>name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':name.endsWith('.css')?'text/css; charset=utf-8':'image/svg+xml';
 async function fixedAssets(root:string){
  await plainPath(root,'directory');const icons=await readdir(await plainPath(path.join(root,'icons'),'directory'));if(icons.length>256||icons.some(n=>!/^[A-Za-z0-9_-]+\.svg$/.test(n)))throw Error('Invalid synthetic preview assets');

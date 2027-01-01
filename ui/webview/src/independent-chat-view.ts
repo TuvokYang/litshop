@@ -49,7 +49,13 @@ export class IndependentChatView{
   const header=el('header','independent-chat-header');header.append(this.icon('chat'),el('span','independent-chat-title',title));
   const workspace=el('span','independent-chat-workspace');workspace.append(this.icon('folder'),el('span','',summary.workspaceReady?'workspace/':this.label('工作区失联','Workspace unavailable')));header.append(workspace);
   const refresh=el('button','iconbtn ghost');refresh.type='button';refresh.title=this.label('刷新对话记录','Refresh conversation history');refresh.setAttribute('aria-label',refresh.title);refresh.append(this.icon('refresh'));refresh.onclick=this.callbacks.refresh;header.append(refresh);
-  if(task){const close=el('button','ghost',this.label('关闭','Close'));close.type='button';close.disabled=!task.canClose;close.onclick=()=>{if(task.isCurrent()&&task.canClose)task.onIntent('close')};header.append(close);}
+  if(task){
+   // Only the real native held disconnected actor can offer its existing
+   // model chooser. The same header control requests review, never launches.
+   const connect=task.canConnect,label=connect?this.label('连接','Connect'):this.label('关闭','Close');
+   const action=el('button','ghost',label);action.type='button';action.setAttribute('aria-label',label);action.disabled=!task.canConnect&&!task.canClose;
+   action.onclick=()=>{if(!task.isCurrent())return;if(connect&&task.canConnect)task.onIntent('connect');else if(!connect&&task.canClose)task.onIntent('close')};header.append(action);
+  }
   if(live){const a=el('button','ghost',live.state.canStart?this.label('连接','Connect'):this.label('关闭','Close'));a.type='button';a.disabled=live.busy||(!live.state.canStart&&!live.state.canClose);a.onclick=()=>live.dispatch(live.state.canStart?'start':'close');header.append(a);}
   const pane=el('div','conversation-pane'),conversation=el('div','conversation');
   if(!messages.length){

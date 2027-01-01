@@ -29,15 +29,16 @@ test('strict native task projection allows only actual live rights or review-onl
  assert.ok(!validNativeTaskInput('x\u0000','task'));
  assert.ok(!validNativeTaskInput('汉'.repeat(11000),'independent'));
 });
-test('review-only connect is exact to actual manual/coordinator, exclusive, one-use and never admits a prompt',async()=>{
+test('review-only connect is exact to actual manual/coordinator or held independent, exclusive, one-use and never admits a prompt',async()=>{
  const connect={canConnect:true,canSend:false,canStop:false,canClose:false};
  const main={kind:'coordinator',projectId,generation:'4',viewRevision:2,conversationId:taskId,mainRevision:'7'};
  assert.ok(decodeNativeTaskSnapshot(snapshot(task,12,'manual',connect)));
  assert.ok(decodeNativeTaskSnapshot(snapshot(main,12,'coordinator',connect)));
- for(const [selection,kind] of [[independent,'independent'],[task,'pending_task'],[task,'running_task']])
+ assert.ok(decodeNativeTaskSnapshot(snapshot(independent,12,'independent',connect)));
+ for(const [selection,kind] of [[task,'pending_task'],[task,'running_task']])
   assert.equal(decodeNativeTaskSnapshot(snapshot(selection,12,kind,connect)),undefined);
  for(const right of ['canSend','canStop','canClose'])
-  assert.equal(decodeNativeTaskSnapshot(snapshot(task,12,'manual',{...connect,[right]:true})),undefined);
+  {assert.equal(decodeNativeTaskSnapshot(snapshot(task,12,'manual',{...connect,[right]:true})),undefined);assert.equal(decodeNativeTaskSnapshot(snapshot(independent,12,'independent',{...connect,[right]:true})),undefined);}
  let resolveAction;const sent=[],selected=[];
  const c=new NativeTaskController({select:async i=>{selected.push(i)},action:i=>(sent.push(i),new Promise(r=>resolveAction=r))},()=>{});
  c.bind(task);assert(c.apply(snapshot(task,12,'manual',connect)));assert.equal(selected.length,0);
@@ -148,10 +149,16 @@ test('actual shared ResearchView and IndependentChatView use original shells and
   const independentRoot=document.createElement('main'),chat=new IndependentChatView(independentRoot,'zh-CN',{more(){},refresh(){}});
   const history={summary:{id:chatId,title:'Existing chat',revision:'9',messageCount:0,workspaceReady:true},messages:[],byteLength:0};
   chat.render(history);assert.equal(independentRoot.querySelector('textarea').disabled,true);
-  const chatSent=[];chat.attachNativeTaskPort({select:async()=>snapshot(independent,21,'independent'),action:async i=>(chatSent.push(i),{revision:i.revision,outcome:'prompt_admitted'})});
+  const chatSent=[];chat.attachNativeTaskPort({select:async()=>snapshot(independent,21,'independent'),action:async i=>(chatSent.push(i),{revision:i.revision,outcome:i.operation==='connect'?'review_opened':'prompt_admitted'})});
   assert.equal(await chat.selectNativeTask(),true);
   const chatInput=independentRoot.querySelector('textarea');chatInput.value='Existing chat only';chatInput.oninput();button(independentRoot,'发送').click();await tick();
   assert.deepEqual(chatSent,[{version:1,type:'nativeOwner.intent',revision:21,operation:'send',text:'Existing chat only'}]);assert.equal(cls(independentRoot,'composer-shell').length,1);
+  const disconnected=snapshot(independent,22,'independent',{canConnect:true,canSend:false,canStop:false,canClose:false});assert(chat.applyNativeTaskSnapshot(disconnected));
+  assert.equal(button(independentRoot,'连接').disabled,false);assert.equal(cls(independentRoot,'composer-shell').length,1);assert.equal(button(independentRoot,'发送').disabled,true);
+  const draft=independentRoot.querySelector('textarea');draft.value='private unsent draft';draft.oninput();
+  button(independentRoot,'连接').click();await tick();
+  assert.deepEqual(chatSent[1],{version:1,type:'nativeOwner.intent',revision:22,operation:'connect'});assert.equal(independentRoot.querySelector('textarea').value,'private unsent draft');
+  assert.equal(button(independentRoot,'发送').disabled,true);assert.equal(generic.length,0);
   chat.detachNativeTaskPort();assert.equal(independentRoot.querySelector('textarea').disabled,true);
  }finally{globalThis.document=oldDocument;globalThis.requestAnimationFrame=oldFrame}
 });

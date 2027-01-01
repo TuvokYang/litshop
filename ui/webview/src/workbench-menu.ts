@@ -33,9 +33,11 @@ const entries=[
  ['settings',8,'设置','Settings'],
  ['about',21,'关于 litshop','About litshop'],
 ] as const;
-export type WorkbenchMenuAction=typeof entries[number][0];
+type DesktopMenuAction=typeof entries[number][0];
+const independentCreateAction='new-independent-chat' as const;
+export type WorkbenchMenuAction=DesktopMenuAction|typeof independentCreateAction;
 type LocalAction='show-library'|'show-research'|'toggle-inspector'|'agent-settings';
-type ProjectedMenuItem=Readonly<{action:WorkbenchMenuAction;label:string;enabled:boolean}>;
+type ProjectedMenuItem=Readonly<{action:DesktopMenuAction;label:string;enabled:boolean}>;
 type ProjectedMenuSection=Readonly<{label:string;groups:readonly (readonly ProjectedMenuItem[])[]}>;
 const sections=[
  ['文件','File',[['new-literature','import-literature-package','import-zotero','export-literature-package'],['open-library-folder'],['open-editable-text','reopen-library']]],
@@ -44,13 +46,13 @@ const sections=[
  ['工具','Tools',[['library-configuration','sync-and-backup','plugins','citations','literature-search'],['show-research','agent-settings'],['settings']]],
  ['帮助','Help',[['about']]],
 ] as const satisfies readonly (readonly [string,string,readonly (readonly WorkbenchMenuAction[])[]])[];
-const ENTRY=new Map<WorkbenchMenuAction,typeof entries[number]>(entries.map(row=>[row[0],row]));
-const action=(x:unknown):x is WorkbenchMenuAction=>typeof x==='string'&&ENTRY.has(x as WorkbenchMenuAction);
+const ENTRY=new Map<DesktopMenuAction,typeof entries[number]>(entries.map(row=>[row[0],row]));
+const action=(x:unknown):x is WorkbenchMenuAction=>x===independentCreateAction||typeof x==='string'&&ENTRY.has(x as DesktopMenuAction);
 const isRecord=(x:unknown):x is Record<string,unknown>=>x!==null&&typeof x==='object'&&!Array.isArray(x);
 const exact=(x:Record<string,unknown>,keys:readonly string[])=>Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
 const positive=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>0;
 const binding=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x)&&/[^0]/.test(x);
-export function nativeDesktopMenuOperation(action:WorkbenchMenuAction):number{
+export function nativeDesktopMenuOperation(action:DesktopMenuAction):number{
  return ENTRY.get(action)![1]; // parity evidence ONLY, never an IPC numeric opcode.
 }
 
@@ -70,9 +72,9 @@ export interface NativeWorkbenchMenuHost{
 }
 export function decodeNativeWorkbenchMenuCapability(raw:unknown):NativeWorkbenchMenuCapability|undefined{
  if(!isRecord(raw)||!exact(raw,['version','binding','revision','actions'])||raw.version!==1||!binding(raw.binding)||!positive(raw.revision)||!Array.isArray(raw.actions)||
-   raw.actions.length>entries.length||!raw.actions.every(action)||new Set(raw.actions).size!==raw.actions.length)return;
+   raw.actions.length>entries.length+1||!raw.actions.every(action)||new Set(raw.actions).size!==raw.actions.length)return;
  // Canonical fixed order is independent of capability transport ordering.
- return Object.freeze({version:1,binding:raw.binding,revision:raw.revision,actions:Object.freeze(entries.map(e=>e[0]).filter(a=>(raw.actions as unknown[]).includes(a)))});
+ return Object.freeze({version:1,binding:raw.binding,revision:raw.revision,actions:Object.freeze([...entries.map(e=>e[0]),independentCreateAction].filter(a=>(raw.actions as unknown[]).includes(a)))});
 }
 export function matchNativeWorkbenchMenuIntent(raw:unknown,held:NativeWorkbenchMenuCapability):NativeWorkbenchMenuIntent|undefined{
  const current=decodeNativeWorkbenchMenuCapability(held);
@@ -92,6 +94,7 @@ export interface WorkbenchMenuPresentation{readonly sections:readonly ProjectedM
 export class WorkbenchMenuDispatcher{
  private current?:WorkbenchMenuPresentation;
  private observed?:NativeWorkbenchMenuCapability;
+ private independentCreate?:{presentation:object;capability:NativeWorkbenchMenuCapability};
  private mode?:WorkbenchMode;
  private next=0;
  constructor(private readonly local:LocalWorkbenchMenuHandlers,private readonly native?:NativeWorkbenchMenuHost,private readonly canonicalReadNavigation=false,private readonly nativeSettingsRead?:()=>boolean){}
@@ -128,10 +131,28 @@ export class WorkbenchMenuDispatcher{
     !view.sections.some(section=>section.groups.some(group=>group.some(row=>row.action==='agent-settings'&&row.enabled))))return false;
   this.current=undefined;return true;
  }
+ /** The existing sidebar + uses the same physical capability and request
+  * counter; its action never enters the top desktop menu sections. */
+ presentIndependentCreate(mode:WorkbenchMode|undefined):object|undefined{
+  this.independentCreate=undefined;
+  if(!this.canonicalReadNavigation||mode!=='research')return;
+  const capability=this.readCapability();
+  if(!capability?.actions.includes(independentCreateAction))return;
+  const presentation={};this.independentCreate={presentation,capability};return presentation;
+ }
+ dispatchIndependentCreate(presentation:object):boolean{
+  const held=this.independentCreate;this.independentCreate=undefined;
+  if(!this.canonicalReadNavigation||!held||held.presentation!==presentation)return false;
+  this.current=undefined;
+  return this.dispatchObserved(held.capability,independentCreateAction);
+ }
  dispatch(view:WorkbenchMenuPresentation,a:unknown):boolean{
   if(view!==this.current||!action(a)||!view.sections.some(section=>section.groups.some(group=>group.some(row=>row.action===a&&row.enabled))))return false;
-  const observed=this.observed,mode=this.mode;this.current=undefined; // consume before any callback
+  const observed=this.observed,mode=this.mode;this.current=undefined;this.independentCreate=undefined; // consume before any callback
   if(this.localAction(a,mode)){this.local[a]();return true;}
+  return this.dispatchObserved(observed,a);
+ }
+ private dispatchObserved(observed:NativeWorkbenchMenuCapability|undefined,a:WorkbenchMenuAction):boolean{
   if(!this.native)return false;
   const current=this.readCapability();
   if(!observed||!current||current.binding!==observed.binding||current.revision!==observed.revision||
@@ -177,7 +198,7 @@ export class NativeWorkbenchMenuTransport implements NativeWorkbenchMenuHost{
  private retiredBindings=new Set<string>();
  private disposed=false;
  private readonly receiveMessage=(event:{data:unknown})=>this.receive(event.data);
- constructor(private readonly port:PhysicalMenuPort,private readonly changed:()=>void){
+ constructor(private readonly port:PhysicalMenuPort,private readonly changed:()=>void,private readonly independentCreated:()=>void=()=>{}){
   this.port.addEventListener('message',this.receiveMessage);
  }
  capability(){return this.current}
@@ -185,8 +206,8 @@ export class NativeWorkbenchMenuTransport implements NativeWorkbenchMenuHost{
   if(this.timeout!==undefined)clearTimeout(this.timeout);
   this.timeout=undefined;this.pendingRead=false;
  }
- /** Called only by explicit top-menu open. No polling or repeated write.
-  * Until the actual host replies, only canonical local navigation is usable. */
+ /** Explicit top-menu open, or genuine ready/current chat catalog for
+  * sidebar presentation. This is read-only and never creates a chat. */
  request(){
   if(this.disposed)return;
   this.current=undefined;
@@ -198,6 +219,13 @@ export class NativeWorkbenchMenuTransport implements NativeWorkbenchMenuHost{
  }
  private receive(raw:unknown){
   if(this.disposed||!isRecord(raw)||raw.version!==1)return;
+  // The actual private host emits this only after the native durable create
+  // settles. No ID, synthetic row, automatic selection or success receipt.
+  // The renderer callback may only reread the current real chat catalog.
+  if(raw.type==='workbench.independent.created'&&exact(raw,['version','type'])){
+   this.endRead();this.current=undefined;if(this.pendingIntent?.action===independentCreateAction)this.pendingIntent=undefined;
+   this.changed();this.independentCreated();return;
+  }
   if(raw.type==='workbench.menu.capability'&&exact(raw,['version','type','capability'])&&this.pendingRead){
    this.endRead();
    const next=decodeNativeWorkbenchMenuCapability(raw.capability);
@@ -233,7 +261,7 @@ export class NativeWorkbenchMenuTransport implements NativeWorkbenchMenuHost{
   this.lastConsumed={binding:intent.binding,revision:intent.revision};
   this.pendingIntent=intent;
   // Transport failure is uncertain, not proof of no admission. No retry.
-  this.port.postMessage(intent);
+  try{this.port.postMessage(intent)}finally{this.changed()}
  }
  dispose(){
   if(this.disposed)return;
@@ -241,7 +269,7 @@ export class NativeWorkbenchMenuTransport implements NativeWorkbenchMenuHost{
   try{this.port.removeEventListener('message',this.receiveMessage)}catch{/* physical owner independently retires */}
  }
 }
-export function connectNativeWorkbenchMenu(win:Window,doc:Document,changed:()=>void):NativeWorkbenchMenuTransport|undefined{
+export function connectNativeWorkbenchMenu(win:Window,doc:Document,changed:()=>void,independentCreated?:()=>void):NativeWorkbenchMenuTransport|undefined{
  const port=physicalMenuPort(win,doc);if(!port)return;
- try{return new NativeWorkbenchMenuTransport(port,changed)}catch{return undefined;}
+ try{return new NativeWorkbenchMenuTransport(port,changed,independentCreated)}catch{return undefined;}
 }

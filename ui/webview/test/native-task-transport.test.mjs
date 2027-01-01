@@ -95,3 +95,16 @@ test('conceal during physical connect retires exact pending view and never retri
  emit('result',{requestId:1,receipt:{revision:3,outcome:'review_opened'}});await Promise.resolve();
  assert.equal(sent.length,1);assert.equal(edges.filter(e=>e.edge==='refresh').length,0);assert.equal(t.running(),false);t.dispose()
 });
+
+test('actual held independent disconnected chooser uses the same trusted review-only intent',async()=>{
+ const {transport:t,emit,sent,trusted,edges}=harness();
+ const chat={kind:'independent',chatId:'c3c3c3c3-1234-4123-9123-333333333333',catalogRevision:'3'};
+ emit('ready');const epoch=t.epoch();t.beginRead()(offerA);emit('offered',{selection:chat,offerId:offerA});
+ const reviewed=snapshot(1,false);reviewed.selection=chat;Object.assign(reviewed.projection,{kind:'independent',canConnect:true,canStop:false,canClose:false});
+ emit('snapshot',{requestId:null,snapshot:reviewed});assert.equal(await t.present(epoch,chat),false);
+ const intent={version:1,type:'nativeOwner.intent',revision:1,operation:'connect'};
+ assert.equal(await t.action(intent),undefined);assert.equal(await trusted(()=>t.action({...intent,text:'draft must stay local'})),undefined);
+ const r=trusted(()=>t.action(intent));assert.deepEqual(sent,[{version:1,type:'workbench.task.intent',requestId:1,payload:intent}]);
+ emit('result',{requestId:1,receipt:{revision:1,outcome:'review_opened'}});assert.deepEqual(await r,{revision:1,outcome:'review_opened'});
+ assert.equal(t.running(),false);assert.equal(await trusted(()=>t.action(intent)),undefined);assert.equal(edges.filter(e=>e.edge==='refresh').length,0);t.dispose()
+});

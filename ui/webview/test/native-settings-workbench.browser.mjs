@@ -14,7 +14,8 @@ const origin='https://litshop.localhost',entry=origin+'/browser.html';
 const caps={version:1,readOnly:true,library:true,researchProgress:false};
 const noActions={editRoles:false,editWorkspacePolicy:false,editResource:false,reviewPending:false,addProfile:false,editProfile:false,deleteProfile:false};
 const profileRow={id:'fixture-profile',revision:3,name:'Reviewed fixture configuration',enabled:true,roles:['researcher']};
-let viewRevision=0,settingsAvailable=true,browser,ws,next=0;
+const item={id:'321e1794-9eeb-4f19-b41a-1aa1ac00c498',title:'Selected fixture paper',revision:'5'};
+let viewRevision=0,readerRevision=0,settingsAvailable=true,browser,ws,next=0;
 const calls=[],errors=[];
 const contentType={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.woff2':'font/woff2','.woff':'font/woff'};
 try{
@@ -32,9 +33,18 @@ try{
   if(url.origin!==origin)throw Error('Unexpected remote request '+request.url);
   if(url.pathname.startsWith('/api/preview/')){
    const route=url.pathname.slice('/api/preview/'.length);calls.push({route,method:request.method,body:request.postData});
-   assert.equal(request.method,'GET');assert.equal(request.postData,undefined);
+   if(route==='library/select'){
+    assert.equal(request.method,'POST');assert.deepEqual(JSON.parse(request.postData),{itemId:item.id,revision:item.revision});
+   }else{assert.equal(request.method,'GET');assert.equal(request.postData,undefined);}
    if(route==='capabilities')body=JSON.stringify({...caps,...(settingsAvailable?{agentSettingsRead:true}:{})});
-   else if(route==='library')body=JSON.stringify({items:[],hasMore:false});
+   else if(route==='library')body=JSON.stringify({items:[item],hasMore:false});
+   else if(route==='library/select'){
+    readerRevision++;
+    const suffix=String(readerRevision).padStart(12,'0');
+    body=JSON.stringify({version:1,type:'library.snapshot',snapshot:{viewRevision:readerRevision,locale:'zh-CN',mode:'detail',items:[],selectedItemId:item.id,
+     detail:{summary:item,creators:[],attachments:1,notes:0,annotations:0},canSelect:false,canSearch:false,hasMore:false,canReviewMetadata:false,
+     nativeReader:{owner:'22222222-2222-4222-8222-'+suffix,viewRevision:readerRevision,itemId:item.id,itemRevision:item.revision,choices:[{handle:'33333333-3333-4333-8333-'+suffix,title:'Fixture.pdf',kind:'pdf'}],truncated:false}}});
+   }
    else if(route==='agent/settings'){
     assert(settingsAvailable,'settings read without actual offered capability');
     viewRevision++;
@@ -85,20 +95,34 @@ try{
  const settingsReads=()=>calls.filter(c=>c.route==='agent/settings').length;
  const nativeEdits='window.fixtureSettings.posts.filter(x=>x.message.type==="workbench.menu.intent"&&x.message.action==="agent-settings")';
  const open=async()=>{await click(tools);await wait('!!('+choice+')&&!('+choice+').disabled');await click(choice);};
+ await wait('!!document.querySelector(".shared-library-inspector .library-inspector-head")');
+ await evaluate('window.fixtureSettings.emit({version:1,type:"workbench.reader.ready"})');
+ await wait('!!document.querySelector(".library-reader-document")');
+ const beforeOrdinary=readerRevision;
  await open();await wait('!!document.querySelector(".browser-settings-dialog[open] .agent-profile-row")');
- assert.equal(settingsReads(),1);assert.equal(await evaluate('document.querySelectorAll(".browser-settings-dialog").length'),1);
+ assert.equal(settingsReads(),1);assert.equal(await evaluate('!!document.querySelector(".library-reader-document")'),false,'settings read must retire old attachment aliases');assert.equal(await evaluate('document.querySelectorAll(".browser-settings-dialog").length'),1);
  assert.equal(await evaluate('document.querySelector(".agent-profile-name").textContent'),'Reviewed fixture configuration');
  assert.equal(await evaluate('!!document.querySelector(".agent-settings-add,.agent-settings-actions")'),false);
  await wait('!!('+edit+')&&!('+edit+').disabled');
  await evaluate('('+edit+').click()');assert.equal(await evaluate(nativeEdits+'.length'),0);
+ // Ordinary local close restores only the exact same selected literature by
+ // a new read; the previous opaque attachment choice is never replayed.
+ await click('document.querySelector(".browser-settings-close")');
+ await wait('!document.querySelector(".browser-settings-dialog")&&!!document.querySelector(".library-reader-document")');
+ assert(readerRevision>beforeOrdinary,'fresh exact selected-item read required on ordinary close');
+ assert.equal(await evaluate('window.fixtureSettings.posts.some(x=>x.message.type==="workbench.reader.intent")'),false,'no automatic attachment open');
+ await open();await wait('!!document.querySelector(".browser-settings-dialog[open] .agent-profile-row")');
+ assert.equal(settingsReads(),2);assert.equal(await evaluate('!!document.querySelector(".library-reader-document")'),false);
+ const beforeClear=readerRevision;
  await evaluate('window.fixtureSettings.emit({version:1,type:"workbench.settings.clear"})');
- await wait('!document.querySelector(".browser-settings-dialog")');assert.equal(settingsReads(),1);
+ await wait('!document.querySelector(".browser-settings-dialog")');assert.equal(settingsReads(),2);
+ await pause(100);assert.equal(readerRevision,beforeClear,'physical clear must not run ordinary close restore');
  // Real explicit next menu activation obtains a new actual capability.
  await click(tools);await wait('!!('+choice+')&&!('+choice+').disabled');
  for(let i=0;i<100&&calls.filter(c=>c.route==='capabilities').length<2;i++)await pause(20);
  assert(calls.filter(c=>c.route==='capabilities').length>=2);await pause(100);
  await click(choice);await wait('!!document.querySelector(".browser-settings-dialog[open] .agent-profile-row")');
- assert.equal(settingsReads(),2);
+ assert.equal(settingsReads(),3);
  await wait('!!('+edit+')&&!('+edit+').disabled');
  const readPosts=await evaluate('window.fixtureSettings.posts.filter(x=>x.message.type==="workbench.menu.read").length');
  await click(edit);await wait(nativeEdits+'.length===1');
@@ -114,8 +138,8 @@ try{
  for(let i=0;i<100&&calls.filter(c=>c.route==='capabilities').length<3;i++)await pause(20);
  assert(calls.filter(c=>c.route==='capabilities').length>=3);await pause(100);
  await click(choice);await wait(nativeEdits+'.length===2');
- assert.equal(settingsReads(),2,'no read without actual capability');
+ assert.equal(settingsReads(),3,'no read without actual capability');
  assert.equal(await evaluate('!!document.querySelector(".browser-settings-dialog")'),false);
  assert.deepEqual(errors,[]);
- console.log('Real Chromium controlled private native workbench: actual pointer→same read-only settings modal, exact clear/reopen, fresh native edit action19 after dialog close, absent-cap real handler fallback. No Windows COM/editor or mutation claim.');
+ console.log('Real Chromium controlled private native workbench: actual pointer→same read-only settings modal, ordinary close exact reader restoration, exact clear/reopen, fresh native edit action19 after dialog close, absent-cap real handler fallback. No Windows COM/editor or mutation claim.');
 }finally{ws?.close();browser?.kill();await pause(150);await rm(profile,{recursive:true,force:true,maxRetries:3});}
