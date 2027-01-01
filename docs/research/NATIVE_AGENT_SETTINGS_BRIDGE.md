@@ -157,3 +157,30 @@ private-origin transport and real Chromium pointer events; this latest
 fixture has not run successfully because the available Chromium wrapper/
 CDP environment could not launch the required browser. No physical
 Windows GUI or latest Chromium visual/click acceptance is claimed.
+
+## Ordinary settings close retains the exact same read scope
+
+Source `6dcaa1e2cab5b41201a8e60db2307e933bb81720` restores only a
+read-withdrawn same displayed task or reader selection after ordinary
+local settings close. The actual noncapability read fence marks the
+settings GET start and clears prior reader aliases; no old opaque reader
+choice survives. After the local read settles, owner surface witness,
+physical epoch, exact selected identity/revision, view and page must
+still match before using the existing read-only refresh path. There is
+no selection gesture permit and no automatic action/open/launch.
+Physical settings clear, native editor handoff, mode/scope/view changes,
+owner retirement and application disposal do not restore; pending jobs
+and unstarted reads are not disturbed.
+
+Actual normal-union integration
+`c2a3834cf073f6bf1acaffdc7436ea1c30b083a0`
+(tree `2ccf1440629deb7cd677b038096ecc16b832de4a`) included the exact
+normal-close fix. Full shared WebView `npm test`: 188 total, 187 passed,
+0 failed, 1 skipped in 8.97s. All three
+`native-settings-restore.test.mjs` controlled actual Workbench-prototype
+tests passed, covering ordinary close after read settlement, duplicate
+close, native editor/physical retirement, changed actor/view/epoch,
+pending/unstarted read and changed reader revision/page. The exact
+private-origin Chromium fixture source also covers same-row reader
+refresh with no automatic attachment open; physical Chromium and Windows
+WebView2 acceptance remain unavailable and are not claimed.
