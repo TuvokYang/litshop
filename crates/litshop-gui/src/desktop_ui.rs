@@ -999,12 +999,12 @@ impl Workbench {
         }
         let root=div().w(px(width)).h_full().min_h_0().min_w_0().flex_shrink_0().overflow_hidden().flex().flex_col().bg(rgb(ds::SIDEBAR)).child(header);
         if pdf_navigation{return root.child(self.render_reader_sidebar(width,cx));}
-        if !reading{return root.child(self.render_desktop_navigation(cx).w_full().flex_1().min_h_0());}
+        if !reading{return root.child(self.render_desktop_navigation_mode(cx,false,width).w_full().flex_1().min_h_0());}
         root.child(div().h(px(32.)).flex_shrink_0().px_1().flex().items_center().gap_1()
             .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input)))
             .child(ds::action("reader-library-search","search",crate::i18n::action("desktop-search"),false)
                 .on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.run_search(cx){this.report(Err(e),"");}cx.notify();}))))
-            .child(self.render_desktop_navigation_mode(cx,true).w_full().h(gpui::relative(0.42)).min_h(px(110.)).max_h(px(278.)).flex_shrink_0())
+            .child(self.render_desktop_navigation_mode(cx,true,width).w_full().h(gpui::relative(0.42)).min_h(px(110.)).max_h(px(278.)).flex_shrink_0())
             .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().flex().child(self.render_desktop_table_mode(cx,true)))
     }
 
@@ -1059,10 +1059,7 @@ impl Workbench {
             .child(self.batch_controls(cx))
     }
 
-    pub fn render_desktop_navigation(&self, cx: &mut Context<Self>) -> Div {
-        self.render_desktop_navigation_mode(cx,false)
-    }
-    fn render_desktop_navigation_mode(&self,cx:&mut Context<Self>,compact:bool)->Div{
+    fn render_desktop_navigation_mode(&self,cx:&mut Context<Self>,compact:bool,width:f32)->Div{
         div()
             .w(px(ds::LEFT_WIDTH))
             .flex_shrink_0()
@@ -1078,23 +1075,28 @@ impl Workbench {
                     // The root is the actual all-literature filter. Its
                     // collection descendants live INSIDE this tree, not
                     // in a separate "Collections" section.
-                    .child(div().flex().items_center().gap_1().min_w_0()
-                        .child(ds::action("desktop-literature-collapse",if self.library_reference_root_open(){"chevron-down"}else{"chevron-right"},crate::i18n::action("stable-collapse"),false)
-                            .w(px(20.)).min_w(px(20.)).px_1().on_click(cx.listener(|this,_,_,cx|this.toggle_library_reference_root(cx))))
-                        .child(ds::action("desktop-all","library",crate::i18n::data(crate::i18n::compact("desktop-all")),true)
-                            .flex_1().min_w_0().justify_start()
-                            .bg(rgb(if self.library_results.is_none()&&self.stable_org.active_collection.is_none()
-                                &&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open{ds::SELECTED}else{ds::SIDEBAR}))
-                            .on_click(cx.listener(|this,_,window,cx|{
-                                if let Err(e)=this.desktop_reset_search(window,cx){this.report(Err(e),"");}cx.notify();
-                            }))))
-                    .when(self.library_reference_root_open(),|d|d.child(self.stable_collection_tree(cx)))
+                    .child(div().flex().flex_col().min_w_0()
+                        .child(ds::tree_row_shell(self.library_results.is_none()&&self.stable_org.active_collection.is_none()
+                            &&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open)
+                            .child(ds::tree_caret("desktop-literature-collapse",self.library_reference_root_open(),ds::MUTED,crate::i18n::action("stable-collapse").full)
+                                .on_click(cx.listener(|this,_,_,cx|{cx.stop_propagation();this.toggle_library_reference_root(cx);})))
+                            .child(ds::tree_row_body("desktop-all")
+                                .tooltip(|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::action("desktop-all").full).build(window,cx))
+                                .child(ds::icon("library",ds::MUTED,15.))
+                                .child(div().flex_1().min_w_0().truncate().child(crate::i18n::compact("desktop-all")))
+                                .on_click(cx.listener(|this,_,window,cx|{
+                                    match this.desktop_reset_search(window,cx){Ok(())=>this.clear_library_reference_selection(),Err(e)=>this.report(Err(e),"")};cx.notify();
+                                }))))
+                        .when(self.library_reference_root_open(),|d|d.child(self.stable_collection_tree(width,cx))))
                     // The genuine published-research projection remains an
                     // independent top-level sibling, not a collection.
-                    .child(div().flex().items_center().gap_1()
-                        .child(div().w(px(20.)).flex_shrink_0())
-                        .child(ds::action("desktop-published-research-results","research",crate::i18n::data(crate::i18n::text("result.title")),true)
-                            .flex_1().min_w_0().justify_start().bg(rgb(if self.library_results.is_some(){ds::SELECTED}else{ds::SIDEBAR}))
+                    .child(ds::tree_row_shell(self.library_results.is_some())
+                        .child(div().id("desktop-published-research-results").tab_index(0).h_full().min_w_0().flex_1().flex().items_center().gap_1().pr_1().text_sm()
+                            .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+                            .tooltip(|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::action("result.title").full).build(window,cx))
+                            .child(div().w(px(ds::TREE_CARET_WIDTH)).flex_shrink_0())
+                            .child(ds::icon("research",ds::MUTED,15.))
+                            .child(div().flex_1().min_w_0().truncate().child(crate::i18n::text("result.title")))
                             .on_click(cx.listener(|this,_,window,cx|{
                                 if let Err(e)=this.open_library_research_results(window,cx){this.report(Err(e),"");}cx.notify();
                             }))))
@@ -1452,12 +1454,7 @@ impl Workbench {
                                     let chevron = if has_children {
                                         let key=key.unwrap();
                                         let tip=crate::i18n::action(if expanded {"literature-tree-collapse"} else {"literature-tree-expand"}).full;
-                                        div().id(("desktop-tree-toggle",ix)).size(px(20.)).flex_shrink_0().tab_index(0)
-                                            .flex().items_center().justify_center().rounded_sm().cursor_pointer()
-                                            .hover(|s|s.bg(rgb(ds::HOVER)))
-                                            .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
-                                            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                                            .child(ds::icon(if expanded {"chevron-down"} else {"chevron-right"},if active {0xffffff}else{ds::MUTED},12.))
+                                        ds::tree_caret(("desktop-tree-toggle",ix),expanded,if active{0xffffff}else{ds::MUTED},tip)
                                             .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.tree_toggle(key.clone(),cx);})).into_any_element()
                                     } else {div().size(px(20.)).flex_shrink_0().into_any_element()};
                                     let title_cell = div()

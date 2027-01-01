@@ -855,8 +855,8 @@ impl Workbench {
             cx,
         )
     }
-    pub fn stable_collection_tree(&self,cx:&mut Context<Self>)->Div {
-        reference_tree::render(self,cx)
+    pub fn stable_collection_tree(&self,width:f32,cx:&mut Context<Self>)->Div {
+        reference_tree::render(self,width,cx)
     }
     pub fn stable_org_management(&self, cx: &mut Context<Self>) -> Div {
         let Some(org) = self.stable_org.state.as_ref() else {
