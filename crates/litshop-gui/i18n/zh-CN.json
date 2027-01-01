@@ -10577,6 +10577,10 @@
     "compact": "未存",
     "full": "有研究对话未能保存。要放弃未保存的更改并关闭吗？"
   },
+  "agent.chat.quick-origin": {
+    "compact": "助手对话",
+    "full": "助手浮窗的只读对话存档"
+  },
   "agent.chat.file-readonly": {
     "compact": "归档",
     "full": "在所选研究项目中归档只读副本"
