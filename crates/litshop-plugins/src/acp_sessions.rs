@@ -416,6 +416,11 @@ pub struct SessionStatus{
 pub enum QueueResumeReadiness{Running,Completed,NeedsNewCompletedTurn,Unavailable}
 #[derive(Clone,Debug)]
 pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpEvent}
+// Stable final observation, available only after the actual owned worker
+// returned but before its handle/entry is joined and removed. No grant.
+pub struct ReturnedOwnedWorkerObservation{
+    pub status:SessionStatus,pub updates:Vec<SessionUpdate>,pub last_turn:Option<SavedTurn>,
+}
 #[path="session_logical.rs"] mod session_logical;
 use session_logical::SessionLoop;
 pub use session_logical::XmlExecution;
@@ -1742,6 +1747,21 @@ impl SessionManager{
         ensure!(exact(&s),"Reader history actor changed");
         Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,Some(TurnRelease::ReaderHistory(release)))
     }
+    /// Exact guarded owner text for a privately held, tool-free quick
+    /// actor. This is stricter than generic send: no task/queue/attachments,
+    /// environment or compaction can be admitted here. No new launch/grant.
+    /// The caller has already projected the user text and may persist it
+    /// only after exact admission. Any re-projection difference denies.
+    pub fn send_exact_quick_owner_text(&self,id:&str,epoch:&str,text:String,approved:bool)->Result<u64>{
+        ensure!(approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT,"Explicit bounded Quick Assistant send approval required");
+        let entry=self.entries.get(id).context("Unknown Quick Assistant actor")?;
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Quick Assistant actor unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&s.status.local_id==id&&s.status.session_epoch==epoch&&s.runtime_idle()
+            &&s.transcript_scope.is_none()&&s.queue.is_none()&&s.environment.is_none()
+            &&s.reader_history_actor.is_none()&&!s.logical.enabled()&&!s.compacted_pending&&s.compacted_context.is_none(),
+            "Quick Assistant exact actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text.clone(),text,vec![],None,None,true,true,None)
+    }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
         Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false,None)
     }
@@ -1820,6 +1840,35 @@ impl SessionManager{
     /// reaper. A returned worker is still counted until joined/forgotten.
     pub fn owned_worker_count(&self)->usize{self.entries.len()}
     pub fn owned_worker_present(&self,id:&str)->bool{self.entries.contains_key(id)}
+    /// Observe physical thread return independently of a possibly poisoned
+    /// projection. The caller still has to join it and retain final history.
+    pub fn owned_worker_returned(&self,id:&str)->bool{
+        self.entries.get(id).is_some_and(|e|e.worker.is_finished())
+    }
+    pub fn observe_returned_owned_worker(&self,id:&str)->Result<ReturnedOwnedWorkerObservation>{
+        let entry=self.entries.get(id).context("unknown returned conversation")?;
+        ensure!(entry.worker.is_finished(),"Owned conversation worker still active");
+        let mut state=entry.shared.lock().map_err(|_|anyhow::anyhow!("Returned conversation observation unavailable"))?;
+        let status=state.status.clone();let last_turn=state.last_turn.clone();
+        state.update_bytes=0;let updates=state.updates.drain(..).collect();
+        Ok(ReturnedOwnedWorkerObservation{status,updates,last_turn})
+    }
+    /// Exact current provider cancellation capability, not a promise that
+    /// the same session will be reusable after cancellation.
+    pub fn can_cancel_owned_turn(&self,id:&str,epoch:&str,turn:u64)->bool{
+        self.entries.get(id).is_some_and(|entry|!entry.worker.is_finished()&&entry.shared.try_lock().ok().is_some_and(|s|
+            s.status.local_id==id&&s.status.session_epoch==epoch&&s.status.phase==SessionPhase::Running
+            &&s.status.active_turn==Some(turn)&&s.cancel.is_some()&&!s.cancel_requested))
+    }
+    pub fn cancel_owned_turn_exact(&self,id:&str,epoch:&str,turn:u64)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Conversation cancellation unavailable"))?;
+        ensure!(!entry.worker.is_finished()&&s.status.local_id==id&&s.status.session_epoch==epoch
+            &&s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested,"Stale owned cancellation");
+        let handle=s.cancel.as_ref().context("Cancel unavailable")?.clone();
+        s.cancel_requested=true;handle.cancel();s.logical.stop();s.queue_pause("Active turn cancelled; queue paused");
+        s.runtime_changed();Ok(())
+    }
     pub fn try_observed_status(&self,id:&str)->Option<SessionStatus>{
         self.entries.get(id)?.shared.try_lock().ok().map(|s|s.status.clone())
     }
