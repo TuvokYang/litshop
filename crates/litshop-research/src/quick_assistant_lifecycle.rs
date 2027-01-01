@@ -89,7 +89,7 @@ impl QuickAssistantReview{
         }
     }
 }
-use crate::agent_chat_catalog::{ChatCatalog,QuickChatWriter,QuickChatArchiveWitness,QuickChatOutcome,QuickArtifactReview,QuickArtifactSeal};
+use crate::agent_chat_catalog::{ChatCatalog,QuickCatalogBinding,QuickChatWriter,QuickChatArchiveWitness,QuickChatOutcome,QuickArtifactReview,QuickArtifactSeal};
 use litshop_plugins::execution_result_guard::ResultGuard;
 fn verified_archive(proof:&QuickChatArchiveWitness,state:&QuickAssistantState)->Result<u64>{
     ensure!(proof.chat_id()==state.chat_id.to_string()&&proof.session_epoch()==state.epoch.as_deref(),"Quick Assistant archive actor differs");
@@ -102,7 +102,7 @@ pub(crate) struct QuickArtifactCandidate{pub(crate) bytes:Vec<u8>,pub(crate) ide
 /// a background owner/reaper until phase is ArchivePending/CleanupPending.
 /// No public generic send or tool approval entry point.
 pub struct QuickAssistantHost{
-    state:QuickAssistantState,sessions:SessionManager,journal_fault:bool,turn_admitted:Option<u64>,archive_catalog:Option<PathBuf>,
+    state:QuickAssistantState,sessions:SessionManager,journal_fault:bool,turn_admitted:Option<u64>,archive_catalog:Option<QuickCatalogBinding>,
     #[cfg(target_os="linux")] root:Option<crate::quick_assistant_private_root::PrivateRoot>,
 }
 impl QuickAssistantHost{
@@ -138,10 +138,14 @@ impl QuickAssistantHost{
             let base=workspace.parent().and_then(Path::parent).context("Invalid Quick Assistant transient base")?;
             ensure!(!path.starts_with(base),"Quick Assistant archive inside temporary storage");
         }
-        self.archive_catalog=Some(path.to_owned());Ok(())
+        self.archive_catalog=Some(db.quick_catalog_binding()?);Ok(())
+    }
+    pub(crate) fn archive_catalog_matches(&self,proof:&QuickChatArchiveWitness)->bool{
+        self.archive_catalog.as_ref().is_some_and(|catalog|catalog.same(proof.catalog_binding())
+            &&catalog.path()==proof.catalog_path()&&catalog.verify().is_ok()&&proof.catalog_binding().verify().is_ok())
     }
     fn verified_archive(&self,proof:&QuickChatArchiveWitness)->Result<u64>{
-        ensure!(self.archive_catalog.as_deref()==Some(proof.catalog_path()),"Quick Assistant archive belongs to another owner catalog");
+        ensure!(self.archive_catalog_matches(proof),"Quick Assistant archive belongs to another owner catalog");
         verified_archive(proof,&self.state)
     }
     fn transition(&mut self,phase:QuickAssistantPhase,epoch:Option<String>,archive_revision:Option<u64>)->Result<()>{
