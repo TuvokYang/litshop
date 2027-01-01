@@ -1,0 +1,335 @@
+//! Opt-in physical Workbench owner for the canonical embedded WebView.
+//! No WebView creation, COM call or blocking DB read from a GPUI render/borrow.
+//! The ordinary Workbench remains intact and is the actual native takeover;
+//! the read renderer grants no menu/reader/write/agent capability.
+use super::*;
+use std::{cell::{Cell,RefCell},rc::{Rc,Weak},collections::HashMap,sync::atomic::{AtomicBool,Ordering},
+    thread::{self,JoinHandle},time::{Duration,Instant}};
+use litshop_native_webview_host_poc::{protocol::ReadRoute,windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext}};
+use litshop_rpc::{ReadScope,native_webview_library::NativeWebviewLocale,native_webview_read::{NativeWebviewReadDispatcher,NativeWebviewMethod,NativeWebviewReadError}};
+use gpui::Global;
+
+#[derive(Default)]
+struct Control{
+    binding:Rc<OwnerBinding>,
+    started:Cell<bool>,
+    runtime_live:Cell<bool>,
+    visible:Cell<bool>,
+    suspend:Cell<bool>,
+    takeover:Cell<bool>,
+    retiring:Cell<bool>,
+    close_requested:Cell<bool>,
+    scope_live:RefCell<Option<Arc<AtomicBool>>>,
+}
+impl Control{
+    fn conceal(&self)->Result<()>{
+        self.binding.conceal_surface().map_err(|_|anyhow!("Native WebView is busy; retry the native operation"))?;
+        self.visible.set(false);self.suspend.set(true);Ok(())
+    }
+    fn retire(&self){
+        self.retiring.set(true);self.visible.set(false);
+        if let Some(scope)=self.scope_live.borrow().as_ref(){scope.store(false,Ordering::Release);}
+        let _=self.binding.conceal_surface(); // actual foreground retirement follows, never claim this closes.
+    }
+    fn may_remove(&self)->bool{!self.runtime_live.get()&&self.binding.may_remove_window()}
+}
+#[derive(Clone,Default)]
+pub(super) struct NativeWebviewOwner(Rc<Control>);
+impl NativeWebviewOwner{
+    pub(super) fn visible(&self)->bool{self.0.visible.get()}
+    pub(super) fn may_remove(&self)->bool{self.0.may_remove()}
+    pub(super) fn take_over(&self)->Result<()>{
+        self.0.conceal()?;self.0.takeover.set(true);Ok(())
+    }
+    /// Explicit native return path (future actual menu/reader owner adapter).
+    /// A retired scope never starts again under an old owner identity.
+    pub(super) fn return_to_webview(&self)->Result<()>{
+        anyhow::ensure!(!self.0.retiring.get()&&!self.0.binding.cleanup_uncertain(),"Native WebView owner retired");
+        self.0.takeover.set(false);Ok(())
+    }
+    pub(super) fn retire_owner(&self){self.0.retire();}
+    pub(super) fn prepare_relocation(&self)->Result<()>{
+        if self.0.runtime_live.get(){
+            self.0.takeover.set(true);self.0.retire();
+            return Err(anyhow!("Native WebView is closing; retry library transfer after it finishes"));
+        }
+        anyhow::ensure!(self.0.may_remove(),"Native WebView cleanup remains pending");Ok(())
+    }
+    /// Invoke only after the ordinary dirty/Agent close checks have approved.
+    /// False stops the current WM_CLOSE. The foreground loop actually reaps
+    /// the WebView/read worker then posts the same pinned ordinary close.
+    pub(super) fn close_may_proceed(&self)->bool{
+        if !self.0.runtime_live.get()&&self.0.binding.ordinary_close_ready(){return true}
+        if self.0.binding.cleanup_uncertain()&&!self.0.runtime_live.get(){
+            // Ordinary OS owner destruction is permitted after the real dirty
+            // veto; direct remove remains forbidden. No successful child cleanup claim.
+            return true
+        }
+        self.0.close_requested.set(true);
+        let _=self.0.binding.defer_forwarded_close();
+        self.0.retire();false
+    }
+}
+#[derive(Default)]struct PhysicalOwners(HashMap<u64,Weak<Control>>);
+impl Global for PhysicalOwners{}
+/// Generic actual owned_dialog hook. Hide child and revoke read permits before
+/// its HWND can ever cover the modal or accept input. No Wry COM in this hook.
+pub(crate) fn before_owned_modal(window:&Window,cx:&App)->Result<()>{
+    let id=window.window_handle().window_id().as_u64();
+    if let Some(control)=cx.try_global::<PhysicalOwners>().and_then(|g|g.0.get(&id)).and_then(Weak::upgrade){
+        control.conceal()?;
+    }
+    Ok(())
+}
+
+struct Input{
+    pinned:CapturedOwnerWindow,
+    root:Option<PathBuf>,
+    epoch:Arc<()>,
+    allow:bool,
+    rect:[f64;4],
+    scale:f64,
+}
+impl Workbench{
+    fn native_webview_input(&self,window:&Window,cx:&App)->Result<Input>{
+        let pinned=self.native_webview_owner.0.binding.capture(window).map_err(|_|anyhow!("Native owner window unavailable"))?;
+        let vp=window.viewport_size();
+        let native_content=self.editable_text.active()||self.reader.is_some()||self.comparison_open()||self.media.is_some()
+            ||self.publication.is_some()||self.rich_visible||self.records.active()||self.trash.open
+            ||self.note_source_view.is_some()||self.note_backlink_view.is_some()||self.search_source.is_some()
+            ||self.library_results.is_some()||self.note_citation_picker
+            ||(self.mode==WorkbenchMode::Chat&&self.embedded_agent.is_some());
+        let root=self.library.as_ref().map(|lib|lib.root().to_path_buf());
+        Ok(Input{pinned,root,epoch:self.library_open_epoch.clone(),
+            allow:!native_content&&!self.pending_native_review()&&self.research_writes.is_empty()
+                &&!crate::owned_dialog::active(window,cx)&&self.profiles.superseded_target().is_none()
+                &&!self.native_webview_owner.0.takeover.get()&&!self.native_webview_owner.0.retiring.get()
+                &&self.job.is_none(),
+            rect:[0.,0.,f64::from(f32::from(vp.width)),f64::from(f32::from(vp.height))],scale:f64::from(window.scale_factor())})
+    }
+    pub(super) fn native_webview_takeover(&mut self,cx:&mut Context<Self>)->Result<()>{
+        self.native_webview_owner.take_over()?;cx.notify();Ok(())
+    }
+    pub(super) fn native_webview_return(&mut self,cx:&mut Context<Self>)->Result<()>{
+        self.native_webview_owner.return_to_webview()?;cx.notify();Ok(())
+    }
+    pub(super) fn start_native_webview_owner(&mut self,window:&Window,cx:&mut Context<Self>){
+        let control=self.native_webview_owner.0.clone();
+        if control.started.replace(true){return}
+        if !cx.has_global::<PhysicalOwners>(){cx.set_global(PhysicalOwners::default());}
+        let id=window.window_handle().window_id().as_u64();
+        let registry=cx.global_mut::<PhysicalOwners>();
+        registry.0.retain(|_,weak|weak.strong_count()!=0);registry.0.insert(id,Rc::downgrade(&control));
+        let locale=match crate::i18n::locale(){crate::i18n::Locale::ZhCn=>NativeWebviewLocale::ZhCn,crate::i18n::Locale::EnUs=>NativeWebviewLocale::EnUs};
+        let timer=cx.background_executor().clone();
+        // The Task runs on the real UI foreground dispatcher. Each GPUI
+        // update is short; all actual WebView setup/COM calls below run after
+        // that closure returned, with no App/Window/Workbench borrow.
+        cx.spawn_in(window,async move|weak,cx|{
+            let mut runtime=Runtime::new();
+            loop{
+                let input=cx.update(|window,app|weak.update(app,|this,cx|this.native_webview_input(window,cx))).ok().and_then(|v|v.ok()).and_then(|v|v.ok());
+                let before=control.visible.get();
+                let gone=weak.upgrade().is_none()||!control.binding.owner_window_live();
+                if input.is_none()&&!gone&&!control.retiring.get(){timer.timer(Duration::from_millis(40)).await;continue}
+                if gone{control.retire();}
+                let outcome=runtime.tick(&control,input.as_ref(),locale);
+                if outcome.is_err(){
+                    control.retire();control.takeover.set(true);runtime.failure=true;
+                }
+                if runtime.failure&&!runtime.reported&&!gone{
+                    runtime.reported=true;
+                    let _=cx.update(|_,app|weak.update(app,|this,cx|{
+                        // No raw private paths/COM details from the host.
+                        let msg=match crate::i18n::locale(){crate::i18n::Locale::ZhCn=>"原生 WebView 暂不可用，保留现有文献工作台",crate::i18n::Locale::EnUs=>"Native WebView unavailable; the existing workbench is retained"};
+                        this.report(Err(anyhow!(msg)),"");cx.notify();
+                    }));
+                }
+                if before!=control.visible.get()&&!gone{
+                    let _=cx.update(|_,app|weak.update(app,|_,cx|cx.notify()));
+                }
+                if control.retiring.get()&&!control.runtime_live.get(){
+                    if control.close_requested.get(){
+                        if let Some(input)=input.as_ref(){
+                            if control.binding.replay_deferred_close(&input.pinned).is_err(){
+                                if !runtime.reported{runtime.reported=true;let _=cx.update(|_,app|weak.update(app,|this,cx|{this.report(Err(anyhow!("Native close pending; retry close")),"");cx.notify();}));}
+                                timer.timer(Duration::from_millis(250)).await;continue;
+                            }
+                        }else if !gone{timer.timer(Duration::from_millis(250)).await;continue;}
+                    }
+                    break
+                }
+                timer.timer(Duration::from_millis(40)).await;
+            }
+        }).detach();
+    }
+}
+
+fn wire_route(route:ReadRoute)->(&'static str,NativeWebviewMethod){
+    use NativeWebviewMethod::{Get,Post};
+    use ReadRoute::*;
+    match route{
+        Capabilities=>("capabilities",Get),Library=>("library",Get),SealedResults=>("library/results",Get),
+        SealedResultsPage=>("library/results/page",Post),LibrarySelect=>("library/select",Post),
+        Research=>("research",Get),ResearchSelect=>("research/select",Post),Task=>("research/task",Post),
+        TaskDetails=>("research/task-details",Post),Evidence=>("research/evidence",Post),Events=>("research/events",Post),
+        Coordinator=>("research/coordinator",Post),CoordinatorHistory=>("research/coordinator-history",Post),
+        TaskHistory=>("research/task-history",Post),Handoffs=>("research/handoffs",Post),HandoffDetail=>("research/handoff-detail",Post),
+        Chats=>("chats",Get),ChatsPage=>("chats/page",Post),ChatHistory=>("chats/read",Post),
+        ClearSelection=>("clear",Post),
+    }
+}
+fn safe_reply(error:NativeWebviewReadError)->ReadReply{match error.status(){400=>ReadReply::Invalid,404=>ReadReply::Unsupported,409=>ReadReply::Stale,_=>ReadReply::Unavailable}}
+/// Actual serial read scope worker. It constructs/drops ReadScope itself, never
+/// shares Core's writer and never receives a raw path from the WebView.
+struct Worker{
+    live:Arc<AtomicBool>,
+    jobs:Option<mpsc::SyncSender<ReadJob>>,
+    replies:mpsc::Receiver<(ReadJob,ReadReply)>,
+    ready:mpsc::Receiver<bool>,
+    join:Option<JoinHandle<()>>,
+    opened:bool,
+}
+impl Worker{
+    fn start(root:PathBuf,locale:NativeWebviewLocale)->Result<Self>{
+        let live=Arc::new(AtomicBool::new(true));let current=live.clone();
+        let (tx,rx)=mpsc::sync_channel::<ReadJob>(8);let (answers,replies)=mpsc::sync_channel(8);
+        let (opened,ready)=mpsc::sync_channel(1);
+        let join=thread::Builder::new().name("native-webview-read".into()).spawn(move||{
+            // Optional roots are explicitly supplied by the opted-in local
+            // owner, and must equal the existing native application's
+            // configured root. Do not probe/create a default just to show a
+            // capability. No WebView request can choose either root.
+            fn reviewed(var:&str,expected:impl FnOnce()->Result<PathBuf>)->Result<Option<PathBuf>>{
+                let Some(raw)=std::env::var_os(var) else{return Ok(None)};
+                let path=PathBuf::from(raw);anyhow::ensure!(path.is_absolute()&&path.is_dir(),"Reviewed read root unavailable");
+                let canonical=path.canonicalize()?;
+                anyhow::ensure!(canonical==expected()?.canonicalize()?,"Reviewed read root differs from native configuration");
+                Ok(Some(canonical))
+            }
+            let scope=(||->Result<ReadScope>{
+                let research=reviewed("LITSHOP_NATIVE_WEBVIEW_RESEARCH_ROOT",litshop_research::study_project::default_project_base)?;
+                let mut scope=ReadScope::open(&root,research.as_deref())?;
+                let archive=reviewed("LITSHOP_NATIVE_WEBVIEW_CONFIG_ROOT",||{
+                    let p=litshop_plugins::agent_profiles::default_registry_path()?;
+                    Ok(p.parent().context("Native configuration unavailable")?.to_path_buf())
+                })?;
+                if let Some(path)=archive{
+                    if research.is_some()&&path.join("research-lifecycle").is_dir(){scope=scope.with_reviewed_progress_archive_base(&path)?;}
+                    // Dedicated host-only read projection; never the generic
+                    // independent-chat owner, create/start or workspace base.
+                    scope=scope.with_reviewed_native_webview_chat_root(&path)?;
+                }
+                Ok(scope)
+            })();
+            let scope=match scope{Ok(s)=>s,Err(_)=>{let _=opened.send(false);return}};
+            let mut dispatcher=NativeWebviewReadDispatcher::new(scope,locale);
+            if opened.send(true).is_err(){return}
+            while current.load(Ordering::Acquire){
+                let job=match rx.recv_timeout(Duration::from_millis(100)){Ok(job)=>job,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(_)=>break};
+                let (route,method)=wire_route(job.route());
+                let body=if method==NativeWebviewMethod::Get{None}else{Some(job.body())};
+                let live=||current.load(Ordering::Acquire)&&job.current();
+                let reply=match dispatcher.dispatch(&live,method,route,body){
+                    Ok(value)=>serde_json::to_vec(&value).map(ReadReply::Json).unwrap_or(ReadReply::Unavailable),
+                    Err(error)=>safe_reply(error),
+                };
+                if answers.try_send((job,reply)).is_err()||dispatcher.retired(){break}
+            }
+            dispatcher.retire();current.store(false,Ordering::Release);
+        })?;
+        Ok(Self{live,jobs:Some(tx),replies,ready,join:Some(join),opened:false})
+    }
+    fn poll_ready(&mut self)->Result<bool>{
+        if self.opened{return Ok(true)}
+        match self.ready.try_recv(){Ok(true)=>{self.opened=true;Ok(true)},Err(mpsc::TryRecvError::Empty)=>Ok(false),_=>Err(anyhow!("Native read scope unavailable"))}
+    }
+    fn pump(&mut self,host:&mut NativeWebViewHost)->Result<()>{
+        while let Ok((job,reply))=self.replies.try_recv(){host.complete_read(job,reply);}
+        if !self.live.load(Ordering::Acquire){return Err(anyhow!("Native read scope retired"))}
+        if let Some(job)=host.take_read(){
+            self.jobs.as_ref().ok_or_else(||anyhow!("Read worker stopped"))?.try_send(job).map_err(|_|anyhow!("Read worker unavailable"))?;
+        }
+        Ok(())
+    }
+    fn stop(&mut self){self.live.store(false,Ordering::Release);self.jobs.take();}
+    fn reaped(&mut self)->bool{
+        if self.join.as_ref().is_some_and(|j|j.is_finished()){if let Some(j)=self.join.take(){let _=j.join();}}
+        self.join.is_none()
+    }
+}
+struct Runtime{
+    epoch:Option<Arc<()>>,
+    worker:Option<Worker>,
+    host:Option<NativeWebViewHost>,
+    context:Option<WebContext>,
+    profile:Option<tempfile::TempDir>,
+    geometry:Option<([f64;4],f64)>,
+    boot:Option<Instant>,
+    suspended:bool,
+    failure:bool,
+    reported:bool,
+}
+impl Runtime{
+    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,failure:false,reported:false}}
+    fn tick(&mut self,control:&Control,input:Option<&Input>,locale:NativeWebviewLocale)->Result<()>{
+        if let (Some(expected),Some(input))=(&self.epoch,input){
+            if !Arc::ptr_eq(expected,&input.epoch){control.retire();}
+        }
+        if control.retiring.get(){
+            control.visible.set(false);
+            if let Some(worker)=&mut self.worker{worker.stop();}
+            if let Some(host)=&mut self.host{if host.close().is_err(){self.failure=true;}}
+            self.host.take();self.context.take();
+            if let Some(profile)=self.profile.take(){if profile.close().is_err(){self.failure=true;}}
+            if self.worker.as_mut().is_none_or(|w|w.reaped()){
+                self.worker.take();control.scope_live.borrow_mut().take();control.runtime_live.set(false);
+            }
+            return Ok(())
+        }
+        let Some(input)=input else{return Ok(())};
+        if !input.allow{
+            if let Some(host)=&mut self.host{
+                if !self.suspended||control.suspend.replace(false){host.suspend().map_err(|_|anyhow!("Native child suspension failed"))?;self.suspended=true;}
+            }
+            control.visible.set(false);return Ok(())
+        }
+        if self.worker.is_none(){
+            let Some(root)=input.root.clone() else{return Ok(())};
+            let worker=Worker::start(root,locale)?;
+            *control.scope_live.borrow_mut()=Some(worker.live.clone());
+            self.worker=Some(worker);self.epoch=Some(input.epoch.clone());control.runtime_live.set(true);
+        }
+        let worker=self.worker.as_mut().expect("serial read worker");
+        if !worker.poll_ready()?{return Ok(())}
+        if self.host.is_none(){
+            // Per-owner application-created private browser data, not a
+            // research or library workspace. Keep the actual TempDir receipt
+            // until real child and context teardown; failure is reported.
+            let profile=tempfile::Builder::new().prefix("litshop-native-webview-").tempdir()?;
+            let mut context=WebContext::new(Some(profile.path().to_path_buf()));
+            // Actual foreground call outside GPUI App update. Native cookie
+            // and close gate were captured on its exact owner.
+            let host=unsafe{NativeWebViewHost::attach(&input.pinned,&control.binding,&mut context)}
+                .map_err(|_|anyhow!("Native WebView attach failed"))?;
+            self.host=Some(host);self.context=Some(context);self.profile=Some(profile);
+            self.boot=Some(Instant::now());self.geometry=None;
+        }
+        let host=self.host.as_mut().expect("native child");
+        let shape=(input.rect,input.scale);
+        if self.geometry!=Some(shape)||self.suspended||control.suspend.replace(false){
+            (if host.ready(){host.resume(&input.pinned,&control.binding,input.rect,input.scale)}
+            else{host.warm_hidden(&input.pinned,&control.binding,input.rect,input.scale)})
+                .map_err(|_|anyhow!("Native WebView measured layout failed"))?;
+            self.geometry=Some(shape);self.suspended=false;
+        }
+        worker.pump(host)?;
+        if host.ready(){
+            if !host.visible(){host.resume(&input.pinned,&control.binding,input.rect,input.scale).map_err(|_|anyhow!("Native WebView presentation failed"))?;}
+            control.visible.set(host.visible());self.boot=None;
+        }else if self.boot.is_some_and(|at|at.elapsed()>Duration::from_secs(20)){
+            return Err(anyhow!("Native WebView boot unavailable"))
+        }
+        Ok(())
+    }
+}

@@ -84,6 +84,8 @@ mod window_chrome;
 #[cfg(windows)]
 mod windows_identity;
 mod owned_dialog;
+#[cfg(all(windows,feature="native-webview-host"))]
+mod native_webview_owner;
 mod i18n;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -304,6 +306,8 @@ struct Workbench {
     // Changes on a new writer open, not when the same writer is moved into
     // a background job. Owner dialogs pin this nonserializable identity.
     library_open_epoch:Arc<()>,
+    #[cfg(all(windows,feature="native-webview-host"))]
+    native_webview_owner:native_webview_owner::NativeWebviewOwner,
     root: PathBuf,
     profiles: profiles_ui::Profiles,
     rows: Vec<(String, String)>,
@@ -538,6 +542,8 @@ impl Workbench {
         let mut state = Self {
             library: None,
             library_open_epoch:Arc::new(()),
+            #[cfg(all(windows,feature="native-webview-host"))]
+            native_webview_owner:Default::default(),
             root,
             profiles: profiles_ui::Profiles::new(window,cx),
             rows: Vec::new(),
@@ -681,6 +687,8 @@ impl Workbench {
         state.begin_open_with(startup, prepared_library, cx);
         state.start_external_poll(cx);
         state.start_research_poll(cx);
+        #[cfg(all(windows,feature="native-webview-host"))]
+        state.start_native_webview_owner(window,cx);
         state
     }
 
@@ -695,6 +703,8 @@ impl Workbench {
         if self.job.is_some() || self.library.is_some() {
             return;
         }
+        #[cfg(all(windows,feature="native-webview-host"))]
+        if let Err(error)=self.native_webview_owner.prepare_relocation(){self.report(Err(error),"");return;}
         // Revoke the actual Quick owner before publishing a new library epoch.
         // Do not wait for a later paint to retire queued material disclosure.
         self.quick_assistant.release_owner(cx);
@@ -2429,6 +2439,8 @@ impl Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        #[cfg(all(windows,feature="native-webview-host"))]
+        self.native_webview_owner.retire_owner();
         self.remember_literature_view();
         self.package_panel.cancel_on_owner_drop();
         self.browser_connector.stop();
@@ -2565,8 +2577,11 @@ impl Workbench {
                 this.report(Ok(()),crate::file_picker::cancelled_label());
                 cx.notify();
             }))))
-            .child(crate::window_chrome::drag_space(window))
-            .child(crate::window_chrome::controls(window,true,true));
+            // Opt-in WebView uses the actual platform titlebar outside the
+            // client area; native takeover retains its content/menu, not a
+            // second set of system caption buttons.
+            .child(if cfg!(all(windows,feature="native-webview-host")){div().flex_1()}else{crate::window_chrome::drag_space(window)})
+            .child(if cfg!(all(windows,feature="native-webview-host")){div()}else{crate::window_chrome::controls(window,true,true)});
         let shell = div()
             .size_full()
             .flex()
@@ -2617,6 +2632,14 @@ impl Render for Workbench {
             crate::file_picker::cancel(window);
         }
         self.mode=reviewed_mode;
+        #[cfg(all(windows,feature="native-webview-host"))]
+        if self.native_webview_owner.visible(){
+            // Actual approved WebView owns this whole client viewport. Do
+            // not paint a duplicate native application shell under its HWND.
+            // The foreground owner makes native content visible only after
+            // the actual private WebView child has been physically hidden.
+            return div().size_full().bg(rgb(BG));
+        }
         if self.mode == WorkbenchMode::Chat {
             if let Some(agent) = &self.embedded_agent {
                 return self.workspace_shell(agent.clone(), window,cx);

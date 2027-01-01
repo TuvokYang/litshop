@@ -3,7 +3,7 @@
 //! borrow is released. In particular Wry can pump messages during creation.
 use crate::protocol::{self, ReadRoute, RequestKind, PhysicalBounds};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{borrow::Cow,cell::RefCell,collections::BTreeMap,io,rc::Rc,sync::Arc,time::{Duration,Instant}};
+use std::{borrow::Cow,cell::RefCell,collections::BTreeMap,io,rc::Rc,sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, PermissionRequestedEventHandler, WebResourceRequestedEventHandler};
 use windows::{core::{HSTRING,Interface,PWSTR},Win32::{
     Foundation::{HWND,RECT},
@@ -11,12 +11,13 @@ use windows::{core::{HSTRING,Interface,PWSTR},Win32::{
         Threading::{GetCurrentProcessId,GetCurrentThreadId}},
     UI::{Input::KeyboardAndMouse::IsWindowEnabled,WindowsAndMessaging::{GetClientRect,GetWindowThreadProcessId,IsWindow}},
 }};
-use wry::{http::{Request,Response}, NewWindowResponse, Rect, RequestAsyncResponder, WebContext, WebView,
+use wry::{http::{Request,Response}, NewWindowResponse, Rect, RequestAsyncResponder, WebView,
     WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 include!(concat!(env!("OUT_DIR"),"/approved_assets.rs"));
 mod owner_guard;
-pub use owner_guard::OwnerBinding;
-use owner_guard::{OwnerState,NativePin,PrivateContainer};
+pub use owner_guard::{OwnerBinding,CapturedOwnerWindow};
+pub use wry::WebContext;
+use owner_guard::{OwnerState,NativePin,PrivateContainer,SurfacePermit};
 
 type Result<T> = std::result::Result<T,Box<dyn std::error::Error>>;
 type Reply = Response<Cow<'static,[u8]>>;
@@ -29,25 +30,26 @@ fn denied(s:&'static str)->io::Error { io::Error::new(io::ErrorKind::PermissionD
 /// current actual project/library native read scope; the adapter validates all
 /// raw JSON fields/revisions using its existing authoritative read implementation.
 /// This type does not authorize a DB open or accept a path/command.
-pub struct ReadJob { id:u64, epoch:u64, ticket:Arc<()>, route:ReadRoute, body:Vec<u8> }
+pub struct ReadJob { id:u64, epoch:u64, ticket:Arc<()>, live:Arc<AtomicBool>, surface:SurfacePermit, route:ReadRoute, body:Vec<u8> }
 impl ReadJob {
     pub fn route(&self)->ReadRoute {self.route}
     pub fn body(&self)->&[u8] {&self.body}
+    pub fn current(&self)->bool{self.live.load(Ordering::Acquire)&&self.surface.current()}
 }
-pub enum ReadReply { Json(Vec<u8>), Stale, Unavailable }
-struct Pending { epoch:u64, ticket:Arc<()>, deadline:Instant, job:Option<ReadJob>, responder:RequestAsyncResponder }
+pub enum ReadReply { Json(Vec<u8>), Stale, Unavailable, Invalid, Unsupported }
+struct Pending { epoch:u64, ticket:Arc<()>, live:Arc<AtomicBool>, deadline:Instant, job:Option<ReadJob>, responder:RequestAsyncResponder }
 struct Router { owner:Rc<OwnerState>, epoch:u64, open:bool, closed:bool, next:u64, pending:BTreeMap<u64,Pending> }
 impl Router {
     fn active(&self)->bool { self.owner.read_current() && self.open && !self.closed }
     fn suspend(&mut self, close:bool)->Vec<Pending> {
         self.open=false; self.closed |= close;
         match self.epoch.checked_add(1) {Some(next)=>self.epoch=next,None=>self.closed=true}
-        std::mem::take(&mut self.pending).into_values().collect()
+        std::mem::take(&mut self.pending).into_values().map(|p|{p.live.store(false,Ordering::Release);p}).collect()
     }
     fn expire(&mut self)->Vec<Pending> {
         let now=Instant::now();
         let ids=self.pending.iter().filter(|(_,p)|now>=p.deadline).map(|(id,_)|*id).collect::<Vec<_>>();
-        ids.into_iter().filter_map(|id|self.pending.remove(&id)).collect()
+        ids.into_iter().filter_map(|id|self.pending.remove(&id)).map(|p|{p.live.store(false,Ordering::Release);p}).collect()
     }
 }
 fn response(status:u16, mime:&str, bytes:Cow<'static,[u8]>)->Reply {
@@ -93,9 +95,10 @@ fn route_request(router:&Rc<RefCell<Router>>, request:Request<Vec<u8>>, responde
             if !state.active() || state.pending.len()>=protocol::MAX_PENDING || state.next==u64::MAX {
                 drop(state); responder.respond(failure(409)); return;
             }
-            let id=state.next; state.next+=1; let epoch=state.epoch; let ticket=Arc::new(());
-            state.pending.insert(id,Pending{epoch,ticket:ticket.clone(),deadline:Instant::now()+TIMEOUT,
-                job:Some(ReadJob{id,epoch,ticket,route,body:request.into_body()}),responder});
+            let Some(surface)=state.owner.read_permit() else{drop(state);responder.respond(failure(409));return};
+            let id=state.next; state.next+=1; let epoch=state.epoch; let ticket=Arc::new(());let live=Arc::new(AtomicBool::new(true));
+            state.pending.insert(id,Pending{epoch,ticket:ticket.clone(),live:live.clone(),deadline:Instant::now()+TIMEOUT,
+                job:Some(ReadJob{id,epoch,ticket,live,surface,route,body:request.into_body()}),responder});
         }
         None => responder.respond(failure(403)),
     }
@@ -174,7 +177,7 @@ impl Drop for ProvisionalView<'_>{
 }
 /// Hold in the exact GPUI root entity, never in an unrelated detached modal.
 pub struct NativeWebViewHost {
-    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, started:bool,
+    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
 }
 impl NativeWebViewHost {
     /// # Safety
@@ -193,6 +196,7 @@ impl NativeWebViewHost {
         // cannot leave a child attached directly to the ordinary owner HWND.
         let container=PrivateContainer::new(hwnd,owner.inner.clone())?;
         let protocol_router=router.clone(); let nav_router=router.clone();
+        let page_loaded=Rc::new(std::cell::Cell::new(false));let page_state=page_loaded.clone();
         let view=WebViewBuilder::new_with_web_context(context)
             .with_https_scheme(true).with_visible(false).with_devtools(false)
             .with_incognito(true).with_clipboard(false).with_autoplay(false)
@@ -200,6 +204,7 @@ impl NativeWebViewHost {
             .with_new_window_req_handler(|_,_|NewWindowResponse::Deny)
             .with_download_started_handler(|_,_|false)
             .with_navigation_handler(move|url|url==ENTRY_URL && nav_router.borrow().active())
+            .with_on_page_load_handler(move|event,url|{if url==ENTRY_URL||url=="litshop://localhost/browser.html"{page_state.set(matches!(event,wry::PageLoadEvent::Finished));}})
             .with_asynchronous_custom_protocol(protocol::SCHEME.into(),move|_,request,responder|route_request(&protocol_router,request,responder))
             .build_as_child(&container)?;
         let mut provisional=ProvisionalView{view:Some(view),container:&container,owner:owner.inner.clone()};
@@ -214,7 +219,7 @@ impl NativeWebViewHost {
         // owner subsequently replays the exact deferred ordinary close.
         if !creation.publish(){return Err(denied("owner close deferred during attach").into())}
         let view=provisional.take();drop(provisional);
-        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,started:false})
+        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
     }
     fn check(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<&WebView>{
         if !Rc::ptr_eq(&self.owner,&owner.inner)||!self.owner.live.get()||!owner.pin_current(self.hwnd)||!self.owner_pin.current(self.hwnd)||exact_hwnd(window)?!=self.hwnd {
@@ -228,7 +233,7 @@ impl NativeWebViewHost {
     /// Failure => drop/close child before opening modal; never rely on an
     /// overlapping GPUI overlay to prevent child-window input.
     pub fn suspend(&mut self)->Result<()>{
-        let pending=self.router.borrow_mut().suspend(false);
+        self.visible=false;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
         if let Some(view)=&self.view {
             let _call=self.owner.call(true)?;
             let container=self.container.as_ref().ok_or_else(||denied("private child missing"))?;
@@ -244,8 +249,18 @@ impl NativeWebViewHost {
     /// client endpoints and actual window.scale_factor(), not a guessed size.
     /// Host must call suspend when owner modal opens even on platforms that
     /// temporarily re-enable the parent behind an owned dialog.
+    pub fn ready(&self)->bool{self.page_loaded.get()&&self.library_ready&&self.capabilities_ready}
+    pub fn visible(&self)->bool{self.visible}
+    /// Warm the actual hidden document with the actual owner read facade;
+    /// no native shell is replaced until its navigation and boot read succeed.
+    pub fn warm_hidden(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,logical_rect:[f64;4],scale:f64)->Result<()>{
+        self.layout(window,owner,logical_rect,scale,false)
+    }
     pub fn resume(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,
                   logical_rect:[f64;4],scale:f64)->Result<()>{
+        self.layout(window,owner,logical_rect,scale,true)
+    }
+    fn layout(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,logical_rect:[f64;4],scale:f64,show:bool)->Result<()>{
         let result=(||->Result<()>{
             let view=self.check(window,owner)?;
             let _call=self.owner.call(false)?;
@@ -261,16 +276,18 @@ impl NativeWebViewHost {
             container.position(bounds)?;
             view.set_bounds(rect(PhysicalBounds{x:0,y:0,width:bounds.width,height:bounds.height}))?;
             unsafe {view.controller().NotifyParentWindowPositionChanged()?;}
+            // Actual private parent stays hidden during the boot read.
             view.set_visible(true)?;
-            container.visible(true)?;
+            container.visible(show)?;
             let mut r=self.router.borrow_mut();
             if r.closed {return Err(denied("closed router").into());}
             r.open=true;
             drop(r);
+            if !self.owner.admit_reads(){return Err(denied("read surface not admitted").into());}
             if !self.started {view.load_url(ENTRY_URL)?;}
             Ok(())
         })();
-        if result.is_ok(){self.started=true;} else if self.suspend().is_err(){let _=self.close_inner();}
+        if result.is_ok(){self.started=true;self.visible=show;} else if self.suspend().is_err(){let _=self.close_inner();}
         result
     }
     pub fn focus(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<()>{
@@ -296,10 +313,10 @@ impl NativeWebViewHost {
         if !self.container.as_ref().is_some_and(|c|c.current()){self.owner.fault();return false;}
         let mut state=self.router.borrow_mut();
         if !state.pending.get(&job.id).is_some_and(|p|Arc::ptr_eq(&p.ticket,&job.ticket)) {return false;}
-        let valid=state.active()&&state.epoch==job.epoch&&state.pending.get(&job.id)
+        let valid=job.current()&&state.active()&&state.epoch==job.epoch&&state.pending.get(&job.id)
             .is_some_and(|p|p.epoch==job.epoch&&p.job.is_none()&&Instant::now()<p.deadline);
         let pending=state.pending.remove(&job.id); drop(state);
-        let Some(p)=pending else{return false};
+        let Some(p)=pending else{return false};p.live.store(false,Ordering::Release);
         let reply=if !valid {failure(409)} else {match reply {
             ReadReply::Json(bytes) if !bytes.is_empty()&&bytes.len()<=protocol::MAX_REPLY=>{
                 if job.route==ReadRoute::Capabilities {
@@ -311,8 +328,9 @@ impl NativeWebViewHost {
                     if ok {json(bytes)}else{failure(503)}
                 } else {json(bytes)}
             },
-            ReadReply::Stale=>failure(409), _=>failure(503),
+            ReadReply::Stale=>failure(409),ReadReply::Invalid=>failure(400),ReadReply::Unsupported=>failure(404), _=>failure(503),
         }};
+        if valid&&reply.status().is_success(){match job.route{ReadRoute::Capabilities=>self.capabilities_ready=true,ReadRoute::Library=>self.library_ready=true,_=>{}}}
         p.responder.respond(reply); valid
     }
     /// Existing native close/dirty guard calls this only after it has itself
@@ -320,7 +338,7 @@ impl NativeWebViewHost {
     /// user close must not be silently converted to a direct window removal.
     pub fn close(&mut self)->Result<()>{self.close_inner()}
     fn close_inner(&mut self)->Result<()>{
-        let pending=self.router.borrow_mut().suspend(true);
+        self.visible=false;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
         if self.view.is_none()&&self.container.is_none(){return Ok(())}
         self.owner.begin_drop();
         if self.container.as_ref().is_some_and(|c|c.current()){respond_pending(pending,409);}else{drop(pending);}

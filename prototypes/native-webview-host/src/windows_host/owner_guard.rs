@@ -2,7 +2,7 @@
 //! The actual owner still decides close (including dirty editor/session veto).
 use super::{denied,exact_hwnd,Result};
 use crate::protocol::OwnerLifecycle;
-use std::{cell::{Cell,RefCell},num::NonZeroIsize,rc::Rc,sync::atomic::{AtomicUsize,Ordering}};
+use std::{cell::{Cell,RefCell},num::NonZeroIsize,rc::Rc,sync::{Arc,atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering}}};
 use raw_window_handle::{HasWindowHandle,HandleError,RawWindowHandle,WindowHandle,Win32WindowHandle};
 use windows::{core::w,Win32::{Foundation::{HWND,LPARAM,LRESULT,WPARAM},
     UI::{Shell::{DefSubclassProc,GetWindowSubclass,RemoveWindowSubclass,SetWindowSubclass},
@@ -15,10 +15,12 @@ pub(super) struct OwnerState {
     pub(super) occupied:Cell<bool>,
     pub(super) lifecycle:Cell<OwnerLifecycle>,
     cleanup_fault:Cell<bool>,
+    admission:Arc<SurfaceAdmission>,
+    surface:RefCell<Option<std::rc::Weak<NativePin>>>,
 }
 impl OwnerState {
-    fn new()->Self{Self{live:Cell::new(true),occupied:Cell::new(false),lifecycle:Cell::new(OwnerLifecycle::default()),cleanup_fault:Cell::new(false)}}
-    pub(super) fn read_current(&self)->bool {self.live.get()&&self.lifecycle.get().allow_reads()&&!self.cleanup_fault.get()}
+    fn new()->Self{Self{live:Cell::new(true),occupied:Cell::new(false),lifecycle:Cell::new(OwnerLifecycle::default()),cleanup_fault:Cell::new(false),admission:Arc::new(SurfaceAdmission::new()),surface:RefCell::new(None)}}
+    pub(super) fn read_current(&self)->bool {self.live.get()&&self.lifecycle.get().allow_reads()&&!self.cleanup_fault.get()&&self.admission.enabled.load(Ordering::Acquire)}
     fn change<T>(&self,f:impl FnOnce(&mut OwnerLifecycle)->T)->T{
         let mut state=self.lifecycle.get(); let result=f(&mut state); self.lifecycle.set(state); result
     }
@@ -29,8 +31,26 @@ impl OwnerState {
     }
     pub(super) fn begin_drop(&self){self.change(|s|s.begin_drop_child());}
     pub(super) fn finish_drop(&self){self.change(|s|s.finish_drop_child());}
-    pub(super) fn fault(&self){self.cleanup_fault.set(true);}
+    pub(super) fn fault(&self){self.cleanup_fault.set(true);self.fence_reads();}
+    pub(super) fn fence_reads(&self){self.admission.fence();}
+    pub(super) fn admit_reads(&self)->bool{if !self.live.get()||self.cleanup_fault.get()||!self.lifecycle.get().allow_reads(){return false}self.admission.enable()}
+    pub(super) fn read_permit(&self)->Option<SurfacePermit>{self.read_current().then(||SurfacePermit{state:self.admission.clone(),epoch:self.admission.epoch.load(Ordering::Acquire)})}
 }
+/// Cross-thread read witness; never carries HWND or permission to acquire a
+/// different project/library. Once fenced the old generation cannot revive.
+struct SurfaceAdmission{enabled:AtomicBool,epoch:AtomicU64}
+impl SurfaceAdmission{
+    fn new()->Self{Self{enabled:AtomicBool::new(false),epoch:AtomicU64::new(1)}}
+    fn fence(&self){
+        self.enabled.store(false,Ordering::Release);
+        let mut previous=self.epoch.load(Ordering::Acquire);
+        loop{let Some(next)=previous.checked_add(1) else{return};
+            match self.epoch.compare_exchange_weak(previous,next,Ordering::AcqRel,Ordering::Acquire){Ok(_)=>break,Err(now)=>previous=now}}
+    }
+    fn enable(&self)->bool{if self.epoch.load(Ordering::Acquire)==u64::MAX{return false}self.enabled.store(true,Ordering::Release);true}
+}
+pub(super) struct SurfacePermit{state:Arc<SurfaceAdmission>,epoch:u64}
+impl SurfacePermit{pub(super) fn current(&self)->bool{self.state.enabled.load(Ordering::Acquire)&&self.state.epoch.load(Ordering::Acquire)==self.epoch}}
 pub(super) struct NativeCall(Rc<OwnerState>);
 impl Drop for NativeCall {fn drop(&mut self){self.0.change(|s|s.leave_native_call());}}
 
@@ -39,7 +59,7 @@ impl Drop for NativeCall {fn drop(&mut self){self.0.change(|s|s.leave_native_cal
 pub struct OwnerBinding {pub(super) inner:Rc<OwnerState>, pin:RefCell<Option<Rc<NativePin>>>}
 impl OwnerBinding {
     pub fn new()->Self{Self{inner:Rc::new(OwnerState::new()),pin:RefCell::new(None)}}
-    pub fn revoke(&self){self.inner.live.set(false);}
+    pub fn revoke(&self){self.inner.live.set(false);self.inner.fence_reads();}
     /// Direct owner removal (including relocation) must first retire the
     /// actual child successfully and never bypass a deferred user close.
     /// This is only a lifetime precondition; existing dirty/transfer guards
@@ -47,8 +67,43 @@ impl OwnerBinding {
     pub fn may_remove_window(&self)->bool{
         !self.inner.occupied.get()&&!self.inner.cleanup_fault.get()&&self.inner.lifecycle.get().may_remove()
     }
+    /// Native WM_CLOSE already forwarded to the real owner callback: ignore
+    /// queued/forwarding flag only for this close decision, not direct removal.
+    pub fn ordinary_close_ready(&self)->bool{!self.inner.occupied.get()&&!self.inner.lifecycle.get().platform_busy()}
+    pub fn owner_window_live(&self)->bool{self.inner.live.get()&&self.pin.borrow().as_ref().is_none_or(|p|p.current(p.hwnd))}
     pub fn deferred_close_pending(&self)->bool{self.inner.lifecycle.get().deferred_ready()}
     pub fn cleanup_uncertain(&self)->bool{self.inner.cleanup_fault.get()}
+    /// Capture the exact real GPUI HWND cookie during a short owner borrow.
+    /// The resulting handle is !Send; Wry can be created later on the same
+    /// foreground STA with no App/Window/entity borrow held.
+    pub fn capture(&self,window:&impl HasWindowHandle)->Result<CapturedOwnerWindow>{
+        let hwnd=exact_hwnd(window)?;let pin=self.pin(hwnd)?;
+        Ok(CapturedOwnerWindow{state:self.inner.clone(),pin,hwnd})
+    }
+    /// Host-only identity for a future actual UI-STA action gate. Never
+    /// expose this native cookie to JavaScript or use it as a grant.
+    pub fn current_native_cookie(&self,window:&impl HasWindowHandle)->Result<u64>{
+        let hwnd=exact_hwnd(window)?;let pin=self.pin.borrow();let pin=pin.as_ref().filter(|p|p.current(hwnd)).ok_or_else(||denied("native cookie unavailable"))?;
+        if !self.inner.live.get(){return Err(denied("native owner revoked").into())}
+        Ok(u64::try_from(pin.id())?)
+    }
+    /// Called only before actual native modal/takeover. No Wry COM or App
+    /// callback: stop worker admission immediately and hide the exact private
+    /// child HWND. Busy means the native action must explicitly wait/retry.
+    pub fn conceal_surface(&self)->Result<()>{
+        if self.inner.lifecycle.get().platform_busy(){return Err(denied("native webview operation in progress").into())}
+        self.inner.fence_reads();
+        if let Some(pin)=self.inner.surface.borrow().as_ref().and_then(|p|p.upgrade()){
+            if !pin.current(pin.hwnd){return Err(denied("native surface cookie changed").into())}
+            unsafe{let _=ShowWindow(pin.hwnd,SW_HIDE);if IsWindowVisible(pin.hwnd).as_bool(){return Err(denied("native surface remains visible").into())}}
+        }
+        Ok(())
+    }
+    /// Existing actual native WM_CLOSE handler has run its dirty/session
+    /// review and must defer until the host worker and child retire. This
+    /// only records the already-forwarded native close, not an arbitrary UI
+    /// request or a permission to bypass its later veto.
+    pub fn defer_forwarded_close(&self)->bool{self.inner.fence_reads();self.inner.change(|s|s.intercept_close())}
     pub(super) fn pin(&self,hwnd:HWND)->Result<Rc<NativePin>>{
         if !self.inner.live.get(){return Err(denied("revoked owner").into())}
         let mut pin=self.pin.borrow_mut();
@@ -77,6 +132,14 @@ impl OwnerBinding {
         // A recycled HWND cannot receive a bare queued WM_CLOSE from us.
         unsafe {PostMessageW(Some(hwnd),message,WPARAM(id),LPARAM(0))?;}
         self.inner.change(|s|s.confirm_close_post());Ok(true)
+    }
+}
+pub struct CapturedOwnerWindow{state:Rc<OwnerState>,pin:Rc<NativePin>,hwnd:HWND}
+impl HasWindowHandle for CapturedOwnerWindow{
+    fn window_handle(&self)->std::result::Result<WindowHandle<'_>,HandleError>{
+        if !self.state.live.get()||!self.pin.current(self.hwnd){return Err(HandleError::Unavailable)}
+        let hwnd=NonZeroIsize::new(self.hwnd.0 as isize).ok_or(HandleError::Unavailable)?;
+        Ok(unsafe{WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd)))})
     }
 }
 impl Default for OwnerBinding{fn default()->Self{Self::new()}}
@@ -136,7 +199,7 @@ unsafe extern "system" fn subclass(hwnd:HWND,msg:u32,wparam:WPARAM,lparam:LPARAM
     // native dispatch. Only the cookie's pure lifecycle is touched.
     if msg==WM_NCDESTROY {
         data.destroyed.set(true);
-        if data.owner{data.state.live.set(false);data.state.change(|s|s.destroy());}
+        if data.owner{data.state.live.set(false);data.state.fence_reads();data.state.change(|s|s.destroy());}
         let _=RemoveWindowSubclass(hwnd,Some(subclass),id);
         return DefSubclassProc(hwnd,msg,wparam,lparam)
     }
@@ -147,12 +210,12 @@ unsafe extern "system" fn subclass(hwnd:HWND,msg:u32,wparam:WPARAM,lparam:LPARAM
     }
     let user_close=replay||msg==WM_CLOSE||(msg==WM_SYSCOMMAND&&(wparam.0&0xfff0)==SC_CLOSE as usize);
     if data.owner&&user_close&&data.state.change(|s|s.intercept_close()){
-        return LRESULT(0)
+        data.state.fence_reads();return LRESULT(0)
     }
     if data.owner&&(msg==WM_CLOSE||replay) {
         // The existing GPUI dirty/Agent close decision runs now. Its native
         // callback may remove this cookie/window; keep only the pure Rc state.
-        let state=data.state.clone();state.change(|s|s.begin_forward_close());
+        let state=data.state.clone();state.fence_reads();state.change(|s|s.begin_forward_close());
         let result=DefSubclassProc(hwnd,WM_CLOSE,if replay{WPARAM(0)}else{wparam},if replay{LPARAM(0)}else{lparam});
         state.change(|s|s.finish_forward_close());return result;
     }
@@ -163,13 +226,13 @@ unsafe extern "system" fn subclass(hwnd:HWND,msg:u32,wparam:WPARAM,lparam:LPARAM
 /// WebView2 environment/controller setup, so a failing build can leave that
 /// child HWND behind. Destroying only our exact private parent retires its
 /// descendants even on partial construction. Never destroy a foreign owner.
-pub(super) struct PrivateContainer{owner:HWND,pin:NativePin,closed:bool}
+pub(super) struct PrivateContainer{owner:HWND,pin:Rc<NativePin>,closed:bool}
 impl PrivateContainer{
     pub(super) fn new(owner:HWND,state:Rc<OwnerState>)->Result<Self>{
         let hwnd=unsafe{CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!(""),
             WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,0,0,1,1,Some(owner),None,None,None)?};
         match NativePin::new(hwnd,state.clone(),false){
-            Ok(pin)=>Ok(Self{owner,pin,closed:false}),
+            Ok(pin)=>{let pin=Rc::new(pin);*state.surface.borrow_mut()=Some(Rc::downgrade(&pin));Ok(Self{owner,pin,closed:false})},
             Err(e)=>{if unsafe{DestroyWindow(hwnd)}.is_err(){state.fault();}Err(e)}
         }
     }

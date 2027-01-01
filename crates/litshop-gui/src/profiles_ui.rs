@@ -276,11 +276,15 @@ fn open_library_window_with(
         .to_string_lossy()
         .into_owned();
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+    #[cfg(all(windows,feature="native-webview-host"))]
+    let titlebar={let mut t=crate::window_chrome::titlebar(format!("litshop · {label}"));t.appears_transparent=false;t};
+    #[cfg(not(all(windows,feature="native-webview-host")))]
+    let titlebar=crate::window_chrome::titlebar(format!("litshop · {label}"));
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(1060.), px(650.))),
-            titlebar: Some(crate::window_chrome::titlebar(format!("litshop · {label}"))),
+            titlebar: Some(titlebar),
             app_id: Some("org.litshop.desktop".into()),
             ..Default::default()
         },
@@ -290,7 +294,10 @@ fn open_library_window_with(
             window.on_window_should_close(cx,move|window,cx|{
                 if !weak.update(cx,|view,cx|view.editable_text_window_may_close(cx)).unwrap_or(true){return false;}
                 let agent=weak.upgrade().and_then(|view|view.read(cx).embedded_agent.clone());
-                agent.is_none_or(|agent|agent.update(cx,|agent,cx|agent.may_close_filed_window(window,cx)))
+                if !agent.is_none_or(|agent|agent.update(cx,|agent,cx|agent.may_close_filed_window(window,cx))){return false;}
+                #[cfg(all(windows,feature="native-webview-host"))]
+                if !weak.update(cx,|view,_|view.native_webview_owner.close_may_proceed()).unwrap_or(true){return false;}
+                true
             });
             cx.new(|cx| crate::native_theme::root(view, window, cx))
         },
@@ -595,6 +602,8 @@ impl Workbench {
             "Save or discard current drafts before changing libraries"
         );
         self.profiles.require_current()?;
+        #[cfg(all(windows,feature="native-webview-host"))]
+        self.native_webview_owner.prepare_relocation()?;
         anyhow::ensure!(self.external_active.is_empty(), "{}", crate::i18n::text("library.transfer.external-active"));
         if let Some(review) = self.profiles.review.as_ref() {
             check_environment_override(std::env::var_os("LIT_LIBRARY").map(PathBuf::from), review.target())?;
@@ -709,8 +718,14 @@ impl Workbench {
             if opened.is_ok() {
                 self.report(Ok(()), text);
                 if !had_research && self.external_active.is_empty() && !self.pending_native_review() {
+                    #[cfg(all(windows,feature="native-webview-host"))]
+                    if !self.native_webview_owner.may_remove(){self.profiles.show=false;return;}
                     let owner = self.profiles.owner;
+                    #[cfg(all(windows,feature="native-webview-host"))]
+                    let native=self.native_webview_owner.clone();
                     cx.defer(move |cx| {
+                        #[cfg(all(windows,feature="native-webview-host"))]
+                        if !native.may_remove(){return;}
                         let _ = owner.update(cx, |_, window, _| window.remove_window());
                     });
                 }

@@ -181,6 +181,7 @@ impl OwnerLifecycle {
         if self.deferred_ready(){self.deferred_close=false;self.replay_posted=true;}
     }
     pub(crate) fn replay_posted(&self)->bool{self.replay_posted}
+    pub(crate) fn platform_busy(&self)->bool{matches!(self.phase,OwnerPhase::Creating|OwnerPhase::NativeCall|OwnerPhase::DroppingChild)}
     pub(crate) fn begin_forward_close(&mut self){self.replay_posted=false;self.forwarding_close=true;}
     pub(crate) fn finish_forward_close(&mut self){self.forwarding_close=false;}
     pub(crate) fn allow_reads(&self)->bool{

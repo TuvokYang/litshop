@@ -413,6 +413,8 @@ pub(crate) fn open<T: 'static, D: Render + 'static>(
         focus_active(parent, cx);
         return Err(anyhow!("another operation dialog is already open"));
     }
+    #[cfg(all(windows,feature="native-webview-host"))]
+    crate::native_webview_owner::before_owned_modal(parent,cx)?;
     // GPUI X11/Wayland floating transients select the keyboard-focused
     // parent at construction. Refuse to assign another application's
     // window as this dialog's logical owner.
