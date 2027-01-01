@@ -694,7 +694,7 @@ impl ReviewedTaskEvidenceGuard{
 }
 /// Owner-held original/record identity and same complete-wire guard. Only
 /// the reader's one new first turn consumes this release proof.
-pub struct ReviewedReaderHistoryGuard{expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard}
+pub struct ReviewedReaderHistoryGuard{expected_turn:u64,expected_config_revision:u64,expected_model:Option<String>,current:crate::acp::OwnedTurnGuard}
 impl ReviewedReaderHistoryGuard{
     pub fn new(expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
         Self::for_turn(1,expected_config_revision,expected_model,current)
@@ -702,12 +702,21 @@ impl ReviewedReaderHistoryGuard{
     /// The resumed reader pins the exact first accepted configuration on
     /// every following owner-reviewed turn without resending its history.
     pub fn for_turn(expected_turn:u64,expected_config_revision:u64,expected_model:String,current:crate::acp::OwnedTurnGuard)->Result<Self>{
-        ensure!(expected_turn>0&&expected_turn<u64::MAX&&expected_config_revision>0&&expected_config_revision<u64::MAX&&!expected_model.trim().is_empty()&&expected_model.len()<=256&&!expected_model.chars().any(char::is_control),"Invalid exact reader turn/model/config review");
+        Self::for_document_turn(expected_turn,expected_config_revision,Some(expected_model),current)
+    }
+    /// A new document dialogue or translation can use a provider that does
+    /// not report its model ID. Pin that exact observed absence and actual
+    /// configuration revision, never turn it into a reusable known identity.
+    /// Saved-history continuation still requires the explicit Some(model)
+    /// constructor above. Both use the same exact tool-free reader release.
+    pub fn for_document_turn(expected_turn:u64,expected_config_revision:u64,expected_model:Option<String>,current:crate::acp::OwnedTurnGuard)->Result<Self>{
+        ensure!(expected_turn>0&&expected_turn<u64::MAX&&expected_config_revision>0&&expected_config_revision<u64::MAX
+            &&expected_model.as_ref().is_none_or(|m|!m.trim().is_empty()&&m.len()<=256&&!m.chars().any(char::is_control)),"Invalid exact reader turn/model/config review");
         Ok(Self{expected_turn,expected_config_revision,expected_model,current})
     }
     fn config_current(&self,s:&State)->bool{
         s.status.config_revision==self.expected_config_revision&&!s.status.config_pending
-            &&s.status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model())==Some(self.expected_model.as_str())
+            &&s.status.negotiated.as_ref().is_some_and(|c|c.reviewed_reader_model()==self.expected_model.as_deref())
     }
     fn admitted_current(&self,s:&State,turn:u64)->bool{
         s.reader_history_actor.as_deref()==Some(s.status.local_id.as_str())&&turn==self.expected_turn&&s.next_turn==turn+1&&s.status.active_turn==Some(turn)&&s.status.phase==SessionPhase::Running&&!s.cancel_requested&&self.config_current(s)
