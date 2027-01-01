@@ -326,17 +326,22 @@ fn capacity_groups(options:&[AgentOptionView])->Vec<AgentOptionView>{
     unique_capacity_groups(options,AgentOptionView::model_capacity_control).into_iter().cloned().collect()
 }
 fn capacity_group(option:&AgentOptionView,index:usize,binding:&ContextChoiceBinding,weak:&WeakEntity<AgentWindow>,palette:ComposerPalette)->Div{
-    let key=capacity_choice_key(option).expect("capacity group is an actual advertised choice");
+    let Some(source)=capacity_choice_key(option)else{return div()};
+    let title=match option.model_capacity_control(){
+        Some(ModelCapacityControl::ContextWindow)=>"agent.live.context-window-choice",
+        Some(ModelCapacityControl::MaxOutput)=>"agent.live.max-output-choice",
+        None=>return div(),
+    };
     div().flex().flex_col().gap_1().py_1()
-        .child(div().text_xs().text_color(rgb(palette.muted)).child(i18n::text(key)))
+        .child(div().id(("live-acp-capacity-heading",index)).text_xs().text_color(rgb(palette.muted)).child(i18n::text(title))
+            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(source)).build(window,cx)))
         .child(div().flex().flex_wrap().items_center().gap_1()
             .children(option.values.iter().enumerate().map(|(choice,(value,name))|{
                 let selected=*value==option.current;let value=value.clone();let id=option.id.clone();
-                let exact=match &value{ConfigValue::Select(s)=>approval_visible(s),ConfigValue::Boolean(b)=>b.to_string()};
                 let label=if selected{format!("✓ {}",approval_visible(name))}else{approval_visible(name)};
                 let binding=binding.clone();let weak=weak.clone();
                 Button::new(SharedString::from(format!("live-acp-capacity-{index}-{choice}"))).small().ghost()
-                    .when(selected,|b|b.outline()).label(label).tooltip(exact).disabled(!binding.enabled)
+                    .when(selected,|b|b.outline()).label(label).disabled(!binding.enabled)
                     .on_click(move|_,_,cx|{
                         let _=weak.update(cx,|agent,cx|{
                             if agent.active!=binding.local||agent.manager.status(&binding.local).is_none_or(|s|s.session_epoch!=binding.epoch||s.config_revision!=binding.revision){return;}
