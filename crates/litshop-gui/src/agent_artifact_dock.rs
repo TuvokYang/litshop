@@ -2,6 +2,7 @@
 //! host bridge. Every snapshot is tied to a live reviewed workspace READ
 //! grant and exact committed mutation digest.
 use super::*;
+use super::research_panes::{self,Edge,Layout,Requested};
 use litshop_plugins::acp::WorkspaceArtifactReceipt;
 use litshop_research::workspace_artifact::ArtifactSnapshot;
 use std::sync::{Arc,Weak};
@@ -21,14 +22,6 @@ const EDITOR_BG:u32=0xFFFFFF;
 const TAB_BG:u32=0xF4F5F6;
 const LINE:u32=0xE5E7EB;
 fn tr(en:&'static str,zh:&'static str)->&'static str{if i18n::locale()==i18n::Locale::ZhCn{zh}else{en}}
-
-/// Keep a usable center for multiline input and its compact icon controls.
-fn fit_dock_max(viewport:f32,embedded:bool,side:f32)->Option<f32>{
-    if !viewport.is_finite()||!side.is_finite(){return None;}
-    let rail=if embedded{64.}else{0.};
-    let max=(viewport-rail-side-340.).min(MAX_WIDTH);
-    (max.is_finite()&&max>=MIN_WIDTH).then_some(max)
-}
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 enum ViewMode{Source,Preview,Diff}
@@ -129,6 +122,7 @@ pub(super) struct ArtifactDock {
     graph_selected:bool,
     graph_hovered:bool,
     width:Option<f32>,
+    collapsed:bool,
     pending:Option<mpsc::Receiver<Result<PreparedArtifact>>>,
     error:Option<&'static str>,
     popout:Option<PopoutBinding>,
@@ -180,6 +174,7 @@ impl ArtifactDock{
     }
     fn open(&mut self,lease:Arc<litshop_research::ResearchSessionLease>,receipt:WorkspaceArtifactReceipt){
         self.error=None;
+        self.collapsed=false;
         self.graph_selected=false;
         if self.pending.is_some(){return;}
         let(tx,rx)=mpsc::sync_channel(1);
@@ -222,7 +217,7 @@ fn safe_lines(bytes:&[u8])->Option<Vec<String>>{
         Some(lines)
     }else{Some(bytes.chunks(16).map(|b|b.iter().map(|x|format!("{x:02x}")).collect::<Vec<_>>().join(" ")).collect())}
 }
-struct ResizeArtifact;
+pub(super) struct ResearchPaneDrag{edge:Edge,layout:Layout,requested:Requested,active:String}
 struct EmptyDrag;
 impl Render for EmptyDrag{fn render(&mut self,_:&mut Window,_:&mut Context<Self>)->impl IntoElement{div()}}
 fn mini(id:impl Into<ElementId>,icon:&'static str,tip:&'static str,active:bool)->gpui::Stateful<Div>{
@@ -266,38 +261,65 @@ impl AgentWindow{
                     cx.notify();
                 }))))
     }
-    fn research_dock_max(&self,viewport:f32)->Option<f32>{
-        let side=if self.sidebar_collapsed{0.}else{228.};
-        fit_dock_max(viewport,self.embedded,side)
+    fn pane_requested(&self)->Requested{
+        Requested{left:self.sidebar_width,right:self.conversations.get(&self.active).and_then(|c|c.artifacts.width).unwrap_or(research_panes::RIGHT_DEFAULT)}
     }
-    /// Shared right dock: exactly one pane regardless of file/graph count.
+    fn pane_dock_available(&self)->bool{
+        if self.floating||self.config_open||self.project_navigation_blocked(){return false;}
+        self.conversations.get(&self.active).is_some_and(|c|c.artifacts.popout.is_none()&&
+            (self.research_graph_binding().is_some()||c.research_lease.as_ref().is_some_and(|l|l.is_live())&&c.artifacts.dock_width().is_some()))
+    }
+    pub(super) fn research_pane_layout(&self,viewport:f32)->Layout{
+        let show=!self.config_open&&!self.project_navigation_blocked();
+        let left_open=show&&!self.sidebar_collapsed;
+        // Existing chat header supplies its own expand control. Board and
+        // project views need an independent reopen rail when navigation hides.
+        let left_reopen=show&&self.sidebar_collapsed&&self.project_ui.is_open();
+        let right_available=self.pane_dock_available();
+        let right_folded=self.conversations.get(&self.active).is_some_and(|c|c.artifacts.collapsed);
+        Layout::new(viewport,self.embedded,self.floating,self.pane_requested(),left_open,left_reopen,right_available,right_folded)
+    }
     pub(super) fn research_dock_width(&self,viewport:f32)->Option<f32>{
-        if self.floating||self.config_open||self.project_navigation_blocked(){return None;}
-        let c=self.conversations.get(&self.active)?;
-        if c.artifacts.popout.is_some(){return None;}
-        let artifact_live=c.research_lease.as_ref().is_some_and(|l|l.is_live());
-        let desired=if self.research_graph_binding().is_some(){Some(c.artifacts.width.unwrap_or(DEFAULT_WIDTH))}
-            else if artifact_live{c.artifacts.dock_width()}else{None}?;
-        // Geometry alone hides the dock, preserving tabs/selection/desired
-        // width for automatic restoration when the viewport widens again.
-        Some(desired.clamp(MIN_WIDTH,self.research_dock_max(viewport)?))
+        let width=self.research_pane_layout(viewport).right;(width>0.).then_some(width)
+    }
+    pub(super) fn research_pane_handle(&self,edge:Edge,layout:Layout,cx:&mut Context<Self>)->gpui::Stateful<Div>{
+        let id=match edge{Edge::Left=>"research-left-resize",Edge::Right=>"artifact-resize"};
+        let handle=div().id(id).group(id).h_full().flex().flex_shrink_0().justify_center().w(px(if edge==Edge::Left{8.}else{4.}))
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .on_mouse_down(gpui::MouseButton::Left,cx.listener(|this,event:&gpui::MouseDownEvent,_,_|{this.pane_drag_pointer_x=f32::from(event.position.x);}))
+            .on_drag(ResearchPaneDrag{edge,layout,requested:self.pane_requested(),active:self.active.clone()},|_,_,_,cx|cx.new(|_|EmptyDrag))
+            .child(div().w(px(1.)).h_full().group_hover(id,|s|s.bg(rgb(ds::MUTED))));
+        if edge==Edge::Left{handle.absolute().right_0().top_0()}else{handle.bg(rgb(LINE))}
+    }
+    pub(super) fn research_pane_drag_move(&mut self,event:&gpui::DragMoveEvent<ResearchPaneDrag>,window:&mut Window,cx:&mut Context<Self>){
+        let drag=event.drag(cx);let now=self.research_pane_layout(f32::from(window.viewport_size().width));
+        if self.active!=drag.active||self.config_open||self.project_navigation_blocked()||
+            (now.total-drag.layout.total).abs()>1.||now.left_rail!=drag.layout.left_rail||now.right_rail!=drag.layout.right_rail
+            ||(now.left>0.)!=(drag.layout.left>0.)||(now.right>0.)!=(drag.layout.right>0.){return;}
+        let next=drag.layout.dragged(drag.requested,drag.edge,f32::from(event.event.position.x)-self.pane_drag_pointer_x);
+        if self.pane_requested()!=next{
+            self.sidebar_width=next.left;
+            if let Some(c)=self.conversations.get_mut(&self.active){c.artifacts.width=Some(next.right);}
+            cx.notify();
+        }
     }
     pub(super) fn select_research_graph_tab(&mut self){
         self.chat_filing.cancel_open();
-        if let Some(c)=self.conversations.get_mut(&self.active){c.artifacts.graph_selected=true;c.artifacts.graph_hovered=false;}
+        if let Some(c)=self.conversations.get_mut(&self.active){c.artifacts.collapsed=false;c.artifacts.graph_selected=true;c.artifacts.graph_hovered=false;}
     }
     pub(super) fn render_artifact_dock(&self,viewport:f32,cx:&mut Context<Self>)->Option<Div>{
         let c=self.conversations.get(&self.active)?;
+        let layout=self.research_pane_layout(viewport);
+        if layout.right_rail>0.{
+            let id=c.id.clone();
+            return Some(div().w(px(layout.right_rail)).h_full().flex_shrink_0().flex().flex_col().items_center().py_1().bg(rgb(TAB_BG)).border_l_1().border_color(rgb(LINE))
+                .child(mini("artifact-expand","sidebar",tr("Expand preview","展开预览"),false).on_click(cx.listener(move|this,_,_,cx|{
+                    if this.active==id&&this.pane_dock_available(){if let Some(c)=this.conversations.get_mut(&id){c.artifacts.collapsed=false;}cx.notify();}
+                }))));
+        }
         let width=self.research_dock_width(viewport)?;
-        let id=c.id.clone();
         let panel=div().w(px(width)).min_w(px(MIN_WIDTH)).flex_shrink_0().h_full().min_h_0().flex()
-            .child(div().id("artifact-resize").w(px(4.)).h_full().flex_shrink_0().bg(rgb(LINE)).hover(|s|s.bg(rgb(ds::ACCENT)))
-                .on_drag(ResizeArtifact,|_,_,_,cx|cx.new(|_|EmptyDrag))
-                .on_drag_move(cx.listener(move|this,event:&gpui::DragMoveEvent<ResizeArtifact>,window,cx|{
-                    let Some(max)=this.research_dock_max(f32::from(window.viewport_size().width))else{return;};
-                    if this.dock_view_current(&id,None){if let Some(c)=this.conversations.get_mut(&id){c.artifacts.width=Some((f32::from(window.viewport_size().width)-f32::from(event.event.position.x)).clamp(MIN_WIDTH,max));}}
-                    cx.notify();
-                })));
+            .child(self.research_pane_handle(Edge::Right,layout,cx));
         Some(panel.child(self.render_dock_body(c,width,false,cx)))
     }
     fn popout_can_show(&self,id:&str,token:&Arc<()>)->bool{
@@ -314,7 +336,7 @@ impl AgentWindow{
     /// context switch, or reopen. A stale tab cannot mutate the new view.
     fn dock_view_current(&self,id:&str,token:Option<&Arc<()>>)->bool{
         if let Some(token)=token{return self.popout_can_show(id,token);}
-        self.active==id&&!self.project_navigation_blocked()&&self.conversations.get(id).is_some_and(|c|c.artifacts.popout.is_none())
+        self.active==id&&!self.project_navigation_blocked()&&self.conversations.get(id).is_some_and(|c|c.artifacts.popout.is_none()&&!c.artifacts.collapsed)
     }
     fn release_popout(&mut self,id:&str,token:&Arc<()>,cx:&mut Context<Self>){
         if let Some(dock)=self.conversations.get_mut(id).map(|c|&mut c.artifacts){
@@ -399,6 +421,12 @@ impl AgentWindow{
                     .child(div().w(px(24.)).children(show_close.then(||mini(("artifact-tab-close",i),"close",tr("Close tab","关闭标签"),false)
                         .on_click(cx.listener(move|this,_,_,cx|{if this.dock_view_current(&close_id,close_token.as_ref()){if let Some(c)=this.conversations.get_mut(&close_id){if c.artifacts.tabs.get(i).is_some_and(|t|t.artifact.snapshot.receipt().receipt_id==close_receipt){c.artifacts.close(i);}}cx.notify();}})))))
             })));
+        if !floating{
+            let collapse_id=c.id.clone();
+            strip=strip.child(mini("artifact-collapse","sidebar",tr("Collapse preview","折叠预览"),false).on_click(cx.listener(move|this,_,_,cx|{
+                if this.dock_view_current(&collapse_id,None){if let Some(c)=this.conversations.get_mut(&collapse_id){c.artifacts.collapsed=true;}cx.notify();}
+            })));
+        }
         if !floating&&(graph||artifact_live&&!dock.tabs.is_empty()){
             let popout_id=c.id.clone();
             strip=strip.child(mini("artifact-popout","popout",tr("Open in floating window","浮动展示"),false)
@@ -583,12 +611,13 @@ mod tests{
 
     #[test]
     fn dock_preserves_minimum_center_and_returns_when_wide(){
-        assert_eq!(fit_dock_max(780.,true,228.),None);
-        assert_eq!(fit_dock_max(780.,true,0.),Some(376.));
-        assert_eq!(fit_dock_max(1280.,true,228.),Some(648.));
-        assert_eq!(fit_dock_max(1440.,true,228.),Some(MAX_WIDTH));
-        assert_eq!(fit_dock_max(400.,false,0.),None);
-        assert_eq!(fit_dock_max(f32::NAN,true,228.),None);
+        let request=Requested{left:228.,right:680.};
+        assert_eq!(Layout::new(780.,true,false,request,true,false,true,false).right,0.);
+        assert_eq!(Layout::new(780.,true,false,request,false,false,true,false).right,376.);
+        let wide=Layout::new(1500.,true,false,request,true,false,true,false);
+        assert!(wide.right>=MIN_WIDTH&&wide.center>=340.);
+        assert_eq!(Layout::new(400.,false,false,request,false,false,true,false).right,0.);
+        assert_eq!(Layout::new(f32::NAN,true,false,request,true,false,true,false).right,0.);
     }
 
     #[test]
