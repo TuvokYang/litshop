@@ -37,9 +37,12 @@ for line in sys.stdin:
         wire=p['prompt'][0]['text']; instruction,body=wire.split('\n',1)
         assert 'quoted data' in instruction and 'Do not call tools' in instruction
         data=json.loads(body)
-        assert set(data) in ({'selection','reading_request'},{'selection','retained_dialogue','reading_request'})
         assert data['selection']=='A selected reading passage.'
         req=data['reading_request']; count+=1
+        if req['action']=='translate':
+            assert list(data)==['document','context','selection','reading_request'] and data['document'] is None and data['context'] is None
+        else:
+            assert set(data) in ({'selection','reading_request'},{'selection','retained_dialogue','reading_request'})
         if 'retained_dialogue' in data:
             rehydrated=True
             assert count==1 and req=={'action':'discuss','question':'Continue saved dialogue'}
@@ -134,18 +137,27 @@ for line in sys.stdin:
             send({'jsonrpc':'2.0','id':i,'result':{'stopReason':'end_turn'}})
             continue
         assert set(data)=={'document','context','selection','reading_request'}
-        assert data['document']=={'title':'Fixture paper','authors':['Fixture author'],'date':'2026','doi':'10.1234/fixture','abstract_text':'Fixture abstract','section':'Methods'}
-        assert data['context']=={'before':'Prior paragraph.','selected_paragraph':'A selected reading passage.','after':'Following paragraph.'}
-        assert data['selection']=='A selected reading passage.'
-        request=data['reading_request']; role=request['action']
+        document={'title':'Fixture paper','authors':['Fixture author'],'date':'2026','doi':'10.1234/fixture','abstract_text':'Fixture abstract'}
+        adjacent={'before':'Prior paragraph.','selected_paragraph':'A selected reading passage.','after':'Following paragraph.'}
+        request=data['reading_request']; role=request['action']; answer='Exact contextual response.'; output=role+'-wire'
         if role=='translate':
             assert request=={'action':'translate','target_language':'zh-CN'}
+            assert list(data)==['document','context','selection','reading_request'] and data['document']==document
             assert 'scientific document translator' in instruction and 'Translate only the exact SELECTION' in instruction and 'LaTeX' in instruction
+            if data['selection']=='A selected reading passage.':
+                assert data['context']==dict(adjacent,section='Methods')
+            elif data['selection']=='Not part of the selected passage.':
+                assert data['context']=={'selected_paragraph':'Not part of the selected passage.','section':'Other section'}
+                assert wire.split(',"context":',1)[0]==(base/'translate-wire').read_text().split(',"context":',1)[0]
+                assert 'A selected reading passage.' not in wire and 'Exact contextual response.' not in wire and 'retained_dialogue' not in data
+                answer='Second translation only.';output='translate-second-wire'
+            else:raise ValueError('unexpected selection')
         else:
-            assert request=={'action':'discuss','question':'Explain the passage'}
+            assert data['document']==dict(document,section='Methods') and data['context']==adjacent
+            assert data['selection']=='A selected reading passage.' and request=={'action':'discuss','question':'Explain the passage'}
             assert 'scientific reading assistant' in instruction and 'insufficient or ambiguous' in instruction
-        (base/(role+'-wire')).write_text(wire)
-        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Exact contextual response.'}}}})
+        (base/output).write_text(wire)
+        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':answer}}}})
         result={'stopReason':'end_turn'}
     elif method=='session/close':result={}
     else:raise ValueError(method)
@@ -171,8 +183,17 @@ for line in sys.stdin:
         SELECTION.into(),vec![ReaderAssistantMessage{role:ReaderAssistantRole::User,text:"Legacy question".into(),created_at_ms:1},
         ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"Legacy answer".into(),created_at_ms:2}])?;
     lib.save_reader_assistant(&legacy_translation,None,&||true)?;lib.save_reader_assistant(&legacy_chat,None,&||true)?;
-    assert!(reader.cached_reader_translation(&legacy_translation.key)?.is_some());
-    let review=contextual()?;let key=review.cache_key("zh-CN")?.unwrap();assert_ne!(plain,key);assert_ne!(legacy_translation.key,key);
+    // The previously issued v2 translation also remains viewable but has a
+    // distinct ordered-context prompt policy, and cannot be a v3 cache hit.
+    let old_context=reader.reader_markdown_document_context(&legacy_chat.key,SELECTION)?;
+    let old_context_digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&serde_json::to_value(&old_context)?)?));
+    let v2_model_key=format!("{:x}",Sha256::digest(serde_json::to_vec(&("litshop-reader-translator-document-v2",&review.profile().id,review.profile().revision,
+        review.sha256(),review.auxiliary_fingerprint(),&review.profile().config_choices,"fixture-model",None::<Uuid>,Some(old_context_digest.as_str())))?));
+    let v2=ReaderAssistantRecord::new(ReaderAssistantKey::new(source.clone(),anchor.clone(),SELECTION,Some("zh-CN".into()),v2_model_key,translate)?,
+        SELECTION.into(),vec![ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:"Old v2 translation".into(),created_at_ms:1}])?;
+    lib.save_reader_assistant(&v2,None,&||true)?;
+    assert!(reader.cached_reader_translation(&legacy_translation.key)?.is_some()&&reader.cached_reader_translation(&v2.key)?.is_some());
+    let review=contextual()?;let key=review.cache_key("zh-CN")?.unwrap();assert_ne!(plain,key);assert_ne!(legacy_translation.key,key);assert_ne!(v2.key,key);
     assert!(runtime.cached_translation(&review,"zh-CN",&reader,&||true)?.is_none());
     let id=runtime.open(review,true,Arc::new(||true))?;wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
     let request=runtime.prepare_request(id,ReaderAction::Translate{target_language:"zh-CN".into()})?;
@@ -186,6 +207,27 @@ for line in sys.stdin:
     lib.save_reader_assistant(&record,None,&||true)?;
     assert!(runtime.cached_translation(&contextual()?,"zh-CN",&reader,&||true)?.is_some());
     assert!(runtime.cached_translation(&launch(translate)?,"zh-CN",&reader,&||true)?.is_none());
+    // A second actual one-shot provider session, different section and exact
+    // selection of the same original. Stable document/role bytes are equal.
+    let second_text="Not part of the selected passage.";
+    let (second_index,second_visible)=parsed.layout.blocks.iter().enumerate().map(|(i,b)|(i,b.runs.iter().map(|r|r.text.as_str()).collect::<String>()))
+        .find(|(_,v)|v==second_text).context("Second exact rendered selection unavailable")?;
+    let second_range=parsed.source_range(second_index).unwrap();
+    let second_anchor=ReaderAssistantAnchor::MarkdownRendered{block_ordinal:second_index as u64,source_start:second_range.start as u64,source_end:second_range.end as u64,
+        rendered_start:0,rendered_end:second_text.len() as u64,rendered_block_sha256:format!("{:x}",Sha256::digest(second_visible.as_bytes()))};
+    let second_launch=ReaderAssistantLaunch::prepare(&registry_path,&profile.id,source.clone(),second_anchor,second_text.into(),translate,Some("fixture-model"))?.with_verified_document_context(&reader,&guard)?;
+    let second_key=second_launch.cache_key("zh-CN")?.unwrap();assert_ne!(key.selection_sha256,second_key.selection_sha256);assert_ne!(key.model_key,second_key.model_key);
+    assert!(runtime.cached_translation(&second_launch,"zh-CN",&reader,&||true)?.is_none());
+    let second_id=runtime.open(second_launch,true,Arc::new(||true))?;assert_ne!(id,second_id);wait(&mut runtime,second_id,|p|p.phase==ReaderPhase::Ready)?;
+    let second_review=runtime.prepare_request(second_id,ReaderAction::Translate{target_language:"zh-CN".into()})?;
+    let second_wire=second_review.outgoing_prompt().to_owned();
+    assert_eq!(exact.split_once(r#","context":"#).unwrap().0,second_wire.split_once(r#","context":"#).unwrap().0);
+    assert!(!second_wire.contains(SELECTION)&&!second_wire.contains("Exact contextual response.")&&!second_wire.contains("retained_dialogue"));
+    let second_request=runtime.submit(second_review,true)?;let second_terminal=finish(&mut runtime,second_request)?;
+    assert_eq!(second_terminal.disposition,ReaderDisposition::Completed);assert_eq!(second_terminal.key,second_key);
+    assert_eq!(second_terminal.answer.as_deref(),Some("Second translation only."));
+    assert_eq!(fs::read_to_string(root.path().join("translate-second-wire"))?,second_wire);
+    reap(&mut runtime,second_id)?;
     let id=runtime.open(launch(chat)?.with_verified_document_context(&reader,&guard)?,true,Arc::new(||true))?;
     wait(&mut runtime,id,|p|p.phase==ReaderPhase::Ready)?;
     let review=runtime.prepare_request(id,ReaderAction::Chat{question:"Explain the passage".into()})?;
@@ -198,7 +240,7 @@ for line in sys.stdin:
     assert!(runtime.submit(pending,true).is_err());
     assert_eq!(fs::read_to_string(root.path().join("discuss-wire"))?,exact_chat);
     runtime.close(id)?;reap(&mut runtime,id)?;
-    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),2);
+    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),3);
     // Explicitly reopen legacy v1 dialogue while the new context includes a
     // local locator. The old selection-only role/key must remain usable and
     // must not collect/disclose the new context or resend on its own.
@@ -246,13 +288,13 @@ for line in sys.stdin:
     let terminal=finish(&mut runtime,turn)?;
     assert_ne!(terminal.disposition,ReaderDisposition::Completed);assert!(terminal.answer.is_none()&&!terminal.cache_reusable);
     runtime.close(id)?;reap(&mut runtime,id)?;
-    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),3,"no stale physical source context reached ACP");
+    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),4,"no stale physical source context reached ACP");
     fs::remove_file(&stored)?;fs::rename(&held,&stored)?;assert_eq!(fs::read(&stored)?,original_bytes);
     guard.replace_matcher(Arc::new(|_|false));
     lib.set_metadata(&unit,litshop_core::Metadata{abstract_text:Some("Updated source metadata".into()),..metadata.clone()})?;
     let changed=contextual()?;assert_ne!(changed.cache_key("zh-CN")?.unwrap(),key);
     assert!(runtime.cached_translation(&changed,"zh-CN",&reader,&||true)?.is_none());
-    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),3);
+    assert_eq!(fs::read_to_string(root.path().join("prompt-count"))?.lines().count(),4);
     // The additional context is checked as unescaped complete strings, not
     // only a JSON prefix. A live guard can withhold it before any launch.
     guard.replace_matcher(Arc::new(|b|b.windows(b"Updated source metadata".len()).any(|w|w==b"Updated source metadata")));
