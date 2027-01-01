@@ -352,7 +352,7 @@ class BrowserWorkbench{
   if(!this.libraryPage||!this.libraryView)return;
   if(this.locale!==locale){this.locale=locale;document.documentElement.lang=locale;this.renderNav();this.renderMenu()}
   if(this.resultRoot&&detail&&!detail.researchResult)throw Error('Selected result no longer sealed');
-  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:this.resultRoot&&!!this.libraryResults?.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{})};
+  const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:!!this.libraryPage.nextToken,canReviewMetadata:false,...(this.resultRoot?{resultListing:true}:{pageListing:true})};
   if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;this.rememberSelection();this.renderLibraryNavigation();
  }
  private rememberSidebarScroll(){
@@ -414,12 +414,21 @@ class BrowserWorkbench{
    root.setAttribute('aria-current',this.resultRoot?'page':'false');body.append(root);
    if(this.resultRoot&&this.libraryResults?.unverified){const count=el('small','browser-truncated',(this.locale==='en-US'?'Unverified candidates: ':'本页未核验成果：')+this.libraryResults.unverified);body.append(count)}
   }
-  if(!this.resultRoot&&this.libraryPage?.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';body.append(note)}
   this.syncSidebarSectionSplit();this.restoreSidebarScroll();
  }
  private async openResultRoot(){
   if(this.mode!=='library'||!this.caps?.sealedResearchResultList)return;
   await this.work((signal,c)=>this.loadResultPage(undefined,signal,c));
+ }
+ private async loadOrdinaryPage(token:string,signal:AbortSignal,c:AbortController){
+  // Retire old DOM selection before the current-page authority changes.
+  this.libraryPage=undefined;this.librarySnapshot=undefined;
+  const focused=this.content.contains(document.activeElement);
+  this.libraryView?.applyHostMessage({version:1,type:'library.clear'});
+  const page=await this.backend.library(signal,token);if(!this.current(c))return;
+  this.libraryPage=page;this.publishLibrary();
+  if(page.items[0])await this.fetchLibraryItem(page.items[0],signal,c);
+  if(this.current(c)&&focused&&document.activeElement===document.body)this.content.querySelector<HTMLButtonElement>('button.lit-row')?.focus();
  }
  private async loadResultPage(token:string|undefined,signal:AbortSignal,c:AbortController,restoreId?:string){
   this.resultRoot=true;this.libraryResults=undefined;this.libraryPage=undefined;this.librarySnapshot=undefined;this.libraryView?.applyHostMessage({version:1,type:'library.clear'});this.renderLibraryNavigation();
@@ -437,7 +446,7 @@ class BrowserWorkbench{
  private onLibraryIntent(intent:LibraryIntent){
   const state=this.librarySnapshot;if(this.mode!=='library'||!state)return;
   const command=matchLibraryIntent(state,intent);
-  if(command?.kind==='load_more'){const token=this.resultRoot&&this.libraryResults?.nextToken;if(token)void this.work((signal,c)=>this.loadResultPage(token,signal,c));return;}
+  if(command?.kind==='load_more'){const token=this.libraryPage?.nextToken;if(token)void this.work((signal,c)=>this.resultRoot?this.loadResultPage(token,signal,c):this.loadOrdinaryPage(token,signal,c));return;}
   if(command?.kind!=='select_item')return;
   const item=state.items.find(x=>x.id===command.itemId&&x.revision===command.expectedRevision);if(item)void this.work((signal,c)=>this.fetchLibraryItem(item,signal,c));
  }
