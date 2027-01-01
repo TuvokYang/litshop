@@ -11602,5 +11602,11 @@
   "reader.compare.open": {"compact": "Read side by side", "full": "Read side by side"},
   "reader.compare.close": {"compact": "Close comparison", "full": "Close comparison"},
   "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"},
-  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"}
+  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"},
+  "agent.composer.capabilities": {"full":"Conversation capabilities","compact":"Capabilities"},
+  "agent.composer.capabilities-frozen": {"full":"Reviewed at launch · Read-only · Calls still require authorization","compact":"Launch snapshot"},
+  "agent.composer.capabilities-unavailable": {"full":"No reviewed directory available for this context","compact":"Unavailable"},
+  "agent.composer.capabilities-empty": {"full":"No capabilities of this type selected","compact":"None selected"},
+  "agent.composer.capabilities-loaded": {"full":"Loaded","compact":"Loaded"},
+  "agent.composer.capabilities-selected": {"full":"Selected","compact":"Selected"}
 }
