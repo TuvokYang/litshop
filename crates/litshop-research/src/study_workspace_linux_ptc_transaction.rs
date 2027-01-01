@@ -284,7 +284,12 @@ impl HeldOuterArchive{
         let packages=archive_packages(&parent,current)?;
         let result=Self{parent,stamp,packages};result.revalidate(current)?;Ok(result)
     }
-    pub(crate) fn parent_stamp(&self)->&str{&self.stamp}
+    /// Device-local identity only. The portable section must never serialize
+    /// any physical IDs or reuse this observation as source authority.
+    pub(crate) fn identity_stamp(&self)->Result<String>{
+        Ok(hash(&serde_json::to_vec(&(&self.stamp,self.packages.iter().map(|p|
+            (&p.tool,p.package_id,p.manifest_id,p.entry_id)).collect::<Vec<_>>()))?))
+    }
     pub(crate) fn packages(&self)->&[RawOuterPackage]{&self.packages}
     pub(crate) fn revalidate(&self,current:&dyn Fn()->bool)->Result<()>{
         ensure!(self.parent.stamp()?==self.stamp&&archive_packages(&self.parent,current)?==self.packages&&current(),
