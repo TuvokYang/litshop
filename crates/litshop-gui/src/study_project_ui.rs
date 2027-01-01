@@ -202,6 +202,10 @@ impl ProjectUi {
         let (root,snapshot)=self.current_for_grant()?;
         Some(project_review::ProjectBinding::from_snapshot(root,snapshot))
     }
+    pub(super) fn current_workspace_path(&self) -> Option<&Path> {
+        self.current_for_grant()?;
+        Some(self.current.as_ref()?.workspace.as_path())
+    }
     pub(super) fn observe_environment(&self,env:&litshop_research::environment_sources::HostEnvironment){
         if !env.wants_peers()||self.busy()||self.form.is_some(){return;}
         if let Some(p)=&self.current{if let Some(d)=&p.dashboard{
@@ -1454,8 +1458,6 @@ impl AgentWindow {
         let can_link = enabled && (1..=SELECTED_LIMIT).contains(&selected_count);
         let root = project.root.clone();
         let generation = snapshot.generation;
-        let workspace = super::agent_review_view::path_review_text(&project.workspace.to_string_lossy());
-        let workspace_tip: SharedString = workspace.clone().into();
         let total = snapshot.references.len();
         let pages = total.div_ceil(REFERENCES_PAGE).max(1);
         let page = state.reference_page.min(pages - 1);
@@ -1520,6 +1522,7 @@ impl AgentWindow {
                             )
                             .child({
                                 let owner=cx.weak_entity();
+                                let sync_root=project.root.clone();
                                 Button::new("study-extension-menu").ghost().small().w(px(34.)).h(px(34.)).disabled(!enabled)
                                     .child(ds::icon("list",ds::MUTED,17.)).tooltip(i18n::compact("study.extensions"))
                                     .dropdown_menu(move|menu,_,_|{
@@ -1528,7 +1531,16 @@ impl AgentWindow {
                                             let _=ext.update(cx,|this,cx|{let r=this.open_study_extensions(w,cx);this.report(r,cx);});
                                         })).item(PopupMenuItem::new(i18n::text("ptc.title")).on_click(move|_,w,cx|{
                                             let _=ptc.update(cx,|this,cx|{let r=this.open_ptc_tools(w,cx);this.report(r,cx);});
-                                        }))
+                                        })).item({
+                                            let sync=owner.clone();let root=sync_root.clone();
+                                            PopupMenuItem::new(i18n::text("workspace.sync.title")).on_click(move|_,w,cx|{
+                                                let _=sync.update(cx,|this,cx|{
+                                                    if this.project_ui.current_binding().is_some_and(|b|b.root==root&&b.generation==generation){
+                                                        let r=this.open_workspace_sync(w,cx);this.report(r,cx);
+                                                    }
+                                                });
+                                            })
+                                        })
                                     })
                             })
                             .child({let root=project.root.clone();let id=snapshot.id.clone();
@@ -1549,51 +1561,6 @@ impl AgentWindow {
                                 ),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(ds::icon("folder", ds::MUTED, 15.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(ds::MUTED))
-                                    .flex_shrink_0()
-                                    .child(i18n::text("study.workspace")),
-                            )
-                            .child(
-                                div()
-                                    .id("study-workspace-path")
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(ds::MUTED))
-                                    .child(workspace)
-                                    .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(workspace_tip.clone())
-                                            .build(window, cx)
-                                    }),
-                            )
-                            .child(compact(enabled,"study-workspace-sync","sync","workspace.sync.title")
-                                .when(enabled,|el|el.on_click(cx.listener(|this,_,window,cx|{
-                                    let result=this.open_workspace_sync(window,cx);this.report(result,cx);
-                                }))))
-                            .child(
-                                compact(true, "study-copy-workspace", "copy", "study.copy")
-                                    .on_click(cx.listener({
-                                        let workspace =
-                                            crate::path_display::visible_path(&project.workspace);
-                                        move |_, _, _, cx| {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                workspace.clone(),
-                                            ))
-                                        }
-                                    })),
-                            ),
-                    ),
             )
             .child(
                 div()
