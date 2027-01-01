@@ -12,14 +12,14 @@ fn option_icon(category:Option<&str>)->&'static str{
         Some("thought_level")=>"research",
         Some("model_config")=>"filter",
         Some("mode")=>"layout",
-        Some("context_size"|"_context_size"|"context_window"|"_context_window"|"max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit")=>"document",
+        Some("context_size"|"_context_size"|"context_window"|"_context_window"|"max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit"|"output_limit"|"_output_limit")=>"document",
         Some("speed"|"_speed")=>"clock",
         _=>"settings",
     }
 }
 fn option_priority(category:Option<&str>)->u8{
     match category{Some("model")=>0,Some("thought_level")=>1,Some("model_config")=>2,
-        Some("context_size"|"_context_size"|"context_window"|"_context_window"|"max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit")=>3,
+        Some("context_size"|"_context_size"|"context_window"|"_context_window"|"max_output"|"_max_output"|"max_output_tokens"|"_max_output_tokens"|"output_token_limit"|"_output_token_limit"|"output_limit"|"_output_limit")=>3,
         Some("speed"|"_speed")=>4,Some("mode")=>5,_=>6}
 }
 pub(super) fn capacity_choice_key(option:&AgentOptionView)->Option<&'static str>{
