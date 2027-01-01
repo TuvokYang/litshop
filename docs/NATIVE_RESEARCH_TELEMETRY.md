@@ -17,3 +17,15 @@ cargo test --locked --offline -p litshop-research actual_native_coordinator_comp
 ```
 
 It sends actual initialize/new and provider updates (wrong remote session usage, negotiated model/reasoning/capacity, context breakdown, quota/remaining, actual per-call token usage), runs first exact owner turn and verify actual completed TPS, changes model via test-only existing reviewed setter, asserts pending/old data hidden, named fresh report and one cache advisory, real next prompt/current TPS, close/retire hidden. Root must use isolated HOME etc and separately compile/test native GUI; this does not prove provider commercial compatibility or Windows visual acceptance.
+
+## Phase 2 — explicitly opened historical manual task
+
+A manual task has its own `TaskManualRuntime.sessions` and exact reviewed fresh actor. The display shape is reused, not the Coordinator session. The `Actor` retains the approved launch profile and exact binding solely for observer validation, alongside its existing profile/use and chat presence leases. The projection requires the exact persisted manual chat/project/source generation and terminal task revision, unfailed/unclosing present worker, exact local ID/epoch/launch binding, current saved profile and existing authority; rechecks same actual runtime/config revision and authority after the display reducer. No manual model setting or quota query is enabled. Retired/replaced/revoked/unknown actor returns none, not old archived telemetry. Existing manual nonce, prompt, close, reclaim, source and archive logic are unchanged. Same 780px UI slots, only exact currently selected Manual view may fill them; idle telemetry notifications cause repaint independently of archived message revisions.
+
+Extended existing isolated fixture (the wrapper itself creates a disposable HOME/XDG/TMPDIR and actual stdio peer, no credentials):
+
+```text
+cargo test --locked --offline -p litshop-research actual_terminal_task_manual_session_then_reopen_without_dag_mutation -- --nocapture --test-threads=1
+```
+
+Real manual initialize/new, wrong remote session, separate actual model/effort/tier/context/categories/quota/balance, actual completed token_usage receipt TPS, test-only config update pending and obsolete data removed, new observed values, close/reap none, reopen same chat new epoch no old model/TPS, invalidated source none, and simultaneous actual Coordinator and manual sessions with different observations. Prior stale nonce, no replay, immutable task history, owner reclaim and archive assertions remain. Rust and fixture syntax source checks are not actual provider execution; root owns actual locked builds.

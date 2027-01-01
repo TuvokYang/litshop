@@ -430,6 +430,7 @@ impl SchedulerUi{
         let main_selected=self.native_owner.main_selected;
         let before=self.native_owner.main_stamp();
         let telemetry_before=self.native_owner.main.as_ref().and_then(|v|v.telemetry.clone());
+        let manual_telemetry_before=self.native_owner.manual.as_ref().and_then(|v|v.telemetry.clone());
         let manual_before=self.native_owner.manual.as_ref().map(|v|(v.epoch.clone(),v.header.chat.revision,v.active_turn,v.phase,v.archive_failed,v.worker_reaped,v.connection_failure));
         let mut changed=false;
         // Read only the actual live native resident view; durable delegation
@@ -482,6 +483,7 @@ impl SchedulerUi{
         // Idle usage/config updates on the same admitted actor must repaint,
         // independently of the exact one-use action/progress stamp.
         changed|=telemetry_before.as_ref()!=self.native_owner.main.as_ref().and_then(|v|v.telemetry.as_ref());
+        changed|=manual_telemetry_before.as_ref()!=self.native_owner.manual.as_ref().and_then(|v|v.telemetry.as_ref());
         if let Some(v)=self.native_owner.main.as_ref(){self.native_owner.progress=Some(v.progress.clone());}
         let manual_now=self.native_owner.manual.as_ref().map(|v|(v.epoch.clone(),v.header.chat.revision,v.active_turn,v.phase,v.archive_failed,v.worker_reaped,v.connection_failure));
         if manual_before!=manual_now{
@@ -716,6 +718,16 @@ impl AgentWindow{
         let telemetry=if main&&present{
             NativeControlStamp::current(state,true).and_then(|stamp|ui.main.as_ref().filter(|view|
                 stamp.epoch==view.epoch&&view.progress.project_id==selection.project&&matches!(stamp.phase,SessionPhase::Ready|SessionPhase::Running)))
+                .and_then(|view|view.telemetry.as_ref().map(|t|(t,view.epoch.as_str())))
+        }else if !main&&present{
+            // The manually opened terminal-task conversation has its own
+            // actor and reviewed lease. It must never display main/history
+            // observations from a different task or the original attempt.
+            NativeControlStamp::current(state,false).and_then(|stamp|ui.manual.as_ref().filter(|view|
+                stamp.epoch==view.epoch&&view.header.source.project_id==selection.project
+                    &&view.header.source.project_generation==selection.generation
+                    &&selection.task.as_ref().is_some_and(|(id,rev)|id==&view.header.source.task_id&&*rev==view.header.source.task_revision)
+                    &&!view.archive_failed&&!view.worker_reaped&&matches!(stamp.phase,SessionPhase::Ready|SessionPhase::Running)))
                 .and_then(|view|view.telemetry.as_ref().map(|t|(t,view.epoch.as_str())))
         }else{None};
         let frame=session_controls::canonical_composer_frame(cx).max_w(px(CHAT_COLUMN_WIDTH))

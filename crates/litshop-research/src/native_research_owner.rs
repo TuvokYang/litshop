@@ -18,7 +18,9 @@ impl NativeMainLaunchReview{
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 struct MainFence{epoch:String,revision:u64,phase:SessionPhase,active_turn:Option<u64>,completed_turn:Option<u64>,owner_closing:bool,fresh_turn_ready:bool}
-/// Owner-only display snapshot from the exact admitted Coordinator.
+/// Owner-only display shape shared by native Coordinator and explicitly
+/// opened manual-task actors. The caller proves the exact held actor and
+/// scope BEFORE using the reducer; no shared session or launch authority.
 /// No profile IDs, remote/session credentials, raw option values, mutation
 /// controls, cost estimates, or reference-catalog capacity inference.
 #[derive(Clone,Debug,PartialEq)]
