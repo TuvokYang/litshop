@@ -763,7 +763,7 @@ impl AgentWindow{
                 defaults=defaults.child(div().flex().flex_col().min_w_0().gap_1().px_3().py_2().border_b_1().border_color(rgb(0xEEEEF0))
                     .child(div().flex().items_center().gap_1().flex_wrap()
                         .child(div().text_sm().child(approval_visible(&option.label)))
-                        .children(super::session_controls::capacity_choice_key(option).map(|key|muted(i18n::compact(key)))))
+                        .children(super::session_controls::capacity_choice_key(option).map(|key|muted(i18n::text(key)))))
                     .child(div().flex().flex_wrap().items_center().gap_1().child(muted(format!("{}: {}",i18n::compact("agent.settings.current"),current)))
                         .children((advertised.is_some()&&option.legacy.is_none()).then_some(menu))));
             }

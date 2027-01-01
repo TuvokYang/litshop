@@ -7211,7 +7211,8 @@
     "compact": "Quota",
     "full": "Quota reported by Agent"
   },
-  "agent.live.cache-reuse-warning": {"compact":"Cache may not reuse","full":"Model or settings changed. The provider may not reuse its prior prompt cache. Sending is still available; this advisory clears after the next turn actually begins."},
+  "agent.live.cache-reuse-warning-label": {"compact":"Cache","full":"Cache may not be reused"},
+  "agent.live.cache-reuse-warning": {"compact":"Cache","full":"Model or settings changed. The provider may not reuse its prior prompt cache. Sending is still available; this advisory clears after the next turn actually begins."},
   "agent.live.unreported": {
     "compact": "Unknown",
     "full": "Not provided"
@@ -8181,19 +8182,19 @@
     "full": "Needs revalidation"
   },
   "agent.settings.acp-context-choice": {
-    "compact": "ACP context choice",
+    "compact": "Context",
     "full": "Actual ACP provider context selection"
   },
   "agent.settings.acp-output-choice": {
-    "compact": "ACP output choice",
+    "compact": "Output",
     "full": "Actual ACP provider maximum output selection"
   },
   "agent.settings.acp-choice-unavailable": {
-    "compact": "No editable choice",
+    "compact": "Unavailable",
     "full": "The current ACP provider did not advertise a supported editable choice."
   },
   "agent.settings.acp-capacity-note": {
-    "compact": "Choice is not capacity",
+    "compact": "Tiers",
     "full": "Only actual current ACP advertised choices can be selected. These choices are distinct from reported model capacity, catalog references and the Litshop host budget."
   },
   "agent.settings.options-none": {

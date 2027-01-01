@@ -231,6 +231,23 @@ pub fn startup(args:impl IntoIterator<Item=OsString>)->Option<PathBuf>{
 mod tests{
     use super::*;
     #[test]
+    fn actual_model_capacity_labels_keep_compact_contract_and_full_provenance(){
+        for key in [
+            "agent.settings.acp-context-choice","agent.settings.acp-output-choice",
+            "agent.settings.acp-choice-unavailable","agent.settings.acp-capacity-note",
+            "agent.live.cache-reuse-warning","agent.live.cache-reuse-warning-label",
+        ]{
+            for locale in [Locale::ZhCn,Locale::EnUs]{
+                let compact=lookup(key,"compact",locale).expect("localized compact label");
+                let full=lookup(key,"full",locale).expect("localized full label");
+                assert!(match locale{Locale::ZhCn=>compact.chars().count()==2,Locale::EnUs=>compact.split_whitespace().count()==1},"{key}");
+                assert!(!full.trim().is_empty(),"{key}");
+                if key.starts_with("agent.settings.acp-"){assert!(full.contains("ACP"),"{key}");}
+            }
+        }
+        assert_eq!(lookup("agent.live.cache-reuse-warning-label","full",Locale::ZhCn),Some("缓存可能不复用"));
+    }
+    #[test]
     fn resources_exact_key_parity_and_compact_labels(){
         let zh=resources(Locale::ZhCn).as_object().unwrap();let en=resources(Locale::EnUs).as_object().unwrap();
         assert_eq!(zh.keys().collect::<Vec<_>>(),en.keys().collect::<Vec<_>>());
