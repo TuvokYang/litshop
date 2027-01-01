@@ -45,12 +45,15 @@ impl NativeWebviewOwnerIntent{
         let has_text=raw.as_object().is_some_and(|v|v.contains_key("text"));
         anyhow::ensure!(value.valid()&&has_text==(value.operation==NativeWebviewOwnerOperation::Send),"Invalid owner action");Ok(value)
     }
-    /// The physical task transport only exposes existing live conversation
-    /// input/stop/close. Launch, scheduled-task cancel and review remain in
-    /// the real native owner path until separately wired and accepted.
+    /// Strict live conversation controls (excluding the separately closed
+    /// native Connect review entry). Launch approval and scheduled-task
+    /// review/cancel never become a physical transport authority.
     pub(crate) fn live_prompt_control(&self)->bool{
         matches!(self.operation,NativeWebviewOwnerOperation::Send|NativeWebviewOwnerOperation::Stop|NativeWebviewOwnerOperation::Close)
     }
+    /// Closed physical review entry, still native launch-review only. No
+    /// approval, task launch/cancel, provider or profile fields are accepted.
+    pub(crate) fn live_or_connect_review(&self)->bool{self.live_prompt_control()||self.operation==NativeWebviewOwnerOperation::Connect}
     fn valid(&self)->bool{
         self.version==1&&self.kind=="nativeOwner.intent"&&self.revision>0&&self.revision<=MAX_REVISION&&match self.operation{
             NativeWebviewOwnerOperation::Send=>self.text.as_ref().is_some_and(|v|valid_text(v)),
@@ -87,6 +90,10 @@ pub(crate) struct NativeWebviewOwnerProjection{
 impl NativeWebviewOwnerProjection{
     pub(crate) fn live_prompt_only(mut self)->Self{
         self.rights.can_connect=false;self.rights.can_review_task=false;self.rights.can_cancel_task=false;self
+    }
+    pub(crate) fn live_with_connect_review(mut self)->Self{
+        if !matches!(self.kind,NativeWebviewOwnerKind::Coordinator|NativeWebviewOwnerKind::Manual){self.rights.can_connect=false;}
+        self.rights.can_review_task=false;self.rights.can_cancel_task=false;self
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
@@ -158,20 +165,27 @@ impl<S:Clone+PartialEq> OnceView<S>{
     fn retire(&mut self){self.retired=true;self.hide();self.consumed=None;}
 }
 fn retire_navigation(slot:&mut Option<Rc<Cell<bool>>>){if let Some(ticket)=slot.take(){ticket.set(false);}}
+// Actual NativeLaunchDialog's exact owner-close callback sets this token.
+// No renderer "review ended" field, no inferred review or timeout rearm.
+struct ConnectReviewSettlement{selected:NativeWebviewOwnerSelection,closed:Rc<Cell<bool>>}
+fn take_closed_connect_review(slot:&mut Option<ConnectReviewSettlement>,selected:&NativeWebviewOwnerSelection)->bool{
+    if !slot.as_ref().is_some_and(|review|review.closed.get()){return false}
+    slot.take().is_some_and(|review|review.selected==*selected)
+}
 /// Owner identity and the exact GPUI window are native-held; the Rc marker
 /// prevents moving this admission gate onto the background read/RPC worker.
 pub(crate) struct NativeWebviewOwnerActions{
-    owner:Uuid,window_id:u64,views:OnceView<Observed>,navigation:Option<Rc<Cell<bool>>>,_sta:PhantomData<Rc<()>>,
+    owner:Uuid,window_id:u64,views:OnceView<Observed>,navigation:Option<Rc<Cell<bool>>>,connect_review:Option<ConnectReviewSettlement>,_sta:PhantomData<Rc<()>>,
 }
 impl NativeWebviewOwnerActions{
     pub(crate) fn new(owner:Uuid,window:&Window)->Self{
-        Self{owner,window_id:window.window_handle().window_id().as_u64(),views:Default::default(),navigation:None,_sta:PhantomData}
+        Self{owner,window_id:window.window_handle().window_id().as_u64(),views:Default::default(),navigation:None,connect_review:None,_sta:PhantomData}
     }
     fn current_owner(&self,owner:Uuid,window:&Window)->bool{
         !self.views.retired&&!owner.is_nil()&&owner==self.owner&&window.window_handle().window_id().as_u64()==self.window_id
     }
     fn cancel_navigation(&mut self){retire_navigation(&mut self.navigation);}
-    pub(crate) fn retire(&mut self){self.cancel_navigation();self.views.retire();}
+    pub(crate) fn retire(&mut self){self.cancel_navigation();self.connect_review=None;self.views.retire();}
     pub(crate) fn hide_observation(&mut self){self.views.hide();}
     /// Native UI-owned selection only, never a renderer action payload.
     /// The monotonic route predicate must become permanently false when the
@@ -193,13 +207,17 @@ impl NativeWebviewOwnerActions{
     pub(crate) fn invalidate(&mut self,owner:Uuid,window:&Window){
         // Only trusted physical UI navigation calls this, not a web action
         // or routine telemetry poll. A new revision always advances.
-        if self.current_owner(owner,window){self.cancel_navigation();self.views.rearm()}
+        if self.current_owner(owner,window){self.cancel_navigation();self.connect_review=None;self.views.rearm()}
     }
     pub(crate) fn issue(&mut self,owner:Uuid,current:&dyn Fn()->bool,selected:&NativeWebviewOwnerSelection,agent:&AgentWindow,window:&Window,cx:&App)->Option<NativeWebviewOwnerProjection>{
         if !self.current_owner(owner,window){return None}
         if !current(){self.views.hide();return None}
         let Some(observed)=observe(agent,selected,cx)else{self.views.hide();return None};
         if !current(){self.views.hide();return None}
+        // Only the actual exact native review child closed callback can
+        // rearm identical consumed Connect. A fresh verified current owner
+        // observation is still mandatory, and the revision advances.
+        if take_closed_connect_review(&mut self.connect_review,selected){self.views.rearm();}
         let revision=self.views.issue(observed.clone())?;
         Some(NativeWebviewOwnerProjection{revision,kind:observed.kind,rights:observed.rights})
     }
@@ -218,10 +236,19 @@ impl NativeWebviewOwnerActions{
         anyhow::ensure!(current(),"Native WebView owner retired");
         let held=self.views.claim(intent.revision,&observed).context("Native owner view changed or was already consumed")?;
         anyhow::ensure!(current(),"Native WebView owner retired before admission");
-        let outcome=match perform(agent,held,intent.operation,intent.text,window,cx){
+        let connect_closed=(intent.operation==NativeWebviewOwnerOperation::Connect).then(||Rc::new(Cell::new(false)));
+        let connect_selected=connect_closed.as_ref().map(|_|held.selected.clone());
+        let outcome=match perform(agent,held,intent.operation,intent.text,connect_closed.clone(),window,cx){
             Ok(result)=>result,
             Err(e)=>{agent.report(Err(e),cx);NativeWebviewActionOutcome::Unknown}
         };
+        if outcome==NativeWebviewActionOutcome::ReviewOpened{
+            if let (Some(selected),Some(closed))=(connect_selected,connect_closed){
+                self.connect_review=Some(ConnectReviewSettlement{selected,closed});
+            }
+        }
+        // Physical conceal revokes the old wire reply. Internal close token
+        // records actual opened child only; it does not claim approval/start.
         cx.notify();Ok(NativeWebviewActionReceipt{revision:intent.revision,outcome:if current(){outcome}else{NativeWebviewActionOutcome::Unknown}})
     }
 }
@@ -348,13 +375,13 @@ fn input_for(agent:&AgentWindow,actor:&Actor)->Option<Entity<InputState>>{
         Actor::Task(_)=>None,
     }
 }
-fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOperation,text:Option<String>,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionOutcome>{
+fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOperation,text:Option<String>,connect_closed:Option<Rc<Cell<bool>>>,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionOutcome>{
     use NativeWebviewOwnerOperation as Op;use NativeWebviewActionOutcome as Outcome;
     match (&held.actor,operation){
         (Actor::Research{stamp,control:None},Op::Connect)=>{
             // Existing reviewed native launcher, including exact role,
             // profile, negotiated transport, prompt and actual owner modal.
-            agent.open_native_launch(stamp,window,cx)?;Ok(Outcome::ReviewOpened)
+            agent.open_native_launch_with_closed(stamp,window,cx,Some(connect_closed.context("Native connect review receipt missing")?))?;Ok(Outcome::ReviewOpened)
         }
         (Actor::Research{control:Some(stamp),..},Op::Send)=>{
             let input=input_for(agent,&held.actor).context("Owner composer unavailable")?;let text=text.context("Owner input missing")?;
@@ -449,6 +476,24 @@ mod tests{
         assert_eq!(projected.rights,Rights{can_send:true,can_stop:true,can_close:true,..Default::default()});
         assert!(pending.permits(NativeWebviewOwnerOperation::ReviewTask)&&!pending.permits(NativeWebviewOwnerOperation::Send));
         assert!(running.permits(NativeWebviewOwnerOperation::CancelTask)&&!running.permits(NativeWebviewOwnerOperation::Send)&&!running.permits(NativeWebviewOwnerOperation::Stop));
+    }
+    #[test]
+    fn connection_review_entry_and_actual_close_rearm_only_same_selection(){
+        let connect=NativeWebviewOwnerIntent::decode(br#"{"version":1,"type":"nativeOwner.intent","revision":2,"operation":"connect"}"#).unwrap();
+        assert!(connect.live_or_connect_review()&&!connect.live_prompt_control());
+        assert!(NativeWebviewOwnerIntent::decode(br#"{"version":1,"type":"nativeOwner.intent","revision":2,"operation":"connect","text":"approve"}"#).is_err());
+        let cancel=NativeWebviewOwnerIntent::decode(br#"{"version":1,"type":"nativeOwner.intent","revision":2,"operation":"cancel_task"}"#).unwrap();
+        assert!(!cancel.live_or_connect_review());
+        let rights=Rights{can_connect:true,can_review_task:true,can_cancel_task:true,..Default::default()};
+        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Coordinator,rights}.live_with_connect_review().rights.can_connect);
+        assert!(!NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Independent,rights}.live_with_connect_review().rights.can_connect);
+        let first=NativeWebviewOwnerSelection::Coordinator{root:"p".into(),project_id:"p".into(),generation:1,conversation_id:Some("one".into()),main_revision:Some(1)};
+        let other=NativeWebviewOwnerSelection::Coordinator{root:"p".into(),project_id:"p".into(),generation:1,conversation_id:Some("two".into()),main_revision:Some(1)};
+        let closed=Rc::new(Cell::new(false));let mut slot=Some(ConnectReviewSettlement{selected:first.clone(),closed:closed.clone()});
+        assert!(!take_closed_connect_review(&mut slot,&first));assert!(slot.is_some());
+        closed.set(true);assert!(!take_closed_connect_review(&mut slot,&other));assert!(slot.is_none());
+        let closed=Rc::new(Cell::new(true));let mut slot=Some(ConnectReviewSettlement{selected:first.clone(),closed});
+        assert!(take_closed_connect_review(&mut slot,&first));assert!(!take_closed_connect_review(&mut slot,&first));
     }
     #[test]
     fn exact_once_view_retired_actor_invalidation_and_no_replay(){

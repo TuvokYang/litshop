@@ -122,9 +122,9 @@ pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,TaskProjection)>{
  let value:Value=serde_json::from_slice(bytes).ok()?;let object=value.as_object()?;
  if object.len()!=4||object.get("version")?.as_u64()!=Some(1)||object.get("type")?.as_str()!=Some("nativeOwner.snapshot"){return None}
  let selection=parse_task_selection(&serde_json::to_vec(object.get("selection")?).ok()?)?;
- let p=object.get("projection")?.as_object()?;if p.len()!=8||p.get("canConnect")?.as_bool()?||p.get("canReviewTask")?.as_bool()?||p.get("canCancelTask")?.as_bool()?{return None}
+ let p=object.get("projection")?.as_object()?;if p.len()!=8||p.get("canReviewTask")?.as_bool()?||p.get("canCancelTask")?.as_bool()?{return None}
  let projection=TaskProjection::checked(p.get("revision")?.as_u64()?,selection,p.get("kind")?.as_str()?.into(),
-   p.get("canSend")?.as_bool()?,p.get("canStop")?.as_bool()?,p.get("canClose")?.as_bool()?)?;
+   p.get("canConnect")?.as_bool()?,p.get("canSend")?.as_bool()?,p.get("canStop")?.as_bool()?,p.get("canClose")?.as_bool()?)?;
  Some((value,projection))
 }
 pub(super) fn checked_receipt(job:&TaskJob,bytes:&[u8])->Option<Value>{
@@ -134,7 +134,7 @@ pub(super) fn checked_receipt(job:&TaskJob,bytes:&[u8])->Option<Value>{
  let v:Value=serde_json::from_slice(bytes).ok()?;let fields=v.as_object()?;
  if fields.len()!=2||fields.get("revision")?.as_u64()!=Some(*revision){return None}
  let outcome=fields.get("outcome")?.as_str()?;
- if outcome!="unknown"&&outcome!=match operation{NativeTaskOperation::Send=>"prompt_admitted",NativeTaskOperation::Stop|NativeTaskOperation::Close=>"requested"}{return None}
+ if outcome!="unknown"&&outcome!=match operation{NativeTaskOperation::Connect=>"review_opened",NativeTaskOperation::Send=>"prompt_admitted",NativeTaskOperation::Stop|NativeTaskOperation::Close=>"requested"}{return None}
  Some(v)
 }
 pub(super) fn post(view:&WebView,value:Value)->Result<bool>{

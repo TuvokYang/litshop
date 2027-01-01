@@ -15,7 +15,7 @@ pub enum NativeTaskSelection{
  Independent{chat_id:String,catalog_revision:String},
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum NativeTaskOperation{Send,Stop,Close}
+pub enum NativeTaskOperation{Connect,Send,Stop,Close}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum NativeTaskRequest{Select{request_id:u64,selection:NativeTaskSelection,offer_id:String},Intent{request_id:u64,revision:u64,operation:NativeTaskOperation}}
 impl NativeTaskRequest{pub fn request_id(&self)->u64{match self{Self::Select{request_id,..}|Self::Intent{request_id,..}=>*request_id}}}
@@ -107,6 +107,7 @@ pub fn parse_native_task_request(bytes:&[u8])->Option<(NativeTaskRequest,&[u8])>
    let revision=uint(&request,"revision")?;
    let operation=match simple(&request,"operation")?{
     "send" if request.len()==5&&matches!(get(&request,"text"),Some(Token::String(_)))=>NativeTaskOperation::Send,
+    "connect" if request.len()==4=>NativeTaskOperation::Connect,
     "stop" if request.len()==4=>NativeTaskOperation::Stop,"close" if request.len()==4=>NativeTaskOperation::Close,
     _=>return None,
    };
@@ -115,14 +116,15 @@ pub fn parse_native_task_request(bytes:&[u8])->Option<(NativeTaskRequest,&[u8])>
  };Some((result,payload))
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub(crate) struct TaskProjection{pub(crate) revision:u64,pub(crate) selection:NativeTaskSelection,pub(crate) kind:String,pub(crate) send:bool,pub(crate) stop:bool,pub(crate) close:bool}
+pub(crate) struct TaskProjection{pub(crate) revision:u64,pub(crate) selection:NativeTaskSelection,pub(crate) kind:String,pub(crate) connect:bool,pub(crate) send:bool,pub(crate) stop:bool,pub(crate) close:bool}
 impl TaskProjection{
- pub(crate) fn checked(revision:u64,selection:NativeTaskSelection,kind:String,send:bool,stop:bool,close:bool)->Option<Self>{
+ pub(crate) fn checked(revision:u64,selection:NativeTaskSelection,kind:String,connect:bool,send:bool,stop:bool,close:bool)->Option<Self>{
   let kind_ok=match &selection{NativeTaskSelection::Coordinator{..}=>kind=="coordinator",NativeTaskSelection::Independent{..}=>kind=="independent",
     NativeTaskSelection::Task{..}=>matches!(kind.as_str(),"manual"|"pending_task"|"running_task")};
-  if !safe(revision)||!kind_ok||matches!(kind.as_str(),"pending_task"|"running_task")&&(send||stop||close){return None}Some(Self{revision,selection,kind,send,stop,close})
+  if !safe(revision)||!kind_ok||matches!(kind.as_str(),"pending_task"|"running_task")&&(connect||send||stop||close)
+   ||connect&&(!matches!(kind.as_str(),"coordinator"|"manual")||send||stop||close){return None}Some(Self{revision,selection,kind,connect,send,stop,close})
  }
- fn permits(&self,revision:u64,operation:NativeTaskOperation)->bool{self.revision==revision&&match operation{NativeTaskOperation::Send=>self.send,NativeTaskOperation::Stop=>self.stop,NativeTaskOperation::Close=>self.close}}
+ fn permits(&self,revision:u64,operation:NativeTaskOperation)->bool{self.revision==revision&&match operation{NativeTaskOperation::Connect=>self.connect,NativeTaskOperation::Send=>self.send,NativeTaskOperation::Stop=>self.stop,NativeTaskOperation::Close=>self.close}}
 }
 #[derive(Default)]
 pub(crate) struct TaskProjectionGate{
@@ -184,19 +186,33 @@ impl TaskProjectionGate{
   assert!(matches!(req,NativeTaskRequest::Intent{operation:NativeTaskOperation::Send,..}));assert!(std::str::from_utf8(payload).unwrap().contains("\\uD83D\\uDE00"));
  }
  #[test]fn rejects_unreviewed_operations_and_extra_duplicate_fields(){
-  let s=action(1,1);for bad in [s.replace("stop","connect"),s.replace("stop","review_task"),s.replace("stop","cancel_task"),
+  let s=action(1,1);for bad in [s.replace("stop","approve"),s.replace("stop","review_task"),s.replace("stop","cancel_task"),
    s.replace("\"operation\":\"stop\"","\"operation\":\"stop\",\"text\":\"unexpected\""),
    s.replace("\"operation\":\"stop\"","\"operation\":\"send\",\"text\":\"\\uD800\""),
    s.replace("\"operation\":\"stop\"","\"operation\":\"send\",\"text\":\"x\",\"path\":\"private\""),
    s.replace("\"revision\":1","\"revision\":1,\"revision\":1"),s.replace("\"revision\":1","\"\\u0072evision\":1"),
    s.replace("\"revision\":1","\"revision\":9007199254740992"),select(1).replace(OFFER,"private-path"),select(1).replace(format!("\"offerId\":\"{OFFER}\",").as_str(),""),s.replace("\"payload\":",&format!("\"offerId\":\"{OFFER}\",\"payload\":")),format!("{}{}",s," ".repeat(MAX_TASK_WIRE))]{assert!(parse_native_task_request(bad.as_bytes()).is_none(),"{:.200}",bad)}
  }
+ #[test]fn connect_only_exact_native_review_projection_and_no_text(){
+  let raw=action(1,1).replace("stop","connect");let (request,_)=parse_native_task_request(raw.as_bytes()).unwrap();
+  assert!(matches!(request,NativeTaskRequest::Intent{operation:NativeTaskOperation::Connect,..}));
+  assert!(parse_native_task_request(raw.replace("\"operation\":\"connect\"","\"operation\":\"connect\",\"text\":\"launch\"").as_bytes()).is_none());
+  let independent=parse_task_selection(selection().as_bytes()).unwrap();
+  assert!(TaskProjection::checked(1,independent,"independent".into(),true,false,false,false).is_none());
+  let coordinator=NativeTaskSelection::Coordinator{project_id:CHAT.into(),generation:"1".into(),view_revision:1,conversation_id:CHAT.into(),main_revision:"1".into()};
+  let live=TaskProjection::checked(1,coordinator.clone(),"coordinator".into(),true,false,false,false).unwrap();
+  assert!(live.permits(1,NativeTaskOperation::Connect));assert!(!live.permits(1,NativeTaskOperation::Send));
+  assert!(TaskProjection::checked(1,coordinator,"coordinator".into(),true,true,false,false).is_none());
+  let task=NativeTaskSelection::Task{project_id:CHAT.into(),generation:"1".into(),view_revision:1,task_id:CHAT.into(),task_revision:"1".into()};
+  assert!(TaskProjection::checked(1,task.clone(),"pending_task".into(),true,false,false,false).is_none());
+  assert!(TaskProjection::checked(1,task,"manual".into(),true,false,false,false).is_some());
+ }
  #[test]fn actual_offer_serial_rights_and_consumed_revision_cannot_replay(){
   let sel=parse_task_selection(selection().as_bytes()).unwrap();let mut g=TaskProjectionGate::default();
   let s=select(1);let (req,_)=parse_native_task_request(s.as_bytes()).unwrap();assert!(!g.offer_request(&req,1));
   assert!(g.offer_selection(sel.clone(),2,OFFER));assert!(!g.offer_request(&req,2));assert!(!g.confirm_offer(&sel,1,OFFER));assert!(!g.confirm_offer(&sel,2,OTHER));assert!(g.confirm_offer(&sel,2,OFFER));assert!(g.offer_current(&sel,2,OFFER));assert!(!g.confirm_offer(&sel,2,OFFER));assert!(!g.offer_request(&req,1));assert!(g.offer_request(&req,2));assert!(g.admit(&req,2));assert!(!g.admit(&req,2));
-  let p=TaskProjection::checked(4,sel.clone(),"independent".into(),false,true,false).unwrap();assert!(g.publish(p.clone(),2));let a=action(2,4);let (intent,_)=parse_native_task_request(a.as_bytes()).unwrap();assert!(g.offer_request(&intent,2));assert!(g.admit(&intent,2));assert!(!g.admit(&intent,2));assert!(!g.publish(p,2));
-  g.clear();assert!(!g.offer_current(&sel,2,OFFER));assert!(g.offer_selection(sel.clone(),3,OTHER));assert!(!g.confirm_offer(&sel,2,OFFER));assert!(g.confirm_offer(&sel,3,OTHER));assert!(g.publish(TaskProjection::checked(5,sel,"independent".into(),false,true,false).unwrap(),3));
+  let p=TaskProjection::checked(4,sel.clone(),"independent".into(),false,false,true,false).unwrap();assert!(g.publish(p.clone(),2));let a=action(2,4);let (intent,_)=parse_native_task_request(a.as_bytes()).unwrap();assert!(g.offer_request(&intent,2));assert!(g.admit(&intent,2));assert!(!g.admit(&intent,2));assert!(!g.publish(p,2));
+  g.clear();assert!(!g.offer_current(&sel,2,OFFER));assert!(g.offer_selection(sel.clone(),3,OTHER));assert!(!g.confirm_offer(&sel,2,OFFER));assert!(g.confirm_offer(&sel,3,OTHER));assert!(g.publish(TaskProjection::checked(5,sel,"independent".into(),false,false,true,false).unwrap(),3));
   assert!(!g.offer_request(&intent,3));g.withdraw_actions();assert!(!g.current(3));let stale=select(3);assert!(!g.offer_request(&parse_native_task_request(stale.as_bytes()).unwrap().0,3));let fresh=stale.replace(OFFER,OTHER);assert!(g.offer_request(&parse_native_task_request(fresh.as_bytes()).unwrap().0,3));g.new_document();assert!(!g.current(3));
  }
 }

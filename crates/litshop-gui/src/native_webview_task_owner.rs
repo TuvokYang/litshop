@@ -161,7 +161,7 @@ impl NativeWebviewTaskOwner{
         if self.attention_required(wb,window,cx){self.gate.hide_observation();return NativeTaskOwnerState::NativeReviewRequired}
         if self.available(wb,window,cx).is_none()||!route.current(){self.gate.hide_observation();return NativeTaskOwnerState::Unavailable}
         self.gate.issue(self.owner,&||route.current(),&route.selected,agent.read(cx),window,cx)
-            .map(|v|NativeTaskOwnerState::Ready(v.live_prompt_only())).unwrap_or(NativeTaskOwnerState::Unavailable)
+            .map(|v|NativeTaskOwnerState::Ready(v.live_with_connect_review())).unwrap_or(NativeTaskOwnerState::Unavailable)
     }
     /// Decode strict original bytes, not raw model text or an authority-bearing
     /// selection. No side effect. Only actual conversation Send/Stop/Close.
@@ -169,7 +169,7 @@ impl NativeWebviewTaskOwner{
         self.available(wb,window,cx)?;
         let route=self.route.as_ref().filter(|r|r.current())?.clone();
         let intent=NativeWebviewOwnerIntent::decode(body).ok()?;
-        intent.live_prompt_control().then_some(PreparedNativeTaskAction{route,intent})
+        intent.live_or_connect_review().then_some(PreparedNativeTaskAction{route,intent})
     }
     /// Only after physical native top-frame job admission. Match exact route
     /// object, Workbench, embedded entity, actor and action revision again.
