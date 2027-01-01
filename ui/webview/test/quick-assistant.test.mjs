@@ -68,6 +68,9 @@ test('unmounted assistant view renders only host conversation and exact current 
   assert.equal(all(root).some(n=>n.tagName==='script'),false);
   assert.equal(label(root,'上下文 — / —').className,'qa-context');
   assert.equal(label(root,'发送').disabled,true);
+  assert.deepEqual(root.querySelector('.qa-actions').children.slice(0,3).map(n=>n.getAttribute('aria-label')),['引用','添加附件','新对话']);
+  assert.equal(label(root.querySelector('.qa-header'),'新对话'),undefined);
+  assert.ok(root.querySelector('.qa-avatar').children[0].src.endsWith('/icons/quick-assistant.svg'));
   const input=root.querySelector('textarea');input.value='Ask';input.oninput();
   const oldSend=label(root,'发送');assert.equal(oldSend.disabled,false);
   assert.ok(view.applyHostSnapshot(snapshot(2,{context:{used:0,size:32768}})));
@@ -76,6 +79,7 @@ test('unmounted assistant view renders only host conversation and exact current 
   assert.ok(view.applyHostSnapshot(snapshot(3,{phase:'running',canSend:false,canStop:true,canNew:false,canAttach:false,canReference:false,activeText:'Actual progress',ack:{request:1,accepted:true}})));
   assert.equal(label(root,'正在回复').textContent,'Actual progress');
   assert.equal(label(root,'新对话').disabled,true);assert.equal(label(root,'添加附件').disabled,true);
+  assert.equal(label(root,'发送'),undefined);
   label(root,'暂停').click();assert.equal(outgoing[1].operation,'stop');
   assert.equal(all(root).some(n=>n.className.includes('completion')),false);
   view.detach();assert.equal(root.hidden,true);assert.equal(all(root).length,0);

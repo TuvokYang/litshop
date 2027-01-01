@@ -52,12 +52,12 @@ export class QuickAssistantView {
   const focused=oldInput!==null&&document.activeElement===oldInput;
   const range=focused?[oldInput.selectionStart,oldInput.selectionEnd] as const:undefined;
   const header=el('header','qa-header');
-  const avatar=el('div','qa-avatar');avatar.append(icon('agent'));
+  const avatar=el('div','qa-avatar');avatar.append(icon('quick-assistant'));
   const title=el('div','qa-title',this.label('助手','Assistant'));
   const status=el('span','qa-status',this.phase(s));
   status.setAttribute('role','status');
   const fresh=this.control('compose',this.label('新对话','New conversation'),'new',s);
-  header.append(avatar,title,status,fresh);
+  header.append(avatar,title,status);
   const history=el('div','qa-history');history.setAttribute('role','log');history.setAttribute('aria-live','polite');
   for(const m of s.messages)history.append(this.message(m.role,m.text));
   if(s.activeText)history.append(this.message('assistant',s.activeText,true));
@@ -78,7 +78,7 @@ export class QuickAssistantView {
   const send=this.control(op,this.label(s.canStop?'暂停':'发送',s.canStop?'Stop':'Send'),op,s);
   input.oninput=()=>{if(this.state.snapshot!==s)return;this.state.setDraft(input.value);send.disabled=!this.state.can(op);};
   input.onkeydown=e=>{if(this.state.snapshot===s&&!e.isComposing&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'&&this.state.can('send')){e.preventDefault();this.state.request('send');this.render();}};
-  actions.append(refs,attach,spacer,context,send);
+  actions.append(refs,attach,fresh,spacer,context,send);
   composer.append(input,actions);
   this.root.replaceChildren(header,history,composer);
   if(focused&&!input.readOnly){input.focus({preventScroll:true});if(range)input.setSelectionRange(...range);}
