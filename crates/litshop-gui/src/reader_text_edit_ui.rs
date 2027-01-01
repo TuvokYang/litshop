@@ -243,6 +243,9 @@ impl NativeEditorLspReview{
     /// Future backend use only at the actual reviewed start boundary. No
     /// production process factory is installed by this reservation.
     pub(super) fn start_current(&self,spec:&litshop_lsp::language_registry::LaunchSpec,registry:&litshop_lsp::language_registry::LanguageServerRegistry)->Result<()>{
+        // Recheck the same owner-opened saved-source witness (in addition
+        // to the reservation's physical identity and exact live buffer).
+        self.source.check_current()?;
         self.reservation.start_current(spec,registry)
     }
     pub(super) fn retire_unattached<T:litshop_lsp::service::OwnedLspStdio>(&mut self,service:&mut litshop_lsp::service::LspService<T>)->Result<()>{
