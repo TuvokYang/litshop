@@ -286,3 +286,15 @@ Send, exact no-text request, no premature refresh, and exclusive rights.
 Pinned TypeScript exact changed source no-emit **0 diagnostics**.
 Physical native chooser/owner authorization and actual Windows GUI
 remain separate integration gates.
+
+Integrated actual root normal merge
+`a62bb03f2de58a85ee211981dd357e8712454300`, tree
+`855af17a07779682176fa75e81937a36c5f645d5`, includes corrected native
+owner `d564`, canonical renderer `f5a9`, and accompanying `c0b` /
+`fb037` integration sources. Full shared WebView suite **190 passed,
+0 failed, 1 skipped (191 total)** in 8.65 s, including the native
+independent sidebar capability and durable event source regression.
+Log `native-host-independent-create-renderer-webview.log`.
+Corrected native common GUI test suite **433 passed, 0 failed, 10
+ignored**. These are actual integrated controlled/common tests, not a
+physical Windows WebView/chooser or commercial-provider acceptance.
