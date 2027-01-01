@@ -353,7 +353,7 @@ impl Workbench {
         let text_index=self.tabs.items.len();
         if !scope.enabled(clicked,text_index+usize::from(self.editable_text.has_tab())) { return Ok(()); }
         let closes_text=self.editable_text.has_tab()&&scope.includes(clicked,text_index);
-        if closes_text&&(self.editable_text.dirty()||self.editable_text.saving()){
+        if closes_text&&(self.editable_text.dirty(cx)||self.editable_text.saving()){
             self.request_close_editable_text(cx);return Ok(()); // explicit review; do not partially close the range
         }
         anyhow::ensure!(self.tabs.pending_mode.is_none() && self.tabs.pending_location.is_none(),
@@ -557,7 +557,7 @@ impl Workbench {
                         }))
             }))
             .children(self.editable_text.title().zip(self.editable_text.stamp()).map(|(title,stamp)|{
-                let active=self.editable_text.active();let dirty=self.editable_text.dirty();let weak=cx.weak_entity();
+                let active=self.editable_text.active();let dirty=self.editable_text.dirty(cx);let weak=cx.weak_entity();
                 div().id("editable-document-tab-host").relative().w(px(TAB_WIDTH)).h(px(TAB_HEIGHT)).flex_shrink_0()
                     .children(active.then(||gpui::canvas(|_,_,_|(),|bounds,_,window,_|{
                         paint_tab_shape(bounds,f32::from(bounds.left()),f32::from(bounds.right()),design_system::SURFACE,window);

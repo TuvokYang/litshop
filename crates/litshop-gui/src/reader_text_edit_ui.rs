@@ -21,21 +21,34 @@ impl EditableTextTab{
     pub(super) fn has_tab(&self)->bool{self.document.is_some()}
     pub(super) fn stamp(&self)->Option<Uuid>{self.document.as_ref().map(|d|d.id)}
     pub(super) fn active(&self)->bool{self.active&&self.document.is_some()}
-    pub(super) fn dirty(&self)->bool{self.document.as_ref().is_some_and(|d|d.dirty)}
+    pub(super) fn dirty(&self,cx:&Context<Workbench>)->bool{self.document.as_ref().is_some_and(|d|d.exact_dirty(cx))}
     pub(super) fn saving(&self)->bool{self.document.as_ref().is_some_and(|d|d.saving)}
     pub(super) fn title(&self)->Option<String>{self.document.as_ref().map(|d|d.source.path().file_name().map(|v|v.to_string_lossy().into_owned()).unwrap_or_default())}
     pub(super) fn deactivate(&mut self){self.active=false;self.opening=None;}
     fn clear(&mut self){*self=Self::default();}
 }
+#[cfg(test)]
 fn draft_is_dirty(decoded:Option<&DecodedText>,draft:&str)->bool{decoded.is_some_and(|value|value.text!=draft)}
+fn cursor_label(position:Option<(u32,u32)>)->String{
+    position.map_or_else(||"L —    C —".into(),|(line,column)|format!("L {}    C {}",line.saturating_add(1),column.saturating_add(1)))
+}
 impl TextDocument{
-    fn update_dirty(&mut self,cx:&Context<Workbench>){
-        self.dirty=draft_is_dirty(self.decoded.as_ref(),self.input.read(cx).value().as_ref());
+    fn exact_dirty(&self,cx:&Context<Workbench>)->bool{
+        let Some(decoded)=self.decoded.as_ref()else{return false;};
+        // No allocation on cursor-only redraws. Compare the actual Rope
+        // chunks to the exact last durable decoded bytes, not a queued event.
+        let mut remaining=decoded.text.as_bytes();
+        for chunk in self.input.read(cx).text().chunks(){
+            if !remaining.starts_with(chunk.as_bytes()){return true;}
+            remaining=&remaining[chunk.len()..];
+        }
+        !remaining.is_empty()
     }
+    fn update_dirty(&mut self,cx:&Context<Workbench>){self.dirty=self.exact_dirty(cx);}
 }
 impl Workbench{
     pub(super) fn pick_editable_text(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        if self.editable_text.saving()||self.editable_text.dirty(){
+        if self.editable_text.saving()||self.editable_text.dirty(cx){
             self.activate_editable_text(cx)?;
             anyhow::bail!("{}",i18n::text("reader.text.finish-first"));
         }
@@ -45,7 +58,7 @@ impl Workbench{
         self.pick_path(request,window,cx,|this,path,window,cx|this.begin_editable_text(path,window,cx))
     }
     fn begin_editable_text(&mut self,path:PathBuf,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        anyhow::ensure!(!self.editable_text.dirty()&&!self.editable_text.saving()&&self.guard_switch(cx),"{}",i18n::text("reader.text.finish-first"));
+        anyhow::ensure!(!self.editable_text.dirty(cx)&&!self.editable_text.saving()&&self.guard_switch(cx),"{}",i18n::text("reader.text.finish-first"));
         let root=self.root.clone();let protected=root.clone();let ticket=Uuid::new_v4();
         self.editable_text.opening=Some(ticket);
         let task=cx.background_executor().spawn(async move{EditableTextSource::open(&path,&protected)});
@@ -54,7 +67,7 @@ impl Workbench{
             let _=cx.update(|window,app|weak.update(app,|this,cx|{
                 if this.root!=root||this.editable_text.opening!=Some(ticket){return;}
                 this.editable_text.opening=None;
-                if this.editable_text.dirty()||this.editable_text.saving()||!this.guard_switch(cx){return;}
+                if this.editable_text.dirty(cx)||this.editable_text.saving()||!this.guard_switch(cx){return;}
                 match result{
                     Ok(source)=>this.install_editable_text(source,window,cx),
                     Err(error)=>{this.report(Err(error),"");cx.notify();}
@@ -75,6 +88,9 @@ impl Workbench{
                 cx.notify();
             }
         }).detach();
+        // Cursor/selection movement notifies the InputState without a Change
+        // event. Observe the actual editor so the footer follows its caret.
+        cx.observe(&input,move|this,_,cx|{if this.editable_text.active()&&this.editable_text.stamp()==Some(id){cx.notify();}}).detach();
         self.close_active_view();self.mode=WorkbenchMode::Library;
         self.editable_text=EditableTextTab{document:Some(TextDocument{id,source:Arc::new(source),decoded,input,encoding,
             editing:false,dirty:false,saving:false,error}),active:true,opening:None,close_review:false};
@@ -90,17 +106,17 @@ impl Workbench{
     }
     pub(super) fn request_close_editable_text(&mut self,cx:&mut Context<Self>)->bool{
         if self.editable_text.saving(){self.report(Err(anyhow!(i18n::text("reader.text.saving"))),"");cx.notify();return false;}
-        if self.editable_text.dirty(){
+        if self.editable_text.dirty(cx){
             if self.activate_editable_text(cx).is_ok(){self.editable_text.close_review=true;}
             cx.notify();return false;
         }
         self.editable_text.clear();cx.notify();true
     }
     pub(super) fn editable_text_window_may_close(&mut self,cx:&mut Context<Self>)->bool{
-        if !self.editable_text.saving()&&!self.editable_text.dirty(){return true;}
+        if !self.editable_text.saving()&&!self.editable_text.dirty(cx){return true;}
         // App-close cannot bypass the dirty buffer. Bring the existing
         // editor to the foreground; never auto-save and never drop text.
-        if self.editable_text.dirty(){
+        if self.editable_text.dirty(cx){
             if self.activate_editable_text(cx).is_ok(){self.editable_text.close_review=true;}
         }
         cx.notify();false
@@ -111,7 +127,8 @@ impl Workbench{
         }
     }
     fn change_text_encoding(&mut self,id:Uuid,encoding:TextEncoding,window:&mut Window,cx:&mut Context<Self>){
-        let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&!d.dirty&&!d.saving)else{return};
+        if self.editable_text.dirty(cx){return;}
+        let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&!d.saving)else{return};
         // Re-decode the exact owner-opened bytes; no conversion, no file
         // write, no data loss if the newly selected codec cannot decode.
         match encoding.decode_strict(doc.source.bytes()).and_then(|d|{
@@ -126,7 +143,8 @@ impl Workbench{
         cx.notify();
     }
     fn save_editable_text(&mut self,id:Uuid,cx:&mut Context<Self>){
-        let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&d.editing&&d.dirty&&!d.saving)else{return};
+        if !self.editable_text.dirty(cx){return;}
+        let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==id&&d.editing&&!d.saving)else{return};
         let Some(decoded)=doc.decoded.as_ref()else{return;};let draft=doc.input.read(cx).value().to_string();
         let source=doc.source.clone();let codec=decoded.clone();
         doc.saving=true;doc.error=None;
@@ -156,7 +174,7 @@ impl Workbench{
     }
     pub(super) fn render_editable_text(&self,cx:&mut Context<Self>)->AnyElement{
         let doc=self.editable_text.document.as_ref().expect("active editable text");
-        let id=doc.id;let weak=cx.weak_entity();
+        let id=doc.id;let weak=cx.weak_entity();let dirty=self.editable_text.dirty(cx);
         let editable=doc.decoded.is_some()&&EditableTextSource::can_save()&&!doc.saving;
         let mut toolbar=div().w_full().h(px(36.)).flex_shrink_0().flex().items_center().gap_2().px_3().border_b_1().border_color(rgb(design_system::LINE))
             .child(div().flex_1().min_w_0().text_sm().truncate().child(i18n::text("reader.text.ordinary")))
@@ -166,7 +184,7 @@ impl Workbench{
                         d.editing=true;d.input.update(cx,|input,cx|input.focus(window,cx));cx.notify();
                     }
                 })))
-            .child(Button::new("editable-text-save").small().label(i18n::compact("reader.text.save")).disabled(!editable||!doc.editing||!doc.dirty)
+            .child(Button::new("editable-text-save").small().label(i18n::compact("reader.text.save")).disabled(!editable||!doc.editing||!dirty)
                 .on_click(cx.listener(move|this,_,_,cx|this.save_editable_text(id,cx))));
         if self.editable_text.close_review{
             toolbar=toolbar.child(div().text_sm().child(i18n::text("reader.text.discard-question")))
@@ -175,7 +193,9 @@ impl Workbench{
                 .child(Button::new("editable-text-discard").small().label(i18n::compact("reader.text.discard")).disabled(doc.saving)
                     .on_click(cx.listener(move|this,_,_,cx|this.discard_editable_text(id,cx))));
         }
-        let encoding=Button::new("editable-text-encoding").small().ghost().label(doc.encoding.label()).disabled(doc.dirty||doc.saving)
+        let position=if doc.editing&&doc.decoded.is_some(){let p=doc.input.read(cx).cursor_position();Some((p.line,p.character))}else{None};
+        let cursor=cursor_label(position);
+        let encoding=Button::new("editable-text-encoding").small().ghost().label(doc.encoding.label()).disabled(dirty||doc.saving)
             .dropdown_menu(move|mut menu,_,_|{
                 for enc in TextEncoding::ALL{
                     let weak=weak.clone();menu=menu.item(PopupMenuItem::new(enc.label()).on_click(move|_,window,app|{
@@ -188,7 +208,8 @@ impl Workbench{
             .child(div().flex_1().min_h_0().min_w_0().w_full().child(Input::new(&doc.input).h_full().w_full().appearance(false).disabled(!doc.editing||!editable)))
             .children(doc.error.as_ref().map(|error|div().w_full().flex_shrink_0().px_3().text_sm().whitespace_normal().child(display_untrusted(error,1024))))
             .child(div().w_full().h(px(28.)).flex_shrink_0().px_3().flex().items_center().gap_2().border_t_1().border_color(rgb(design_system::LINE))
-                .child(div().flex_1().min_w_0().truncate().text_xs().child(i18n::text(if !EditableTextSource::can_save(){"reader.text.unsupported"}else if doc.saving{"reader.text.saving"}else if doc.dirty{"reader.text.unsaved"}else{"reader.text.local-only"})))
+                .child(div().flex_1().min_w_0().truncate().text_xs().child(i18n::text(if !EditableTextSource::can_save(){"reader.text.unsupported"}else if doc.saving{"reader.text.saving"}else if dirty{"reader.text.unsaved"}else{"reader.text.local-only"})))
+                .child(div().text_xs().flex_shrink_0().whitespace_nowrap().child(cursor))
                 .child(encoding))
             .into_any_element()
     }
@@ -205,5 +226,7 @@ impl Workbench{
         assert!(!draft_is_dirty(Some(&saved),"new\r\n"));
         assert!(draft_is_dirty(Some(&saved),"new\n")); // real byte-affecting edit
         assert!(!draft_is_dirty(None,""));
+        assert_eq!(cursor_label(Some((2,14))),"L 3    C 15");
+        assert_eq!(cursor_label(None),"L —    C —");
     }
 }
