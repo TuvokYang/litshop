@@ -365,8 +365,42 @@ impl ControlledPendingSettlement{
     }
 }
 
+/// Ephemeral test-only sole-writer fence. An actual consumed durable
+/// intent creates it; replay cannot reconstruct it. The move-only observer
+/// is held separately by the same scheduler's exact owned active run.
+#[cfg(test)]
+pub(super) struct ControlledScopeReservation{
+    checkpoint:owner_turn::AwaitCheckpoint,claim:owner_turn::OwnerClaim,sequence:u64,
+}
+#[cfg(test)]
+impl ControlledScopeReservation{
+    pub(super) fn validate_scope(&self,state:&Projection)->Result<()>{
+        let actor=&self.checkpoint.actor;
+        let row=state.interactive.owner_turns.rows.get(&actor.run_id).context("Reserved owner intent unavailable")?;
+        ensure!(row.sequence==self.sequence&&row.retired.is_none()&&row.checkpoint==self.checkpoint
+            &&matches!(&row.state,owner_turn::OwnerTurnState::Intent{claim} if claim==&self.claim),
+            "Reserved owner intent changed before writer settlement");
+        let mode=state.interactive.receipts.get(&actor.run_id).context("Reserved interactive mode unavailable")?;
+        let record=state.attempt(&actor.task_id,&actor.run_id)?;
+        let prefix=state.interactive.owner_turns.prefix(&actor.run_id).context("Reserved lifecycle unavailable")?;
+        let (checklist,dependencies)=state.interactive_scope_commitments(&actor.task_id,&actor.run_id)?;
+        self.checkpoint.validate_reserved_scope(mode,record,prefix,&checklist,&dependencies)
+    }
+    pub(super) fn is_settlement(&self,action:&Action,has_owner_admission:bool)->bool{
+        if !has_owner_admission{return false;}
+        let Action::InteractiveOwnerTurn{task,run,operation}=action else{return false};
+        if task!=&self.checkpoint.actor.task_id||run!=&self.checkpoint.actor.run_id{return false;}
+        match operation{
+            OwnerTurnEvent::HostAdmitted{expected,receipt}=>*expected==self.sequence&&receipt.request_id==self.claim.request_id,
+            OwnerTurnEvent::Uncertain{expected,request_id}=>*expected==self.sequence&&request_id==&self.claim.request_id,
+            _=>false,
+        }
+    }
+}
+
 #[cfg(test)]
 impl StudyStore{
+    pub(crate) fn controlled_owner_reserved(&self,run:&str)->bool{self.controlled_owner_reservations.contains_key(run)}
     /// Test-only sole-owner route, after the genuine approved StudyRunner
     /// role/lifecycle/grant and exact setup builder. Returns the same setup
     /// only after the existing journal transaction succeeds. The fixture
@@ -521,8 +555,9 @@ impl StudyStore{
     }
 
     /// Before queue admission verify exact committed intent under the sole
-    /// writer. No other author is polled until settlement.
-    pub(crate) fn consume_controlled_owner_intent(&self,id:&str,run:&str,intent:ControlledCommittedOwnerIntent)
+    /// writer. This first consumption still requires the original head.
+    /// Subsequent observer settlement may interleave unrelated rows only.
+    pub(crate) fn consume_controlled_owner_intent(&mut self,id:&str,run:&str,intent:ControlledCommittedOwnerIntent)
         ->Result<(litshop_plugins::acp_sessions::ControlledPreparedOwnerInput,ControlledPendingSettlement,ControlledOwnerLifetime)>{
         self.healthy()?;
         let row=self.state.interactive.owner_turns.rows.get(run).context("Missing committed owner intent")?;
@@ -532,13 +567,29 @@ impl StudyStore{
             &&claim.request_id==intent.input.request_id()&&claim.next_logical_id==intent.input.logical_id()
             &&claim.owner_input_sha256==intent.input.owner_input_sha256()&&claim.bound_wire_sha256==intent.input.bound_wire_sha256(),
             "Exact current committed owner intent changed");
+        ensure!(!self.controlled_owner_reservations.contains_key(run),"Owner writer reservation already exists");
         let pending=ControlledPendingSettlement{checkpoint:row.checkpoint.clone(),claim:claim.clone(),sequence:row.sequence};
+        let reservation=ControlledScopeReservation{checkpoint:pending.checkpoint.clone(),claim:pending.claim.clone(),sequence:pending.sequence};
+        reservation.validate_scope(&self.state)?;
+        self.controlled_owner_reservations.insert(run.into(),reservation);
         Ok((intent.input,pending,intent.owner_live))
     }
     pub(crate) fn settle_controlled_owner_intent(&mut self,pending:ControlledPendingSettlement,
         receipt:Option<litshop_plugins::acp_sessions::ControlledWriterReceipt>,owner:&ControlledOwnerLifetime)->Result<bool>{
-        ensure!(self.head.seq==pending.sequence,"Owner intent settlement must precede any other journal author");
-        let receipt=if owner.live(){receipt}else{None};
+        self.healthy()?;
+        // The private token remains tied to EXACT original intent row,
+        // not an unrelated sibling's later global head. The new append
+        // still uses current verified head CAS; never restamp a review.
+        let row=self.state.interactive.owner_turns.rows.get(&pending.checkpoint.actor.run_id).context("Consumed owner intent disappeared")?;
+        ensure!(self.head.seq>=pending.sequence&&row.sequence==pending.sequence&&row.retired.is_none()
+            &&row.checkpoint==pending.checkpoint
+            &&matches!(&row.state,owner_turn::OwnerTurnState::Intent{claim} if claim==&pending.claim),
+            "Exact consumed owner intent changed");
+        let run=pending.checkpoint.actor.run_id.clone();
+        let reservation=self.controlled_owner_reservations.get(&run).context("Actual consumed owner reservation unavailable")?;
+        ensure!(reservation.sequence==pending.sequence&&reservation.checkpoint==pending.checkpoint&&reservation.claim==pending.claim,
+            "Owner settlement differs from private reservation");
+        let receipt=if owner.live()&&reservation.validate_scope(&self.state).is_ok(){receipt}else{None};
         let positive=receipt.is_some();
         let action=pending.action(receipt.as_ref())?;
         let before=self.head.clone();
@@ -554,9 +605,11 @@ impl StudyStore{
             let retired=ControlledOwnerReview{expected_head:before,actions:vec![action.clone()],
                 proof:ControlledOwnerProof::Settlement(pending,None),owner_lifetime:None};
             self.append_guarded_with_interactive_admissions(vec![action],&||true,None,Some(&retired))?;
+            self.controlled_owner_reservations.remove(&run);
             return Ok(false);
         }
         result?;
+        self.controlled_owner_reservations.remove(&run);
         Ok(positive)
     }
 

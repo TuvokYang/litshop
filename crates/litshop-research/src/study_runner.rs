@@ -786,6 +786,13 @@ enum Phase {
         checkpoint:crate::study_scheduler::ControlledInteractiveCheckpoint},
     Closing { terminal: Terminal, joined: bool },
 }
+#[cfg(test)]
+struct PendingControlledOwnerWriter{
+    pending:crate::study_scheduler::ControlledPendingSettlement,
+    owner:crate::study_scheduler::ControlledOwnerLifetime,
+    observation:Option<(u64,litshop_plugins::acp_sessions::ControlledWriterObservation)>,
+    deadline:Instant,
+}
 struct Active {
     task_id: String,
     task: StudyTask,
@@ -805,6 +812,7 @@ struct Active {
     handoffs:Option<ReviewedHandoffs>,
     prompt_binding:Option<crate::prompt_framework::FrozenTaskBinding>,
     #[cfg(test)] controlled_interactive:bool,
+    #[cfg(test)] controlled_pending:Option<PendingControlledOwnerWriter>,
     #[cfg(test)] controlled_followup:Option<litshop_plugins::acp_sessions::ControlledInteractiveReady>,
     #[cfg(test)] controlled_final:Option<litshop_plugins::acp_sessions::ControlledCompletedTurn>,
 }
@@ -940,6 +948,8 @@ impl RunnerState {
             let result=(||->Result<Value>{
                 let run=request.run.clone();
                 let active=self.active.get(&run).context("Signal source is not an owned task")?;
+                #[cfg(test)]
+                ensure!(active.controlled_pending.is_none(),"Interactive owner writer admission is not settled");
                 ensure!(active.grant.as_ref().is_some_and(|g|g.signal.is_some())&&!matches!(active.phase,Phase::Closing{..})&&active.current(&self.store,&run),"Signal source authority revoked");
                 let role=active.role.as_ref().context("Signal source has no registered role")?;
                 let binding=active.prompt_binding.as_ref().context("Signal source graph unavailable")?;
@@ -954,6 +964,8 @@ impl RunnerState {
         changed
     }
     fn close(&mut self, run: &str, terminal: Terminal) -> Result<()> {
+        #[cfg(test)]
+        self.retire_controlled_owner_writer(run);
         #[cfg(test)]
         let terminal=if terminal.status==TaskStatus::Succeeded&&self.active.get(run).is_some_and(|a|a.controlled_interactive){
             let proof=self.active.get(run).and_then(|a|a.controlled_followup.as_ref())
@@ -982,7 +994,68 @@ impl RunnerState {
             Phase::Closing { terminal, joined: false };
         Ok(())
     }
+    /// Poll only the bounded actual local writer observation. Do not
+    /// compare the live lifecycle snapshot after the wire may have arrived;
+    /// the fenced before-writer callback proved its prior exact prefix.
+    /// The durable old prefix/checklist/dependencies must still match.
+    #[cfg(test)]
+    fn poll_controlled_owner_writer(&mut self,run:&str)->Result<Option<bool>>{
+        let mut reserved=self.active.get_mut(run).and_then(|a|a.controlled_pending.take()).context("Missing exact controlled writer reservation")?;
+        let current=self.active.get(run).is_some_and(|a|{
+            if self.faulted||!a.controlled_interactive||!a.current(&self.store,run){return false;}
+            let Phase::InteractiveAwaiting{ready,checkpoint}=&a.phase else{return false};
+            self.store.validate_controlled_interactive_ready(&a.task_id,run,ready,checkpoint).is_ok()
+        })&&reserved.owner.live();
+        let mut receipt=None;let mut turn=None;
+        if current&&Instant::now()<reserved.deadline {
+            if let Some((physical,observer))=reserved.observation.as_mut(){
+                match observer.take_admitted(){
+                    Ok(Some(actual))=>{receipt=Some(actual);turn=Some(*physical);}
+                    Ok(None) if self.sessions.status(run).is_some_and(|s|!matches!(s.phase,SessionPhase::Failed|SessionPhase::Closed|SessionPhase::Closing))=>{
+                        self.active.get_mut(run).context("Controlled actor disappeared")?.controlled_pending=Some(reserved);
+                        return Ok(None);
+                    }
+                    _=>{}
+                }
+            }
+        }
+        if !reserved.owner.live(){receipt=None;turn=None;}
+        match self.store.settle_controlled_owner_intent(reserved.pending,receipt,&reserved.owner){
+            Ok(true) if reserved.owner.live()=>{},
+            Ok(_)=>turn=None,
+            Err(e)=>{self.faulted=true;let _=self.close(run,Terminal::interrupted());return Err(e);}
+        }
+        if let Some(turn)=turn{
+            let active=self.active.get_mut(run).context("Controlled actor disappeared")?;
+            active.live_text.clear();
+            let previous=std::mem::replace(&mut active.phase,Phase::Waiting{turn});
+            let Phase::InteractiveAwaiting{ready,..}=previous else{unreachable!("Exact consumed Ready")};
+            active.controlled_followup=Some(ready);
+            return Ok(Some(true));
+        }
+        self.close(run,Terminal::interrupted())?;
+        Ok(Some(false))
+    }
+    /// Explicit cancellation/shutdown cannot discard or retry an intent.
+    /// Faulted disk is left to existing recovery rather than writing a
+    /// fabricated receipt. Otherwise settle exact consumed row as uncertain.
+    #[cfg(test)]
+    fn retire_controlled_owner_writer(&mut self,run:&str){
+        let Some(reserved)=self.active.get_mut(run).and_then(|a|a.controlled_pending.take())else{return};
+        reserved.owner.revoke();
+        if !self.faulted&&self.store.settle_controlled_owner_intent(reserved.pending,None,&reserved.owner).is_err(){
+            self.faulted=true;
+        }
+    }
+
     fn poll_one(&mut self, run: &str) -> Result<bool> {
+        // Actual writer receipt must be settled before this run's second
+        // logical input lifecycle suffix enters the durable journal. Other
+        // runs can make progress through the ordinary polling path.
+        #[cfg(test)]
+        if self.active.get(run).is_some_and(|a|a.controlled_pending.is_some()){
+            return Ok(self.poll_controlled_owner_writer(run)?.is_some());
+        }
         if let Some(stats)=self.sessions.status(run).and_then(|status|observed_statistics(run,&status)){
             self.statistics.insert(run.to_owned(),stats);
         }
@@ -1289,6 +1362,8 @@ impl RunnerState {
         Ok(true)
     }
     fn request_shutdown(&mut self, terminal: Terminal) -> Result<()> {
+        #[cfg(test)]
+        for run in self.active.keys().cloned().collect::<Vec<_>>(){self.retire_controlled_owner_writer(&run);}
         self.native_resident_start.take();if let Some(mut resident)=self.native_resident.take(){if resident.revoke_pending(&mut self.store,terminal.status==TaskStatus::Cancelled).is_err(){self.faulted=true;}}self.summaries.cancel_all();
         self.checkpoint_writer.take();
         for a in self.active.values_mut(){
@@ -1650,6 +1725,8 @@ impl StudyRunner {
         ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
         if let Some(run)=task.active_run.as_ref(){
             ensure!(s.active.get(run).is_some_and(|a|a.task_id==task.id&&a.current(&s.store,run)),"Checklist attempt authority changed");
+            #[cfg(test)]
+            ensure!(s.active.get(run).is_some_and(|a|a.controlled_pending.is_none()),"Owner checklist is reserved until exact interactive writer settlement");
         }
         s.store.apply_owner_todo(project,expected_project,expected_schedule,&task.id,task.revision,task.active_run.clone(),edit,&||true)
     }
@@ -1767,6 +1844,8 @@ impl StudyRunner {
         ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
         ensure!(s.active.get(run).is_some_and(|a|a.task_id==id&&!matches!(a.phase,Phase::Closing{..})&&a.current(&s.store,run)),
             "Owner input attempt changed or stopped");
+        #[cfg(test)]
+        ensure!(s.active.get(run).is_some_and(|a|a.controlled_pending.is_none()),"Owner task input is reserved until exact interactive writer settlement");
         s.store.retain_owner_task_input(project,expected_project,id,revision,run,text,&||true)
     }
     pub fn recent_owner_task_inputs(&self,id:&str,limit:usize)->Result<crate::study_scheduler::OwnerTaskInputPage>{
@@ -2201,6 +2280,7 @@ impl StudyRunner {
         s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
             phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),live_text_turn:None,transcript_scope:scope,environment,xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs,prompt_binding:review.prompt_binding,
             #[cfg(test)] controlled_interactive,
+            #[cfg(test)] controlled_pending:None,
             #[cfg(test)] controlled_followup:None,
             #[cfg(test)] controlled_final:None });
         if !bound_ok{s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
@@ -2214,7 +2294,7 @@ impl StudyRunner {
         ->Result<(crate::study_scheduler::ControlledOwnerReview,crate::study_scheduler::ControlledOwnerReviewView)>{
         let s=self.state();
         let active=s.active.get(run).context("Current controlled actor missing")?;
-        ensure!(!s.faulted&&active.controlled_interactive&&active.task_id==id&&s.store.snapshot()?.revision==expected_schedule
+        ensure!(!s.faulted&&active.controlled_interactive&&active.controlled_pending.is_none()&&active.task_id==id&&s.store.snapshot()?.revision==expected_schedule
             &&active.current(&s.store,run),"Controlled owner cursor or authority changed");
         let Phase::InteractiveAwaiting{ready,checkpoint}=&active.phase else{anyhow::bail!("Task is not awaiting exact owner input")};
         s.store.validate_controlled_interactive_ready(id,run,ready,checkpoint)?;
@@ -2237,7 +2317,7 @@ impl StudyRunner {
         owner_guard:&dyn Fn()->bool)->Result<crate::study_scheduler::ControlledCommittedOwnerIntent>{
         let s=self.state_mut();
         let active=s.active.get(run).context("Current controlled actor missing")?;
-        ensure!(!s.faulted&&active.controlled_interactive&&active.task_id==id&&active.current(&s.store,run),"Controlled actor or authority changed");
+        ensure!(!s.faulted&&active.controlled_interactive&&active.controlled_pending.is_none()&&active.task_id==id&&active.current(&s.store,run),"Controlled actor or authority changed");
         let Phase::InteractiveAwaiting{ready,checkpoint}=&active.phase else{anyhow::bail!("Task is not awaiting exact owner input")};
         s.store.validate_controlled_interactive_ready(id,run,ready,checkpoint)?;
         let role=active.role.as_ref().context("Reviewed registered role missing")?;
@@ -2255,16 +2335,14 @@ impl StudyRunner {
         })
     }
 
-    /// Controlled sole-writer release: no other scheduler poll/author
-    /// between the exact intent and its positive generation observation or
-    /// uncertainty. No SQLite transaction held during worker dispatch.
+    /// Test-only asynchronous release. Consume the exact durable intent
+    /// once at its reviewed head and retain the real writer observer in the
+    /// same owned scheduler. No provider wait, no DB/State lock across polls.
     #[cfg(test)]
-    fn release_controlled_owner_intent(&mut self,id:&str,run:&str,intent:crate::study_scheduler::ControlledCommittedOwnerIntent,
-        writer_guard:litshop_plugins::acp::OwnedTurnGuard)->Result<bool>{
+    fn begin_controlled_owner_intent(&mut self,id:&str,run:&str,intent:crate::study_scheduler::ControlledCommittedOwnerIntent,
+        writer_guard:litshop_plugins::acp::OwnedTurnGuard)->Result<()>{
         let s=self.state_mut();
-        // Take the exact durable intent before evaluating further live
-        // authority. A revoked owner or stale actor after Intent settles
-        // uncertainty (no new admission/replay), not a pre-intent refusal.
+        ensure!(s.active.get(run).is_some_and(|a|a.task_id==id&&a.controlled_pending.is_none()),"Controlled writer already reserved or unavailable");
         let (input,pending,owner_live)=s.store.consume_controlled_owner_intent(id,run,intent)?;
         let release=(||{
             ensure!(owner_live.live(),"Controlled owner retired after durable intent");
@@ -2284,40 +2362,24 @@ impl StudyRunner {
                 as litshop_plugins::acp::OwnedTurnGuard;
             s.sessions.release_controlled_owner_input(run,ready,input,current,exact_writer)
         })();
-        let mut admitted=None;
-        let mut observed_turn=None;
-        if let Ok((turn,mut observer))=release{
-            let deadline=Instant::now()+Duration::from_secs(3);
-            loop{
-                match observer.take_admitted(){
-                    Ok(Some(receipt))=>{admitted=Some(receipt);observed_turn=Some(turn);break}
-                    Ok(None) if Instant::now()<deadline=>{
-                        if s.sessions.status(run).is_none_or(|v|matches!(v.phase,SessionPhase::Failed|SessionPhase::Closed)){break}
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    _=>break,
-                }
-            }
+        let observation=release.ok();
+        s.active.get_mut(run).context("Controlled actor disappeared")?.controlled_pending=Some(PendingControlledOwnerWriter{
+            pending,owner:owner_live,observation,deadline:Instant::now()+Duration::from_secs(3),
+        });
+        Ok(())
+    }
+
+    /// Retain legacy deterministic controlled fixtures as a thin synchronous
+    /// wrapper on the new reservation; the new interleaved fixture uses
+    /// begin + actual ordinary scheduler poll instead.
+    #[cfg(test)]
+    fn release_controlled_owner_intent(&mut self,id:&str,run:&str,intent:crate::study_scheduler::ControlledCommittedOwnerIntent,
+        writer_guard:litshop_plugins::acp::OwnedTurnGuard)->Result<bool>{
+        self.begin_controlled_owner_intent(id,run,intent,writer_guard)?;
+        loop{
+            if let Some(admitted)=self.state_mut().poll_controlled_owner_writer(run)?{return Ok(admitted);}
+            thread::sleep(Duration::from_millis(2));
         }
-        // A negative/unknown observation is never proof of no send or
-        // permission to retry; settle consumed intent, then close/reap.
-        // A retired owner before durable settlement cannot create an
-        // authorized HostAdmitted receipt merely from a historical bit.
-        if !owner_live.live(){admitted=None;observed_turn=None;}
-        match s.store.settle_controlled_owner_intent(pending,admitted,&owner_live){
-            Ok(true) if owner_live.live()=>{},
-            Ok(_)=>observed_turn=None,
-            Err(e)=>{s.faulted=true;let _=s.close(run,Terminal::interrupted());return Err(e)}
-        }
-        if let Some(turn)=observed_turn{
-            let active=s.active.get_mut(run).context("Controlled actor disappeared")?;
-            active.live_text.clear();
-            let previous=std::mem::replace(&mut active.phase,Phase::Waiting{turn});
-            let Phase::InteractiveAwaiting{ready,..}=previous else{unreachable!("Exact consumed Ready")};
-            active.controlled_followup=Some(ready);
-            return Ok(true)
-        }
-        s.close(run,Terminal::interrupted())?;Ok(false)
     }
 
     pub fn cancel(&mut self, id: &str, run: &str) -> Result<()> {
@@ -3850,6 +3912,129 @@ for line in sys.stdin:
                 let root=project.root().join("schedule");drop(runner);
                 let reopened=StudyStore::open(&root)?;
                 assert_eq!(reopened.history(0,100)?,history);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_controlled_async_writer_reservation_allows_unrelated_task_progress_once()->Result<()>{
+        use crate::study_scheduler::{TaskAgentChoice,StudyTodoEdit};
+        use litshop_core::Library;
+        use litshop_plugins::{agent_profiles::{AgentRegistry,AgentRoles,ResearchAccess,ResearchTransport},
+            turn_transcript::TurnTranscriptStore};
+        use std::sync::{Condvar,Mutex};
+        for transport in ["native","xml"]{
+            for scenario in ["admitted","cancel-pending","revoke-pending"]{
+                let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");let _library=Library::open(&library)?;
+                let project=StudyProject::create(&tmp.path().join("projects"),&library,"Controlled interleaving","")?;
+                let trace=tmp.path().join("actual-worker-trace");
+                let mut profile=executable_fixture(tmp.path(),CONTROLLED_INTERACTIVE_PEER);
+                profile.args=vec![transport.into(),trace.to_str().context("Fixture trace path")?.into(),"second".into()];
+                profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:false,translator:false,assistant:false,researcher:true};
+                profile.research_access=ResearchAccess::Off;
+                profile.research_transport=if transport=="native"{ResearchTransport::Native}else{ResearchTransport::Xml};
+                let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();
+                registry.insert(profile)?;registry.save(&registry_path)?;
+                let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+                let p=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Researcher,"Research",&profile.id,&profile.name)?;
+                let role=p.agent_bindings[0].clone();let mut runner=project_runner(&project);
+                let a=runner.store_mut()?.add_task(spec("A","First reviewed independent plan A",vec![]))?;
+                let b=runner.store_mut()?.add_task(spec("B","First reviewed independent plan B",vec![]))?;
+                for id in [&a,&b]{
+                    let revision=task(&runner,id).revision;
+                    runner.assign_agent(id,revision,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,
+                        binding:Some((role.id.clone(),role.revision))})?;
+                }
+                let factory=|binding|LifecycleLease::new(binding,&litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect(),|_,_|Ok(None));
+                let start=|runner:&mut StudyRunner,id:&str|->Result<String>{
+                    let review=runner.review(id,profile.review()?)?.with_agent_role(project.clone(),role.clone(),registry_path.clone())?
+                        .with_lifecycle(project.clone(),vec![])?.with_interactive_worker_fixture()?;
+                    runner.approve_with_lifecycle(review,None,true,factory)
+                };
+                let run_a=start(&mut runner,&a)?;let run_b=start(&mut runner,&b)?;
+                poll_until(&mut runner,|r|[&run_a,&run_b].iter().all(|run|r.state().active.get(*run).is_some_and(|v|matches!(&v.phase,Phase::InteractiveAwaiting{..}))));
+                let epoch_a=runner.state().sessions.status(&run_a).context("A unavailable")?.session_epoch;
+                let epoch_b=runner.state().sessions.status(&run_b).context("B unavailable")?.session_epoch;
+                let request=uuid::Uuid::new_v4().to_string();
+                let cursor=runner.snapshot()?.revision;
+                let (review,view)=runner.review_controlled_owner_input(&a,&run_a,cursor,request.clone(),"Review the additional observation")?;
+                let owner=view.owner_lifetime();
+                let decision=crate::study_scheduler::ControlledOwnerDecision::from_native_response(view.request_id().into(),view.review_sha256().into(),true,owner.clone());
+                let intent=runner.commit_controlled_owner_input(&a,&run_a,review,decision,&||true)?;
+                let sequence=intent.intent_sequence();
+                let arrived=Arc::new(AtomicBool::new(false));let seen=arrived.clone();
+                let gate=Arc::new((Mutex::new(false),Condvar::new()));let held=gate.clone();
+                runner.begin_controlled_owner_intent(&a,&run_a,intent,Arc::new(move||{
+                    seen.store(true,Ordering::Release);
+                    let Ok(lock)=held.0.lock()else{return false};
+                    held.1.wait_timeout_while(lock,Duration::from_secs(3),|open|!*open).is_ok_and(|(open,_)|*open)
+                }))?;
+                // True before-writer interleaving, not a fake receipt nor a
+                // simulated head. A's physical writer is held by its real
+                // callback while B advances the sole scheduler journal.
+                poll_until(&mut runner,|_|arrived.load(Ordering::Acquire));
+                assert!(runner.state().active[&run_a].controlled_pending.is_some());
+                let btask=task(&runner,&b);let expected=project.snapshot()?;
+                runner.retain_owner_task_input(&project,&expected,&b,btask.revision,&run_b,"A local sibling note, not a delivered prompt")?;
+                let after_sibling=runner.snapshot()?.revision;
+                assert!(after_sibling>sequence);
+                assert!(runner.state().active[&run_a].controlled_pending.is_some());
+                let atask=task(&runner,&a);
+                assert!(runner.apply_owner_todo(&project,&expected,after_sibling,&atask,StudyTodoEdit::Add{title:"Forbidden in-flight checklist edit".into()}).is_err());
+                // Even a direct exact owner store operation cannot bypass
+                // the central forecast fence with the current head.
+                let denied=runner.state_mut().store.apply_owner_todo(&project,&expected,after_sibling,&a,atask.revision,Some(run_a.clone()),
+                    StudyTodoEdit::Add{title:"Forbidden same-scope edit".into()},&||true).expect_err("Direct owner store path must honor private reservation");
+                assert!(format!("{denied:#}").contains("Interactive owner writer scope reserved"));
+                assert_eq!(runner.snapshot()?.revision,after_sibling);
+                assert!(runner.dashboard()?.todos.iter().all(|todo|todo.task_id!=a));
+                if scenario=="cancel-pending"{runner.cancel(&a,&run_a)?;}
+                if scenario=="revoke-pending"{owner.revoke();runner.poll()?;}
+                if scenario!="admitted"{assert!(runner.state().sessions.owned_worker_present(&run_a),"Closing cannot release a still-held worker slot");}
+                *gate.0.lock().unwrap()=true;gate.1.notify_all();
+                poll_until(&mut runner,|r|!r.state().active.contains_key(&run_a));
+                assert!(runner.state().active.contains_key(&run_b));
+                assert_eq!(runner.state().sessions.status(&run_b).context("Sibling actor disappeared")?.session_epoch,epoch_b);
+                let allow=scenario=="admitted";
+                let settlement=runner.history(0,200)?.into_iter().find(|e|e.payload["run"]==run_a
+                    &&matches!(e.payload["operation"]["step"].as_str(),Some("host_admitted"|"uncertain"))).context("Actual asynchronous settlement missing")?;
+                assert!(settlement.seq>after_sibling&&settlement.seq>sequence+1);
+                assert_eq!(settlement.payload["operation"]["step"].as_str(),Some(if allow{"host_admitted"}else{"uncertain"}));
+                assert_eq!(task(&runner,&a).result_usable,allow);
+                assert_eq!(task(&runner,&a).status,match scenario{"admitted"=>TaskStatus::Succeeded,"cancel-pending"=>TaskStatus::Cancelled,_=>TaskStatus::Interrupted});
+                assert!(!runner.state().store.controlled_owner_reserved(&run_a));
+                let first_frames=if transport=="native"{1}else{3};
+                let success_frames=if transport=="native"{2}else{5};
+                let store=TurnTranscriptStore::device_existing()?.context("Actual interactive transcript missing")?;
+                let rows=store.list_session(&run_a,10)?;
+                assert!(rows.iter().all(|row|row.session_epoch==epoch_a));
+                if allow{
+                    assert_eq!(rows.len(),success_frames);
+                    assert_eq!(task(&runner,&a).last_output.as_deref(),Some("Actual final controlled result"));
+                }else{
+                    assert!(!runner.history(0,200)?.iter().any(|e|e.payload["run"]==run_a&&e.payload["operation"]["step"]=="final_completed"));
+                    // A locally prepared wire may exist, but the actual
+                    // peer must receive no second prompt when revoked.
+                    let raw=std::fs::read_to_string(&trace)?;
+                    assert_eq!(raw.lines().filter(|line|*line=="prompt").count(),first_frames*2);
+                }
+                // The sibling remains the original owned actor and can
+                // independently finish through its own explicit review.
+                let cursor=runner.snapshot()?.revision;
+                let (review,view)=runner.review_controlled_owner_input(&b,&run_b,cursor,uuid::Uuid::new_v4().to_string(),"Review the additional observation")?;
+                let decision=crate::study_scheduler::ControlledOwnerDecision::from_native_response(view.request_id().into(),view.review_sha256().into(),true,view.owner_lifetime());
+                let intent=runner.commit_controlled_owner_input(&b,&run_b,review,decision,&||true)?;
+                runner.begin_controlled_owner_intent(&b,&run_b,intent,Arc::new(||true))?;
+                poll_until(&mut runner,|r|r.active_count()==0);
+                assert_eq!(runner.state().sessions.owned_worker_count(),0);
+                assert!(task(&runner,&b).result_usable);
+                let trace=std::fs::read_to_string(&trace)?;
+                assert_eq!(trace.lines().filter(|line|*line=="spawn").count(),2);
+                assert_eq!(trace.lines().filter(|line|*line=="prompt").count(),success_frames+if allow{success_frames}else{first_frames});
+                let history=runner.history(0,200)?;let root=project.root().join("schedule");drop(runner);
+                let reopened=StudyStore::open(&root)?;assert_eq!(reopened.history(0,200)?,history);
             }
         }
         Ok(())

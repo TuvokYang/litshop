@@ -41,7 +41,7 @@ pub(crate) use result_completion::{read_result_completion,ResultCompletion};
 #[path="study_task_replacement.rs"] pub(crate) mod task_replacement;
 #[path="study_interactive_mode.rs"] mod interactive_mode;
 #[cfg(test)]
-pub(crate) use interactive_mode::{ControlledInteractiveCheckpoint,ControlledOwnerReview,ControlledCommittedOwnerIntent,ControlledOwnerReviewView,ControlledOwnerDecision,ControlledOwnerLifetime};
+pub(crate) use interactive_mode::{ControlledInteractiveCheckpoint,ControlledOwnerReview,ControlledCommittedOwnerIntent,ControlledOwnerReviewView,ControlledOwnerDecision,ControlledOwnerLifetime,ControlledPendingSettlement};
 pub use task_replacement::{TaskReplacementDraft,TaskReplacementReceipt,ReplacementHandoffOrigin,TaskReplacementPreview,ReplacementTaskView,ReplacementTodoView};
 pub use handoff::*;
 #[path="study_prompt_graph_controls.rs"] mod graph_controls;
@@ -1574,6 +1574,7 @@ pub struct StudyStore {
     // Journal is portable history; a copied/reopened scope is not a live
     // local owner grant. The selected scope is activated only by Apply.
     active_graph_scope_revision:Option<u64>,
+    #[cfg(test)] controlled_owner_reservations:BTreeMap<String,interactive_mode::ControlledScopeReservation>,
 }
 impl StudyStore {
     pub fn create(control_dir: &Path, title: &str, goal: &str) -> Result<Self> {
@@ -1743,6 +1744,7 @@ impl StudyStore {
             head: Head::default(),
             faulted: false,
             active_graph_scope_revision:None,
+            #[cfg(test)] controlled_owner_reservations:BTreeMap::new(),
         };
         store.load()?;
         Ok(store)
@@ -1812,6 +1814,15 @@ impl StudyStore {
             let previous = head.digest.clone();
             let seq = head.seq + 1;
             next.apply_with_interactive_admissions(seq,&action,true,launch,owner)?;
+            #[cfg(test)]
+            for reservation in self.controlled_owner_reservations.values(){
+                // Only the existing exact private Settlement proof may
+                // transition its own reserved row. All other authors,
+                // including sibling polling, must preserve its commitments.
+                if !reservation.is_settlement(&action,owner.is_some()){
+                    reservation.validate_scope(&next).context("Interactive owner writer scope reserved")?;
+                }
+            }
             let body = serde_json::to_string(&action)?;
             ensure!(
                 body.len() <= MAX_EVENT && head.bytes + body.len() as u64 <= MAX_JOURNAL,

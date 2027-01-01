@@ -215,3 +215,68 @@ across remote waits. The original test-only held-runner lane proves one
 two-input sequence but does not yet provide that asynchronous production
 reservation or Windows/native GUI acceptance. No role switch, automatic
 Coordinator trigger, generic send or public endpoint is authorized.
+
+
+## Alpha85 linked prerequisite and asynchronous scope-reservation follow-up
+
+Exact source `f616f1c78bfd074295b28f6417369bb1c8ceb6e8` (normally merged
+with Alpha85 dev) was built with the locked Research test graph. Four
+actual controlled Native/XML tests and six historical store/replay tests
+passed (10/10). This proves the preceding test-only same-worker
+continuation, real writer witness and owner-review lifetime; it does not
+authorize a production mode or provider. The ordinary production
+Plugin/Research graph still excludes the interactive fixture lane.
+
+The next **test-only** checkpoint consumes the exact original durable
+intent at its reviewed head, then holds a private move-only bounded
+writer observer in its own existing Active run. The sole StudyStore
+creates an ephemeral reservation from that consumed row. Every existing
+sole-writer append checks the forecast projection against the original
+actor, row sequence and claim, graph/agent receipt, checklist,
+dependency fences and original lifecycle prefix. Only an exact
+private reviewed settlement for that same row can transition it.
+Unrelated rows may advance the global head; no changed owner review is
+restamped and settlement still uses the current healthy head CAS.
+The reservation has no replay/open authority and is not persisted
+as a new queue or schema.
+
+The normal scheduler poll settles the real local writer observation
+before it projects this run's possible follow-up lifecycle suffix.
+It does not block the UI or sibling poll on a remote response. A
+before-writer guard checks the same approved owner lifetime, held
+lease, role and original live lifecycle prefix. Same-run owner input
+and checklist mutation remain blocked during the bounded reservation;
+the test-only signal path refuses a same-run request until admission
+settles. Cancellation, explicit owner retirement, timeout or ambiguous
+observation settles exact Uncertain (if the store can still write)
+and requests the existing worker close/reap. No resend and no new Ready
+window. A faulted store is left to the existing physical reaper and
+historical recovery. A positive local writer-generation bit is still
+not a provider result; the existing exact final logical terminal,
+completion report and actual worker join remain required for success.
+
+New real fixture (source pending linked acceptance; run in isolated
+Linux HOME/XDG/TMPDIR with local Python 3, no external provider):
+
+```sh
+cargo test --locked --offline -p litshop-research --lib \
+  study_runner::tests::actual_controlled_async_writer_reservation_allows_unrelated_task_progress_once \
+  -- --exact --nocapture
+```
+
+Both Native/XML use two actual controlled Researcher subprocesses.
+A's real before-writer callback is bounded and held while B's existing
+retained owner-input action advances the original scheduler journal.
+An exact-current-head owner edit of A's checklist through the existing
+store path is refused by the forecast reservation. Positive,
+cancellation and revoked-lifetime cases settle once after the sibling
+row, without a fabricated receipt or a repeat provider request.
+The sibling retains the original physical actor/epoch and explicitly
+completes its own reviewed next input. Fixture assertions cover actual
+subprocess/prompt counts, terminal outcome and exact journal reopen.
+An old synchronous fixture wrapper still runs the same reservation
+poll; no production API or UI is enabled. Production promotion
+requires separate actual native owner review integration, verified
+asynchronous author denial semantics (including production signals),
+and physical/native GUI acceptance. This is not a reusable paused
+provider, repeated owner queue, or automatic Coordinator continuation.

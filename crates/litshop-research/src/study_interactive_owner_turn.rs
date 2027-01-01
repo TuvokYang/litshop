@@ -117,6 +117,12 @@ impl AwaitCheckpoint{
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(in crate::study_scheduler) fn validate_reserved_scope(&self,mode:&InteractiveAttemptReceipt,record:&TaskRecord,
+        prefix:&LifecyclePrefix,checklist_sha:&str,dependency_sha:&str)->Result<()>{
+        self.validate(mode,record,prefix,checklist_sha,dependency_sha)
+    }
+
     /// Reconstruct the *actual* frozen lifecycle prefix from its existing
     /// lease snapshot, not a new scheduler state synthesized after review.
     /// This snapshot/check runs outside the SessionManager State mutex.
