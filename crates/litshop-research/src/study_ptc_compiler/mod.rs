@@ -17,7 +17,7 @@ pub use public_contract::DeclaredPtcContract;
 mod owner_compile_preview;
 pub use owner_compile_preview::{PtcCompilePreparation,PtcCompilePreview,PtcCompileNotAttempted};
 mod outer_package;
-pub use outer_package::{observe_outer_ptc_package,OuterPtcPackageObservation};
+pub use outer_package::{observe_outer_ptc_package,OuterPtcPackageObservation,OuterPtcInspectionIssue};
 mod outer_migration_preview;
 pub use outer_migration_preview::{preview_legacy_ptc_migration,PtcMigrationPreview,PtcMigrationDestination};
 
