@@ -324,13 +324,16 @@ impl UsageDisplay{
         format!("{}: {}",i18n::text("agent.live.context"),self.context_summary().unwrap_or_else(||"— / —".into()))
     }
     fn render(&self,status:Option<&SessionStatus>,local:&str,cx:&mut Context<AgentWindow>)->impl IntoElement{
+        let warning=status.is_some_and(|s|s.cache_reuse_warning_revision.is_some());
+        let session=status.map(|s|format!("{}-{}-{}",s.local_id,s.session_epoch,s.config_revision)).unwrap_or_else(||format!("draft-{local}"));
+        self.render_scoped("live-acp-usage",session,warning,cx)
+    }
+    fn render_scoped(&self,trigger_id:&'static str,session:String,warning:bool,cx:&App)->impl IntoElement + use<>{
         let ratio=context_ratio(self.context_used,self.context_size);
         let detail=self.clone();let palette=composer_palette(cx);
-        let warning=status.is_some_and(|s|s.cache_reuse_warning_revision.is_some());
         let mut tip=self.tooltip();
         if warning{tip.push('\n');tip.push_str(i18n::text("agent.live.cache-reuse-warning-label"));}
-        let session=status.map(|s|format!("{}-{}-{}",s.local_id,s.session_epoch,s.config_revision)).unwrap_or_else(||format!("draft-{local}"));
-        let trigger=Button::new("live-acp-usage").small().custom(flat_variant(cx)).rounded(px(COMPOSER_CONTROL_SIZE/2.))
+        let trigger=Button::new(trigger_id).small().custom(flat_variant(cx)).rounded(px(COMPOSER_CONTROL_SIZE/2.))
             .size(px(COMPOSER_CONTROL_SIZE)).px_0().tooltip(tip).child(context_ring_badged(ratio,22.,warning,palette));
         // Context usage only. Configuration belongs to the existing model
         // or Agent configuration selection, never this read-only ring.
@@ -340,6 +343,47 @@ impl UsageDisplay{
     }
 
 }
+/// Read-only native Coordinator view. The underlying actor belongs to
+/// NativeResearchOwnerRuntime, NOT AgentWindow's ordinary manager.
+pub(super) fn coordinator_composer_telemetry(view:&litshop_research::native_research_owner::NativeMainTelemetry,
+    epoch:&str,compact:bool,cx:&App)->Div{
+    let palette=composer_palette(cx);
+    let display=view.context.as_ref().map(|v|{
+        let breakdown=v.breakdown.as_ref().map(|b|[
+            ("agent.context.tools",b.tools),("agent.context.conversation",b.conversation),
+            ("agent.context.system",b.system_prompt),("agent.context.mcp",b.mcp),
+        ].into_iter().filter_map(|(key,count)|count.map(|n|(key,n))).collect()).unwrap_or_default();
+        UsageDisplay{context_used:Some(v.used),context_size:Some(v.size),breakdown,..Default::default()}
+    }).unwrap_or_default();
+    let scope=format!("native-main-{}-{}",epoch,view.config_revision);
+    let model_tip=||{
+        let mut rows=vec![approval_visible(view.model.as_deref().unwrap_or("—")),
+            format!("{}: {}",i18n::text("agent.live.context-window-choice"),view.context.as_ref().map(|v|compact_number(v.size)).unwrap_or_else(||"—".into()))];
+        if let Some(tier)=&view.context_tier{rows.push(format!("{}: {}",i18n::text("agent.live.context-tier"),approval_visible(tier)));}
+        rows.push(match &view.output_tier{Some(tier)=>format!("{}: {}",i18n::text("agent.live.output-tier"),approval_visible(tier)),None=>format!("{}: —",i18n::text("agent.live.max-output-choice"))});
+        let modes=view.capabilities.map(|p|[("agent.model.text-input",p.text),("agent.model.image-input",p.image),("agent.model.audio-input",p.audio),("agent.model.embedded-context",p.embedded_resource)]
+            .into_iter().filter_map(|(key,yes)|yes.then(||i18n::text(key))).collect::<Vec<_>>().join(" · ")).filter(|s|!s.is_empty()).unwrap_or_else(||"—".into());
+        rows.push(format!("{}: {modes}",i18n::text("agent.live.input-capabilities")));
+        rows.join("\n")
+    };
+    let quota=quota_badges(view.quota.as_ref());
+    let details=quota_lines(view.quota.as_ref());
+    let visible=quota_badge_text(&quota);
+    let quota_control=visible.map(|label|{
+        let tip=quota.iter().map(QuotaBadge::label).collect::<Vec<_>>().join("\n");
+        let trigger=flat_dropdown("native-main-quota","clock",&label,tip,true,compact,cx);
+        gpui_component::popover::Popover::new(SharedString::from(format!("{scope}-quota")))
+            .anchor(gpui::Corner::BottomRight).trigger(trigger).appearance(true).overlay_closable(true)
+            .content(move|_,_,_|div().id("native-main-quota-detail").w(px(320.)).max_h(px(320.)).overflow_y_scroll().flex().flex_col().gap_1()
+                .children(details.iter().map(|line|div().text_xs().child(line.clone()))))
+    });
+    div().flex().items_center().gap_1().min_w_0()
+        .children(view.model.as_ref().map(|model|readonly_current("native-main-model","agent",model_tip(),model,compact,palette)))
+        .children(view.effort.as_ref().map(|effort|readonly_current("native-main-effort","research",approval_visible(effort),effort,compact,palette)))
+        .children(quota_control)
+        .child(display.render_scoped("native-main-context-ring",scope,view.cache_warning,cx))
+}
+
 /// A neutral full circle when capacity is unknown. A reported zero is an
 /// empty track; a reported usage above capacity is visually full but its
 /// exact numeric overrun remains visible in the details.

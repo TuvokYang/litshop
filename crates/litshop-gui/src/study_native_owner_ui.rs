@@ -429,6 +429,7 @@ impl SchedulerUi{
     pub(super) fn poll_native_owner(&mut self)->bool{
         let main_selected=self.native_owner.main_selected;
         let before=self.native_owner.main_stamp();
+        let telemetry_before=self.native_owner.main.as_ref().and_then(|v|v.telemetry.clone());
         let manual_before=self.native_owner.manual.as_ref().map(|v|(v.epoch.clone(),v.header.chat.revision,v.active_turn,v.phase,v.archive_failed,v.worker_reaped,v.connection_failure));
         let mut changed=false;
         // Read only the actual live native resident view; durable delegation
@@ -478,6 +479,9 @@ impl SchedulerUi{
             }}
         }else{self.native_owner.main=None;self.native_owner.manual=None;self.native_owner.pending_main=false;self.native_owner.pending_manual=None;self.native_owner.group_status=None;self.native_owner.resident_view=None;self.native_owner.group_reviewed_summary=None;self.native_owner.main_live=None;self.native_owner.main_live_human=None;}
         let now=self.native_owner.main_stamp();
+        // Real idle usage/config/quota notifications are not changes to a
+        // one-use action nonce or scheduler progress, but must repaint.
+        changed|=telemetry_before.as_ref()!=self.native_owner.main.as_ref().and_then(|v|v.telemetry.as_ref());
         if let Some(v)=self.native_owner.main.as_ref(){self.native_owner.progress=Some(v.progress.clone());}
         let manual_now=self.native_owner.manual.as_ref().map(|v|(v.epoch.clone(),v.header.chat.revision,v.active_turn,v.phase,v.archive_failed,v.worker_reaped,v.connection_failure));
         if manual_before!=manual_now{
@@ -665,6 +669,10 @@ impl AgentWindow{
         let capability_scope=selection.clone();
         let capability_epoch=NativeControlStamp::current(state,main).map(|s|s.epoch);
         let capability_id=ui.main_id().map(str::to_owned);
+        let telemetry=if main&&present{
+            ui.main.as_ref().and_then(|view|view.telemetry.as_ref().map(|v|
+                session_controls::coordinator_composer_telemetry(v,&view.epoch,self.study_column.width()<600.,cx)))
+        }else{None};
         Some(div().w_full().flex_none().flex().justify_center().pb_3().child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).flex().flex_col().p_3()
             .child(Input::new(&input).appearance(false).disabled(!send&&!command_available).w_full())
             .children(command_available.then(||muted(i18n::text("study.replacement.command-hint"))))
@@ -682,6 +690,7 @@ impl AgentWindow{
                 .children(other_manual.then(||muted(i18n::text("study.native.other-manual-active"))))
                 .children(reclaim_stamp.filter(|_|!main&&send&&ui.main.as_ref().is_some_and(NativeMainView::can_send)).map(|stamp|button("native-manual-reclaim",i18n::action("study.native.reclaim")).on_click(cx.listener(move|this,_,_,cx|{let r=this.native_manual_reclaim(&stamp);this.report(r,cx);}))))
                 .child(div().flex_1())
+                .children(telemetry)
                 .children(close_stamp.filter(|_|close).map(|stamp|ds::chat_action(if main{"native-main-close"}else{"native-manual-close"},"close",i18n::action("study.agent.close"),true).on_click(cx.listener(move|this,_,_,cx|{let r=this.native_owner_close(&stamp);this.report(r,cx);}))))
                 .children(command_available.then(||session_controls::composer_action("native-manual-replacement","send",i18n::action("study.replacement.review"),command,true)
                     .on_click(cx.listener(move|this,_,w,cx|{if command{let result=this.open_replacement_dialog(&command_scope,w,cx);this.report(result,cx);}}))))

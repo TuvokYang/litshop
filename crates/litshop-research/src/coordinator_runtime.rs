@@ -342,6 +342,25 @@ impl MainCoordinatorSession{
         let mut rows=match &self.composer_surface{Some(surface)=>surface.composer_capabilities(uuid::Uuid::parse_str(project).ok()?,uuid::Uuid::parse_str(id).ok()?)?,None=>vec![]};
         rows.extend(self.composer_subagents.iter().cloned());Some(rows)
     }
+    /// Same already-observed status used by the native owner's view; no
+    /// second SessionManager, query, owner action, or new provider grant.
+    pub(crate) fn composer_telemetry(&self,sessions:&SessionManager,status:&SessionStatus,progress:&CoordinatorProgress,guard:&ResultGuard)
+        ->Option<crate::native_research_owner::NativeMainTelemetry>{
+        if self.closing||self.finished||!self.current()||progress.phase!=crate::study_scheduler::CoordinatorPhase::RecordedActive{return None;}
+        let actor=self.actor.as_ref()?;
+        if progress.actor.as_ref()!=Some(actor)||progress.project_id!=self.snapshot.id
+            ||progress.conversation_id!=self.id||actor.project_id!=self.snapshot.id||actor.project_generation!=self.snapshot.generation
+            ||actor.conversation_id!=self.id||status.local_id!=self.id||status.session_epoch!=actor.session_epoch
+            ||status.binding.profile_id!=actor.agent.profile_id||status.binding.profile_revision!=actor.agent.profile_revision
+            ||status.binding.executable_sha256!=actor.agent.executable_sha256||status.remote_id.is_none()
+            ||!matches!(status.phase,SessionPhase::Ready|SessionPhase::Running){return None;}
+        if !sessions.owned_worker_present(&self.id)||sessions.owned_worker_returned(&self.id){return None;}
+        let exact=sessions.project_main_status(&self.id,&self.snapshot.id,self.snapshot.generation)?;
+        if exact.session_epoch!=status.session_epoch||exact.config_revision!=status.config_revision||exact.runtime_revision!=status.runtime_revision
+            ||exact.phase!=status.phase||exact.binding!=status.binding{return None;}
+        let view=crate::native_research_owner::NativeMainTelemetry::from_status(&self.profile,status,guard)?;
+        (!sessions.owned_worker_returned(&self.id)).then_some(view)
+    }
     pub fn id(&self)->&str{&self.id}
     pub fn status(&self,sessions:&SessionManager)->Option<SessionStatus>{sessions.status(&self.id)}
     pub fn finished(&self)->bool{self.finished}
