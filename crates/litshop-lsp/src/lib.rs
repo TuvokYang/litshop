@@ -11,3 +11,4 @@ mod projection;
 pub use projection::{Diagnostic,DiagnosticCode,Severity,SemanticLegend,SemanticToken,NormalizedSemanticTokens,normalize_diagnostics,normalize_semantic_tokens,MAX_DIAGNOSTICS,MAX_SEMANTIC_TOKENS};
 mod client;
 pub use client::{LspClient,LspPhase,LspEvent,TextSync,ServerCapabilities,Feature,ProjectionUnavailable};
+pub mod language_registry;
