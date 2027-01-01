@@ -34,12 +34,11 @@ root stays retained until this reaping and archive verification. Accidental
 owner Drop performs best-effort shutdown/reaping in its own background
 worker and retains the journal/root, never auto-deletes data.
 
-Current cleanup admits **only the three fixed host-created empty directories**.
+Final directory cleanup admits **only the three fixed host-created empty directories**.
 It does not invoke recursive delete. A regular file, link, mount, arbitrary
 directory, uncommitted result or unknown member leaves cleanup pending for
-explicit inspection/archival. No artifact store/receipt is invented by this
-module. A future actual committed-artifact port must verify exact retained
-bytes before it can permit retiring selected temporary files. A failed or
+explicit inspection/archival. The separately merged actual committed-artifact port verifies exact retained
+bytes before it permits retiring each explicitly selected temporary file. A failed or
 interrupted cleanup cannot be reported as Cleaned.
 
 Windows/macOS native secure private-root deletion is not established here;
@@ -64,3 +63,20 @@ or new task. The real archive witness verifies full transcript digest and
 exact chat/epoch before cleanup. The controlled two-turn fixture uses the
 actual ACP protocol and verifies one actor spawn, explicit close/reap, four
 actual durable chat messages, unarchived-file retention and fixed root cleanup.
+
+An explicitly selected, approved regular artifact can now be copied into
+the actual durable QuickChatCatalog SQLite BLOB index. It is not classified
+as provider-authored merely because it was found under the private root.
+The host pins the separate canonical archive DB path before opening.
+The sealed file retains exact relative location, source identity, full SHA
+and size. Retirement rechecks the reaped lease, durable BLOB, archive
+transcript witness and selected source. It uses a create-new quarantine
+inside the held private session directory and RENAME_NOREPLACE. A changed
+or ambiguous moved inode or content is retained in quarantine, never
+deleted. On success the exact quarantined inode's full bytes are rechecked
+and the durable archive is verified again before its single unlink.
+No recursive removal, unknown file deletion or automatic path retry.
+Same-UID races after the last kernel pathname check are not an independent
+OS sandbox; no hostile descendant isolation is claimed by this patch.
+Read-only bounded pending-journal inspection is available after restart;
+there is no automatic recovery deletion or presumed former process death.

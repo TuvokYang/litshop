@@ -147,33 +147,86 @@ impl PrivateRoot{
         Self::verify_member(&self.session,"workspace",&self.workspace)?;Self::verify_member(&self.workspace,"tmp",&self.tmp)?;
         ensure!(identity(&ordinary_dir(&self.path)?)?==identity(&self.workspace)?,"Quick Assistant workspace changed");Ok(())
     }
-    /// Exact selected regular file under the reaped workspace. O_PATH
-    /// pins the original inode before opening it for data, avoiding an
-    /// accidental open of a replaced FIFO/device. No symlinks or mounts.
-    pub(super) fn read_candidate(&self,path:&str,max_bytes:usize)->Result<super::quick_assistant_lifecycle::QuickArtifactCandidate>{
-        use super::quick_assistant_lifecycle::QuickArtifactCandidate;
-        ensure!((1..=16*1024*1024).contains(&max_bytes),"Quick Assistant artifact byte limit");
-        self.verify_current()?;
+    fn artifact_parent(&self,path:&str)->Result<(File,CString)>{
         let mut members=path.split('/').collect::<Vec<_>>();
         let name=members.pop().context("Empty Quick Assistant artifact path")?;
         ensure!(members.len()<=32,"Quick Assistant artifact path too deep");
         let mut parent=self.workspace.try_clone()?;
         for component in members{
-            let next=open_at(&parent,&cstr(component)?,libc::O_PATH|libc::O_DIRECTORY,0)?;
+            let next=open_at(&parent,&cstr(component)?,libc::O_RDONLY|libc::O_DIRECTORY,0)?;
             let m=next.metadata()?;ensure!(m.is_dir()&&m.uid()==unsafe{libc::geteuid()},"Foreign Quick Assistant artifact directory");
             parent=next;
         }
-        let leaf=cstr(name)?;
+        Ok((parent,cstr(name)?))
+    }
+    /// Exact selected regular file under the reaped workspace. O_PATH
+    /// pins the original inode before opening it for data, avoiding an
+    /// accidental open of a replaced FIFO/device. No symlinks or mounts.
+    pub(super) fn read_candidate(&self,path:&str,max_bytes:usize)->Result<super::quick_assistant_lifecycle::QuickArtifactCandidate>{
+        ensure!((1..=16*1024*1024).contains(&max_bytes),"Quick Assistant artifact byte limit");
+        self.verify_current()?;
+        let (parent,leaf)=self.artifact_parent(path)?;
         let pinned=open_at(&parent,&leaf,libc::O_PATH,0)?;
-        let stamp=artifact_stamp(&pinned,max_bytes)?;
-        // /proc/self/fd addresses the already held regular inode, not an
-        // agent path. Absence of proc or inconsistent stat fails closed.
-        let mut file=File::open(format!("/proc/self/fd/{}",pinned.as_raw_fd()))?;
-        ensure!(artifact_stamp(&file,max_bytes)?==stamp,"Quick Assistant artifact identity changed");
-        let mut bytes=Vec::new();Read::by_ref(&mut file).take((max_bytes+1) as u64).read_to_end(&mut bytes)?;
-        ensure!(bytes.len()<=max_bytes&&bytes.len() as u64==file.metadata()?.len()&&artifact_stamp(&file,max_bytes)?==stamp,"Quick Assistant artifact changed while read");
-        ensure!(artifact_stamp(&open_at(&parent,&leaf,libc::O_PATH,0)?,max_bytes)?==stamp,"Quick Assistant artifact name changed");
-        self.verify_current()?;Ok(QuickArtifactCandidate{bytes,identity:stamp})
+        let candidate=read_pinned_artifact(&pinned,max_bytes)?;
+        let (named_parent,named_leaf)=self.artifact_parent(path)?;
+        ensure!(identity(&parent)?==identity(&named_parent)?
+            &&artifact_stamp(&open_at(&named_parent,&named_leaf,libc::O_PATH,0)?,max_bytes)?==candidate.identity,
+            "Quick Assistant artifact name changed");
+        self.verify_current()?;Ok(candidate)
+    }
+    /// Only an actual verified durable archive receipt may reach this
+    /// member retire path. Quarantine a single exact selected entry with
+    /// no replacement; check the moved inode AND complete bytes before
+    /// deleting. On any ambiguity keep the quarantined entry for review.
+    /// No recursive deletion or arbitrary path authority.
+    pub(super) fn retire_artifact(&mut self,path:&str,expected_identity:&str,expected_bytes:u64,expected_sha:&str,verify_archive:impl Fn()->Result<()>)->Result<()>{
+        use sha2::{Digest,Sha256};
+        const MAX:usize=16*1024*1024;
+        ensure!(self.last.phase==QuickAssistantPhase::CleanupPending,"Quick Assistant archive not settled");
+        self.verify_current()?;verify_archive()?;
+        let (parent,leaf)=self.artifact_parent(path)?;
+        let pinned=open_at(&parent,&leaf,libc::O_PATH,0)?;
+        let before=read_pinned_artifact(&pinned,MAX)?;
+        let digest=|bytes:&[u8]|format!("{:x}",Sha256::digest(bytes));
+        ensure!(before.identity==expected_identity&&before.bytes.len() as u64==expected_bytes&&digest(&before.bytes)==expected_sha,"Archived Quick Assistant source changed");
+        let (current_parent,current_leaf)=self.artifact_parent(path)?;
+        ensure!(identity(&parent)?==identity(&current_parent)?&&artifact_stamp(&open_at(&current_parent,&current_leaf,libc::O_PATH,0)?,MAX)?==before.identity,"Quick Assistant selected name changed");
+        verify_archive()?;self.verify_current()?;
+        let quarantine_name=format!("retiring-{}",Uuid::new_v4());
+        let quarantine=create_dir(&self.session,&quarantine_name)?;
+        let member=cstr("member")?;
+        let (release_parent,release_leaf)=self.artifact_parent(path)?;
+        ensure!(identity(&release_parent)?==identity(&parent)?
+            &&artifact_stamp(&open_at(&release_parent,&release_leaf,libc::O_PATH,0)?,MAX)?==before.identity,
+            "Quick Assistant selected source changed before retirement");
+        // Atomic move only within the reviewed private physical filesystem;
+        // if a same-owner replacement won the race, the moved inode will
+        // differ below. Leave it quarantined, never unlink that replacement.
+        if unsafe{libc::syscall(libc::SYS_renameat2,release_parent.as_raw_fd(),release_leaf.as_ptr(),quarantine.as_raw_fd(),member.as_ptr(),1u32)}!=0{
+            let error=std::io::Error::last_os_error();
+            // Remove only an actually empty allocated quarantine if the
+            // rename did not commit, never any contents.
+            if Self::verify_member(&self.session,&quarantine_name,&quarantine).is_ok()&&only_names(&quarantine,&[]).unwrap_or(false){let _=remove_dir(&self.session,&quarantine_name);}
+            return Err(error).context("Quick Assistant artifact retirement move refused")
+        }
+        quarantine.sync_all()?;parent.sync_all()?;self.session.sync_all()?;
+        let moved=open_at(&quarantine,&member,libc::O_PATH,0)?;
+        ensure!(identity(&moved)?==identity(&pinned)?,"Quick Assistant artifact retirement uncertain; quarantined member retained");
+        let after=read_pinned_artifact(&moved,MAX)?;
+        // rename may change ctime; compare retained physical inode, size,
+        // full bytes and the already committed content SHA.
+        ensure!(after.bytes.len() as u64==expected_bytes&&digest(&after.bytes)==expected_sha&&after.bytes==before.bytes,
+            "Quick Assistant artifact retirement uncertain; quarantined member retained");
+        verify_archive()?;self.verify_current()?;Self::verify_member(&self.session,&quarantine_name,&quarantine)?;
+        ensure!(artifact_stamp(&open_at(&quarantine,&member,libc::O_PATH,0)?,MAX)?==after.identity,"Quick Assistant quarantined name changed");
+        // Same-user external races after this last check cannot be made a
+        // general OS sandbox. The direct actor has been joined; only this
+        // new private quarantined file name is eligible for unlink.
+        if unsafe{libc::unlinkat(quarantine.as_raw_fd(),member.as_ptr(),0)}!=0{return Err(std::io::Error::last_os_error()).context("Quick Assistant quarantined artifact unlink failed")}
+        quarantine.sync_all()?;
+        Self::verify_member(&self.session,&quarantine_name,&quarantine)?;
+        ensure!(only_names(&quarantine,&[])?&&remove_dir(&self.session,&quarantine_name)?,"Quick Assistant quarantine not empty; retained");
+        self.session.sync_all()?;self.verify_current()?;Ok(())
     }
     /// Refuse even a single unclassified entry, including a symlink,
     /// mount point, arbitrary empty directory, or partially archived file.
@@ -203,6 +256,14 @@ impl PrivateRoot{
         if !remove_dir(&self.base,&self.session_name)?{return Ok(false)}
         self.removed_session=true;self.base.sync_all()?;self.verify_base()?;Ok(true)
     }
+}
+fn read_pinned_artifact(pinned:&File,max_bytes:usize)->Result<super::quick_assistant_lifecycle::QuickArtifactCandidate>{
+    let stamp=artifact_stamp(pinned,max_bytes)?;
+    let mut file=File::open(format!("/proc/self/fd/{}",pinned.as_raw_fd()))?;
+    ensure!(artifact_stamp(&file,max_bytes)?==stamp,"Quick Assistant artifact identity changed");
+    let mut bytes=Vec::new();Read::by_ref(&mut file).take((max_bytes+1) as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len()<=max_bytes&&bytes.len() as u64==file.metadata()?.len()&&artifact_stamp(&file,max_bytes)?==stamp,"Quick Assistant artifact changed while read");
+    Ok(super::quick_assistant_lifecycle::QuickArtifactCandidate{bytes,identity:stamp})
 }
 fn artifact_stamp(file:&File,max_bytes:usize)->Result<String>{
     let m=file.metadata()?;
@@ -242,7 +303,10 @@ fn only_names(dir:&File,expected:&[&str])->Result<bool>{
 pub(super) fn inspect(base:&Path,lease_id:Uuid)->Result<QuickAssistantState>{
     ensure!(lease_id.get_version_num()==4&&base.file_name().and_then(|v|v.to_str())==Some("quick-assistant-transient"),"Invalid Quick Assistant journal identity");
     let dir=ordinary_dir(base)?;owned_dir(&dir)?;
-    let mut f=open_at(&dir,&cstr(&format!("lease-{lease_id}.jsonl"))?,libc::O_RDONLY,0)?;
+    inspect_at(&dir,lease_id)
+}
+fn inspect_at(dir:&File,lease_id:Uuid)->Result<QuickAssistantState>{
+    let mut f=open_at(dir,&cstr(&format!("lease-{lease_id}.jsonl"))?,libc::O_RDONLY,0)?;
     let m=f.metadata()?;ensure!(m.is_file()&&m.nlink()==1&&m.uid()==unsafe{libc::geteuid()}&&m.permissions().mode()&0o777==0o600&&m.len()<=JOURNAL_LIMIT,"Invalid Quick Assistant journal");
     let mut bytes=Vec::new();Read::by_ref(&mut f).take(JOURNAL_LIMIT+1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64<=JOURNAL_LIMIT&&bytes.ends_with(b"\n"),"Incomplete Quick Assistant journal");
@@ -253,6 +317,28 @@ pub(super) fn inspect(base:&Path,lease_id:Uuid)->Result<QuickAssistantState>{
         prior=Some(state);
     }
     prior.context("Empty Quick Assistant journal")
+}
+
+pub(super) fn inspect_pending(base:&Path)->Result<Vec<QuickAssistantState>>{
+    match fs::symlink_metadata(base){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(vec![]),Err(e)=>return Err(e.into()),_=>{}}
+    let dir=ordinary_dir(base)?;owned_dir(&dir)?;
+    let start=identity(&dir)?;
+    let mut pending=Vec::new();
+    for (index,entry) in fs::read_dir(base)?.enumerate(){
+        ensure!(index<4096,"Quick Assistant recovery directory exceeds observation bound");
+        let name=entry?.file_name();
+        let Some(name)=name.to_str()else{continue};
+        let Some(id)=name.strip_prefix("lease-").and_then(|v|v.strip_suffix(".jsonl"))else{continue};
+        let raw=id;let id=Uuid::parse_str(raw).context("Unrecognized Quick Assistant recovery marker")?;
+        ensure!(id.get_version_num()==4&&id.to_string()==raw,"Unrecognized Quick Assistant recovery marker");
+        let state=inspect_at(&dir,id)?;
+        if state.phase!=QuickAssistantPhase::Cleaned{
+            ensure!(pending.len()<256,"Quick Assistant pending inspection exceeds bound");
+            pending.push(state)
+        }
+    }
+    ensure!(identity(&ordinary_dir(base)?)?==start,"Quick Assistant recovery root changed");
+    pending.sort_by_key(|s|s.lease_id);Ok(pending)
 }
 
 #[cfg(test)]mod tests{
@@ -288,6 +374,7 @@ pub(super) fn inspect(base:&Path,lease_id:Uuid)->Result<QuickAssistantState>{
         assert!(root.remove_empty_tree()?);
         state.phase=QuickAssistantPhase::Cleaned;root.append(&state)?;
         assert_eq!(inspect(&base,state.lease_id)?.phase,QuickAssistantPhase::Cleaned);
+        assert_eq!(inspect_pending(&base)?.iter().map(|s|s.lease_id).collect::<Vec<_>>(),vec![other_state.lease_id]);
         assert!(!root.workspace().exists()&&other.workspace().exists());
         assert_eq!(fs::read(lib.join("keep"))?,b"library");assert_eq!(fs::read(study.join("keep"))?,b"study");
         Ok(())

@@ -209,17 +209,22 @@ impl QuickChatWriter{
 pub struct QuickChatArchiveWitness{catalog:PathBuf,header:ChatHeader,state:State,transcript_sha256:[u8;32]}
 impl QuickChatArchiveWitness{
     pub fn chat_id(&self)->&str{&self.header.id}
+    pub(crate) fn catalog_path(&self)->&Path{&self.catalog}
     pub fn session_epoch(&self)->Option<&str>{self.state.epoch.as_deref()}
     pub fn revision(&self)->u64{self.header.revision}
     pub fn message_count(&self)->usize{self.header.message_count}
-    pub fn verify(&self,db:&ChatCatalog)->Result<()>{
-        ensure!(db.path==self.catalog&&self.state.final_outcome.is_some(),"Quick archive belongs to another catalog");
-        let tx=db.db.unchecked_transaction()?;
-        let row=ChatCatalog::read(&tx,&self.header.id)?.context("Missing quick transcript")?;
+    pub(super) fn verify_connection(&self,db:&Connection,path:&Path)->Result<()>{
+        ensure!(path==self.catalog&&self.state.final_outcome.is_some(),"Quick archive belongs to another catalog");
+        let row=ChatCatalog::read(db,&self.header.id)?.context("Missing quick transcript")?;
         let digest:[u8;32]=Sha256::digest(encode(&row)?).into();
         ensure!(ChatHeader::from_record(&row)==self.header&&digest==self.transcript_sha256
-            &&state(&tx,&self.header.id)?.as_ref()==Some(&self.state),"Finalized quick archive changed");
-        check_header(&self.header)?;tx.commit()?;Ok(())
+            &&state(db,&self.header.id)?.as_ref()==Some(&self.state),"Finalized quick archive changed");
+        check_header(&self.header)
+    }
+    pub fn verify(&self,db:&ChatCatalog)->Result<()>{
+        let tx=db.db.unchecked_transaction()?;
+        self.verify_connection(&tx,&db.path)?;
+        tx.commit()?;Ok(())
     }
     pub fn verify_persisted(&self)->Result<()>{self.verify(&ChatCatalog::open_readonly(&self.catalog)?)}
 }
