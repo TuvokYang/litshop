@@ -55,3 +55,25 @@ The daemon opt-in test uses the existing
 These results prove the specified read and projection paths; they do not
 activate a desktop WebView launcher, a renderer write lane, scheduled
 interactive task admission, an external provider, or Windows GUI acceptance.
+
+## Actual canonical shell and native menu acceptance
+
+- Canonical menu source `fd8fa99150ceda6a5a92bbf238ef118e089b1855` and
+  exact asset closure correction `671fcfba1a4f75864a4126fee838b17585e30f47`:
+  the combined browser build passed, including the complete explicitly served
+  module closure and real localhost library/task daemon reads (2/2 targeted
+  cases, using a controlled populated library fixture). The shared WebView
+  suite reported 147 passed and one skipped (148 total).
+- Native owner menu source `8221f72c4089dbc19bbb4c12a3a32b6f120eda78`,
+  combined candidate `cc05ebf3b0f05fd082150d846159e3b058ea7884`:
+  the full locked GUI test build completed in 4m22s. Native menu workflow
+  parity 1/1, native menu owner scope/replay/closed-wire tests 3/3, and
+  design-system tests 4/4 passed. Existing GPUI actions use the single typed
+  dispatcher and the original guarded handlers. The new menu capability
+  is only permission to request a handler through a trusted native owner;
+  no renderer-provided approvals or generic mutations are accepted.
+
+The native menu owner tests exercise the guarded presentation/dispatch
+boundary, not a physical WebView2 launch. The actual preview acceptance was
+read-only. No desktop WebView IPC registration, native write capability,
+external provider operation, or Windows physical GUI acceptance is claimed.
