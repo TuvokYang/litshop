@@ -15,19 +15,8 @@ import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from '.
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
 import {BrowserNotificationInbox,notificationText,notificationSource,notificationFocusAfterUpdate,type NotificationFocus} from './browser-notifications.js';
 import {BrowserReadHost,workbenchHostMode,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type BrowserReadHostMode,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type SealedResultLibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
+import {WorkbenchMenuDispatcher} from './workbench-menu.js';
 type Mode='library'|'research';
-// Exact native desktop_app_menu order and full i18n labels; no invented
-// command labels. Only the currently wired read-only navigation can execute.
-type MenuEntry={zh:string;en:string;action?:'library'|'research'|'inspector'|'agent-settings'};
-type Menu={zh:string;en:string;entries:MenuEntry[]};
-const menus:Menu[]=[
- {zh:'文件',en:'File',entries:[{zh:'新建文献',en:'New literature item'},{zh:'导入文献包…',en:'Import literature package…'},{zh:'导出文献包…',en:'Export literature package…'},{zh:'从 Zotero 导入…',en:'Import from Zotero…'},{zh:'文献库配置',en:'Library configuration'}]},
- {zh:'编辑',en:'Edit',entries:[{zh:'查找',en:'Find'},{zh:'高级搜索',en:'Advanced search'},{zh:'批量编辑',en:'Batch edit'},{zh:'重复文献',en:'Find duplicate literature'},{zh:'设置',en:'Settings'}]},
- {zh:'视图',en:'View',entries:[{zh:'文献库',en:'Library',action:'library'},{zh:'显示 / 隐藏右侧栏',en:'Toggle inspector',action:'inspector'},{zh:'更多 / 默认列',en:'More / default columns'},{zh:'显示 / 隐藏阅读导航',en:'Toggle reader navigation'}]},
- {zh:'工具',en:'Tools',entries:[{zh:'同步',en:'Synchronization'},{zh:'备份与恢复',en:'Backup and recovery'},{zh:'插件',en:'Plugins'},{zh:'引用',en:'Citations'},{zh:'文献获取',en:'Literature capture'},{zh:'研究工作台',en:'Research workspace',action:'research'},{zh:'打开浮动 Agent 对话',en:'Open floating Agent chat'},{zh:'Agent 配置',en:'Agent settings',action:'agent-settings'},{zh:'高级操作',en:'Advanced operations'}]},
- {zh:'帮助',en:'Help',entries:[{zh:'关于 litshop',en:'About litshop'}]},
-];
-
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
 export type BrowserWorkbenchHost=BrowserReadHostMode;
@@ -40,6 +29,11 @@ export class BrowserWorkbench{
  private openMenu?:number;
  private locale:'zh-CN'|'en-US'=document.documentElement.lang.startsWith('en')?'en-US':'zh-CN';
  private inspectorVisible=true;
+ private readonly menuDispatcher=new WorkbenchMenuDispatcher({
+  'show-library':()=>{void this.switchMode('library')},'show-research':()=>{void this.switchMode('research')},
+  'toggle-inspector':()=>{this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)},
+  'agent-settings':()=>this.openSettings()
+ });
  private nav=el('nav','browser-nav');
  private sidebar=el('aside','browser-sidebar');
  private tree=el('div','browser-tree');
@@ -94,17 +88,18 @@ export class BrowserWorkbench{
  }
  private glyph(name:string){const image=el('img','browser-glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
  private renderMenu(){
-  this.menuBar.replaceChildren();const label=(entry:{zh:string;en:string})=>this.locale==='en-US'?entry.en:entry.zh;
-  menus.forEach((menu,index)=>{
-   const drop=el('div','dropdown');const trigger=button(label(menu),()=>{this.openMenu=this.openMenu===index?undefined:index;this.renderMenu()},'ghost menu-trigger');
+  this.menuBar.replaceChildren();const view=this.menuDispatcher.present(this.locale,this.mode);
+  view.sections.forEach((menu,index)=>{
+   const drop=el('div','dropdown');const trigger=button(menu.label,()=>{this.openMenu=this.openMenu===index?undefined:index;this.renderMenu()},'ghost menu-trigger');
    trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-expanded',String(this.openMenu===index));trigger.setAttribute('role','menuitem');drop.append(trigger);
    if(this.openMenu===index){const popup=el('div','popup');popup.setAttribute('role','menu');
-    for(const entry of menu.entries){const action=entry.action;const item=button(label(entry),()=>{
-     this.openMenu=undefined;this.renderMenu();
-     if(action==='library'||action==='research')void this.switchMode(action);
-     else if(action==='inspector'){this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)}
-     else if(action==='agent-settings')this.openSettings()
-    },'ghost');item.setAttribute('role','menuitem');item.disabled=!action||(action==='inspector'&&this.mode!=='library');popup.append(item)}
+    // Preserve the existing menu DOM and styles. Native logical groups
+    // define order only; no additional visual containers are introduced.
+    for(const entry of menu.groups.flat()){const item=button(entry.label,()=>{
+     this.openMenu=undefined;
+     this.menuDispatcher.dispatch(view,entry.action);
+     this.renderMenu();
+    },'ghost');item.setAttribute('role','menuitem');item.disabled=!entry.enabled;popup.append(item)}
     popup.onkeydown=e=>{if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;e.preventDefault();const options=[...popup.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];const current=options.indexOf(document.activeElement as HTMLButtonElement);if(options.length)options[(current+(e.key==='ArrowDown'?1:options.length-1))%options.length]?.focus()};
     drop.append(popup);
    }this.menuBar.append(drop);

@@ -23,7 +23,9 @@ test('canonical browser modules form a complete explicitly served closure',async
       const source=asset.body.toString('utf8');
       for(const match of source.matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/([a-zA-Z0-9_-]+\.js)['"]/g))pending.push(match[1]);
     }
-    for(const name of ['browser-notifications.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js'])assert(seen.has(name));
+    for(const name of ['browser-notifications.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','workbench-menu.js'])assert(seen.has(name));
+    // Shared Composer imports this contract in the combined native/read shell.
+    assert.equal(live.get('/native-research-contract.js')?.type,'text/javascript; charset=utf-8');
     assert.equal(live.get('/package.json'),undefined);assert.equal(live.get('/../package.json'),undefined);
   }finally{await live.close();}
 });
