@@ -5,7 +5,7 @@
 use crate::{
     language_registry::{language_for_path,DocumentBinding,FileLanguage,LanguageServerRegistry,LaunchSpec},
     Diagnostic,DiagnosticCode,DocumentStamp,DocumentUri,Feature,LspClient,LspEvent,LspPhase,
-    OffsetRange,ProjectionUnavailable,Range,ServerCapabilities,Severity,TextSnapshot,
+    OffsetRange,ProjectionUnavailable,Range,ServerCapabilities,Severity,TextSnapshot,NormalizedSemanticTokens,
 };
 use anyhow::{ensure,Context,Result};
 use serde::Serialize;
@@ -16,6 +16,7 @@ use uuid::Uuid;
 const MAX_EDITOR_BYTES:usize=2*1024*1024;
 const MAX_EDITOR_LINES:usize=50_000;
 const MAX_EDITOR_DIAGNOSTICS:usize=1024;
+const MAX_EDITOR_TOKENS:usize=32_768;
 const MAX_SAFE_SEQUENCE:u64=9_007_199_254_740_991;
 
 /// The actual native process backend owns the reviewed executable, stdio
@@ -49,23 +50,34 @@ pub struct EditorDiagnostic{
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
 pub struct EditorBytes{pub start:usize,pub end:usize}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
-#[serde(tag="kind",rename_all="camelCase")]
-pub enum EditorUpdate{Diagnostics{items:Option<Vec<EditorDiagnostic>>}}
+#[serde(rename_all="camelCase")]
+pub struct EditorSemanticToken{
+    pub range:Range,pub bytes:EditorBytes,pub token_type:String,pub modifiers:Vec<String>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(tag="kind",rename_all="camelCase",rename_all_fields="camelCase")]
+pub enum EditorUpdate{
+    Diagnostics{items:Option<Vec<EditorDiagnostic>>},
+    SemanticTokens{tokens:Option<Vec<EditorSemanticToken>>,result_id:Option<String>},
+}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
 pub struct EditorFrame{pub stamp:EditorStamp,pub sequence:u64,pub update:EditorUpdate}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum DiagnosticStatus{Awaiting,Observed,Unavailable(ProjectionUnavailable)}
 pub struct DiagnosticView<'a>{pub status:DiagnosticStatus,pub frame:Option<&'a EditorFrame>}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum SemanticStatus{Awaiting,Observed,Unavailable(ProjectionUnavailable)}
+pub struct SemanticView<'a>{pub status:SemanticStatus,pub frame:Option<&'a EditorFrame>}
 
 #[derive(Debug,PartialEq)]
 pub enum ServiceEvent{
     Initialized(ServerCapabilities),
-    DiagnosticsUpdated(EditorStamp),
+    DiagnosticsUpdated(EditorStamp),SemanticTokensUpdated(EditorStamp),
     Ignored,ServerRequestDenied,Shutdown,Failed,
 }
 struct DocumentOwner{
     file:DocumentBinding,protocol:DocumentStamp,editor:EditorStamp,text_hash:[u8;32],
-    status:DiagnosticStatus,frame:Option<EditorFrame>,
+    status:DiagnosticStatus,frame:Option<EditorFrame>,semantic_status:SemanticStatus,semantic_frame:Option<EditorFrame>,
 }
 pub struct LspService<T:OwnedLspStdio>{
     launch:LaunchSpec,transport:T,client:LspClient,documents:BTreeMap<Uuid,DocumentOwner>,
@@ -111,6 +123,21 @@ fn editor_diagnostics(rows:Vec<Diagnostic>)->Option<Vec<EditorDiagnostic>>{
         }),message:row.message,source:row.source,code});
     }
     Some(out)
+}
+/// Preserve exact normalized labels and ranges and apply the stricter
+/// renderer budget; an oversized batch remains unavailable, not partial.
+fn editor_semantics(result:NormalizedSemanticTokens)->Option<(Vec<EditorSemanticToken>,Option<String>)>{
+    if result.tokens.len()>MAX_EDITOR_TOKENS{return None}
+    let mut total=0usize;let mut out=Vec::with_capacity(result.tokens.len());
+    for token in result.tokens{
+        total=total.saturating_add(token.token_type.len()).saturating_add(token.modifiers.iter().map(String::len).sum::<usize>());
+        if total>MAX_EDITOR_BYTES||token.modifiers.len()>32{return None}
+        let OffsetRange{start,end}=token.bytes;
+        out.push(EditorSemanticToken{range:token.range,bytes:EditorBytes{start,end},token_type:token.token_type,modifiers:token.modifiers});
+    }
+    // Every editor frame is a full normalized replacement. Keep the
+    // provider-owned result ID private to the delta protocol cache.
+    Some((out,None))
 }
 impl<T:OwnedLspStdio>LspService<T>{
     /// Consumes the exact explicit launch approval and invokes only the
@@ -166,7 +193,7 @@ impl<T:OwnedLspStdio>LspService<T>{
         let result={let (_,writer)=self.transport.io();self.client.did_open(writer,uri,self.launch.language().wire(),revision,text)};
         let protocol=self.protocol_result(result)?;
         let editor=editor_stamp(id,&protocol);
-        self.documents.insert(id,DocumentOwner{file,protocol,editor:editor.clone(),text_hash:hash,status:DiagnosticStatus::Awaiting,frame:None});
+        self.documents.insert(id,DocumentOwner{file,protocol,editor:editor.clone(),text_hash:hash,status:DiagnosticStatus::Awaiting,frame:None,semantic_status:SemanticStatus::Awaiting,semantic_frame:None});
         self.check_authority(registry)?;Ok(editor)
     }
     fn protocol_result<U>(&mut self,result:Result<U>)->Result<U>{
@@ -188,13 +215,19 @@ impl<T:OwnedLspStdio>LspService<T>{
         let protocol=self.protocol_result(result)?;
         let id=expected.document_id;let editor=editor_stamp(id,&protocol);
         let doc=self.documents.get_mut(&id).context("LSP editor retired")?;
-        doc.protocol=protocol;doc.editor=editor.clone();doc.text_hash=hash;doc.status=DiagnosticStatus::Awaiting;doc.frame=None;
+        doc.protocol=protocol;doc.editor=editor.clone();doc.text_hash=hash;doc.status=DiagnosticStatus::Awaiting;doc.frame=None;doc.semantic_status=SemanticStatus::Awaiting;doc.semantic_frame=None;
         self.check_authority(registry)?;Ok(editor)
     }
     pub fn request_diagnostics(&mut self,registry:&LanguageServerRegistry,expected:&EditorStamp)->Result<crate::RpcId>{
         self.check_authority(registry)?;
         let stamp=self.expected(expected)?.protocol.clone();
         let result={let (_,writer)=self.transport.io();self.client.request_diagnostics(writer,&stamp)};
+        self.protocol_result(result)
+    }
+    pub fn request_semantic_tokens(&mut self,registry:&LanguageServerRegistry,expected:&EditorStamp)->Result<crate::RpcId>{
+        self.check_authority(registry)?;
+        let stamp=self.expected(expected)?.protocol.clone();
+        let result={let (_,writer)=self.transport.io();self.client.request_semantic_tokens(writer,&stamp)};
         self.protocol_result(result)
     }
     pub fn close_document(&mut self,registry:&LanguageServerRegistry,expected:&EditorStamp)->Result<()>{
@@ -217,6 +250,17 @@ impl<T:OwnedLspStdio>LspService<T>{
         doc.frame=Some(EditorFrame{stamp:doc.editor.clone(),sequence,update:EditorUpdate::Diagnostics{items}});
         Ok(ServiceEvent::DiagnosticsUpdated(doc.editor.clone()))
     }
+    fn semantic_update(&mut self,stamp:DocumentStamp,result:Option<NormalizedSemanticTokens>,reason:Option<ProjectionUnavailable>)->Result<ServiceEvent>{
+        if !self.client.is_current(&stamp){return Ok(ServiceEvent::Ignored)}
+        let Some(doc)=self.documents.values_mut().find(|d|d.protocol==stamp)else{return Ok(ServiceEvent::Ignored)};
+        let (tokens,result_id,status)=if let Some((tokens,id))=result.and_then(editor_semantics){
+            (Some(tokens),id,SemanticStatus::Observed)
+        }else{(None,None,SemanticStatus::Unavailable(reason.unwrap_or(ProjectionUnavailable::Malformed)))};
+        let sequence=self.sequence.checked_add(1).filter(|s|*s<=MAX_SAFE_SEQUENCE).context("Editor projection sequence exhausted")?;
+        self.sequence=sequence;doc.semantic_status=status;
+        doc.semantic_frame=Some(EditorFrame{stamp:doc.editor.clone(),sequence,update:EditorUpdate::SemanticTokens{tokens,result_id}});
+        Ok(ServiceEvent::SemanticTokensUpdated(doc.editor.clone()))
+    }
     /// Single owner-worker receive. A stale event cannot acquire editor
     /// authority. A source/path/config change while waiting invalidates the
     /// connection before any projection is returned. No fabricated version.
@@ -232,6 +276,8 @@ impl<T:OwnedLspStdio>LspService<T>{
             LspEvent::Initialized(c)=>Ok(ServiceEvent::Initialized(c)),
             LspEvent::Diagnostics{stamp,items}=>self.diagnostic_update(stamp,Some(items),None),
             LspEvent::Unavailable{stamp,feature:Feature::Diagnostics,reason}=>self.diagnostic_update(stamp,None,Some(reason)),
+            LspEvent::SemanticTokens{stamp,result}=>self.semantic_update(stamp,Some(result),None),
+            LspEvent::Unavailable{stamp,feature:Feature::SemanticTokens,reason}=>self.semantic_update(stamp,None,Some(reason)),
             LspEvent::ServerRequestDenied{..}=>Ok(ServiceEvent::ServerRequestDenied),
             LspEvent::Shutdown=>Ok(ServiceEvent::Shutdown),
             _=>Ok(ServiceEvent::Ignored),
@@ -247,6 +293,12 @@ impl<T:OwnedLspStdio>LspService<T>{
         let Ok(doc)=self.expected(stamp)else{return Ok(None)};
         if actual_text.len()>MAX_EDITOR_BYTES||<[u8;32]>::from(Sha256::digest(actual_text.as_bytes()))!=doc.text_hash{return Ok(None)}
         Ok(Some(DiagnosticView{status:doc.status,frame:doc.frame.as_ref()}))
+    }
+    pub fn current_semantic_tokens(&mut self,registry:&LanguageServerRegistry,stamp:&EditorStamp,actual_text:&str)->Result<Option<SemanticView<'_>>>{
+        self.check_authority(registry)?;
+        let Ok(doc)=self.expected(stamp)else{return Ok(None)};
+        if actual_text.len()>MAX_EDITOR_BYTES||<[u8;32]>::from(Sha256::digest(actual_text.as_bytes()))!=doc.text_hash{return Ok(None)}
+        Ok(Some(SemanticView{status:doc.semantic_status,frame:doc.semantic_frame.as_ref()}))
     }
     pub fn shutdown(&mut self,registry:&LanguageServerRegistry)->Result<crate::RpcId>{
         self.check_authority(registry)?;

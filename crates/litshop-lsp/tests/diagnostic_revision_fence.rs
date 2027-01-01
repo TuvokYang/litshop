@@ -54,3 +54,25 @@ fn delayed_unversioned_fortran_push_with_valid_current_coordinates_is_not_curren
         stamp:reopened,feature:Feature::Diagnostics,reason:ProjectionUnavailable::Unversioned});
     Ok(())
 }
+
+#[test]
+fn semantic_full_only_peer_never_receives_delta_even_with_actual_result_id()->Result<()>{
+    let mut client=LspClient::new(None);let mut writer=Vec::new();
+    let id=client.initialize(&mut writer)?;
+    assert!(matches!(receive(&mut client,&mut writer,json!({
+        "jsonrpc":"2.0","id":id.to_value(),"result":{"capabilities":{"textDocumentSync":1,
+         "semanticTokensProvider":{"legend":{"tokenTypes":["variable"],"tokenModifiers":[]},"full":true}}}
+    }))?,LspEvent::Initialized(c) if c.semantic_legend.is_some()&&!c.semantic_delta));
+    let uri=DocumentUri::from_absolute_path(Path::new(if cfg!(windows){r"C:\fixture\probe.f90"}else{"/tmp/fixture/probe.f90"}))?;
+    let stamp=client.did_open(&mut writer,uri,"fortran",1,"a".into())?;
+    let prior=client.request_semantic_tokens(&mut writer,&stamp)?;
+    assert!(matches!(receive(&mut client,&mut writer,json!({"jsonrpc":"2.0","id":prior.to_value(),
+        "result":{"resultId":"base","data":[0,0,1,0,0]}}))?,LspEvent::SemanticTokens{..}));
+    writer.clear();
+    let id=client.request_semantic_tokens(&mut writer,&stamp)?;
+    assert!(matches!(read_frame(&mut Cursor::new(writer.clone()))?,Some(Message::Request{id:actual,method,params}) if actual==id
+        && method=="textDocument/semanticTokens/full"&&params.as_ref().is_some_and(|p|p.get("previousResultId").is_none())));
+    assert_eq!(receive(&mut client,&mut writer,json!({"jsonrpc":"2.0","id":id.to_value(),"result":null}))?,
+        LspEvent::Unavailable{stamp,feature:Feature::SemanticTokens,reason:ProjectionUnavailable::NoResult});
+    Ok(())
+}

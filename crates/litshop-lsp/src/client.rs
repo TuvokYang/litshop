@@ -5,7 +5,7 @@
 use crate::{
     framing::{read_frame,write_frame,Message,RpcId,RpcResponseError},
     document::{valid_language_id,version_for_wire,DocumentUri,DocumentStamp,Position,Range,TextSnapshot},
-    projection::{normalize_diagnostics,normalize_pull_diagnostics,normalize_semantic_tokens,Diagnostic,SemanticLegend,NormalizedSemanticTokens},
+    projection::{normalize_diagnostics,normalize_pull_diagnostics,semantic_response,SemanticBase,Diagnostic,SemanticLegend,NormalizedSemanticTokens},
 };
 use anyhow::{ensure,Context,Result};
 use serde_json::{Value,json};
@@ -24,12 +24,12 @@ pub enum TextSync{None,Full,Incremental}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ServerCapabilities{
     pub open_close:bool,pub text_sync:TextSync,
-    pub semantic_legend:Option<SemanticLegend>,pub pull_diagnostics:bool,
+    pub semantic_legend:Option<SemanticLegend>,pub semantic_delta:bool,pub pull_diagnostics:bool,
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Feature{Diagnostics,SemanticTokens}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum ProjectionUnavailable{Unversioned,Malformed,ServerRejected}
+pub enum ProjectionUnavailable{Unversioned,Malformed,ServerRejected,NoResult}
 #[derive(Debug,PartialEq)]
 pub enum LspEvent{
     Initialized(ServerCapabilities),
@@ -43,8 +43,8 @@ pub enum LspEvent{
     Shutdown,
     Disconnected,
 }
-struct OpenDocument{stamp:DocumentStamp,snapshot:TextSnapshot}
-enum PendingKind{Initialize,Shutdown,Document{stamp:DocumentStamp,feature:Feature}}
+struct OpenDocument{stamp:DocumentStamp,snapshot:TextSnapshot,semantic_base:Option<SemanticBase>}
+enum PendingKind{Initialize,Shutdown,Document{stamp:DocumentStamp,feature:Feature,semantic_base_id:Option<String>}}
 struct Pending{kind:PendingKind,cancelled:bool}
 pub struct LspClient{
     session_id:Uuid,root:Option<DocumentUri>,phase:LspPhase,capabilities:Option<ServerCapabilities>,
@@ -69,13 +69,18 @@ fn server_capabilities(result:&Value)->Result<ServerCapabilities>{
             (open,sync)
         }
     };
+    let mut semantic_delta=false;
     let semantic_legend=match caps.get("semanticTokensProvider"){
         None|Some(Value::Null)=>None,
         Some(v)=>{
             let obj=v.as_object().context("Invalid LSP semantic provider")?;
             let full=match obj.get("full"){
                 None|Some(Value::Null)|Some(Value::Bool(false))=>false,
-                Some(Value::Bool(true))|Some(Value::Object(_))=>true,
+                Some(Value::Bool(true))=>true,
+                Some(Value::Object(options))=>{semantic_delta=match options.get("delta"){
+                    None|Some(Value::Bool(false))=>false,Some(Value::Bool(true))=>true,
+                    _=>anyhow::bail!("Invalid LSP semantic delta capability"),
+                };true},
                 _=>anyhow::bail!("Invalid LSP semantic full capability"),
             };
             if full{Some(SemanticLegend::from_wire(obj.get("legend").context("Missing full semantic legend")?)?)}else{None}
@@ -86,7 +91,7 @@ fn server_capabilities(result:&Value)->Result<ServerCapabilities>{
         Some(Value::Object(_))=>true,
         _=>anyhow::bail!("Invalid LSP diagnostic provider"),
     };
-    Ok(ServerCapabilities{open_close,text_sync,semantic_legend,pull_diagnostics})
+    Ok(ServerCapabilities{open_close,text_sync,semantic_legend,semantic_delta,pull_diagnostics})
 }
 fn initialize_params(root:Option<&DocumentUri>)->Value{
     // Only actual supported position encoding/full semantic and pull/push
@@ -100,7 +105,7 @@ fn initialize_params(root:Option<&DocumentUri>)->Value{
             "synchronization":{"dynamicRegistration":false,"willSave":false,"willSaveWaitUntil":false,"didSave":false},
             "publishDiagnostics":{"versionSupport":true},
             "diagnostic":{"dynamicRegistration":false,"relatedDocumentSupport":false},
-            "semanticTokens":{"dynamicRegistration":false,"requests":{"full":true},"tokenTypes":token_types,
+            "semanticTokens":{"dynamicRegistration":false,"requests":{"full":{"delta":true}},"tokenTypes":token_types,
                 "tokenModifiers":token_modifiers,"formats":["relative"],"overlappingTokenSupport":false,"multilineTokenSupport":false}
         }}})
 }
@@ -187,7 +192,7 @@ impl LspClient{
         let version=self.allocate_version()?;
         let stamp=DocumentStamp{session_id:self.session_id,uri,version,revision};
         self.notify(writer,"textDocument/didOpen",Some(json!({"textDocument":{"uri":stamp.uri.as_str(),"languageId":language_id,"version":version,"text":snapshot.text()}})))?;
-        self.docs.insert(stamp.uri.as_str().into(),OpenDocument{stamp:stamp.clone(),snapshot});Ok(stamp)
+        self.docs.insert(stamp.uri.as_str().into(),OpenDocument{stamp:stamp.clone(),snapshot,semantic_base:None});Ok(stamp)
     }
     /// Full-buffer host edits are translated to negotiated full sync or
     /// one exact full-range incremental replacement. No offset guesses.
@@ -205,7 +210,8 @@ impl LspClient{
         self.cancel_matching(writer,expected,None)?;
         self.notify(writer,"textDocument/didChange",Some(json!({"textDocument":{"uri":expected.uri.as_str(),"version":version},"contentChanges":[change]})))?;
         let stamp=DocumentStamp{session_id:self.session_id,uri:expected.uri.clone(),version,revision};
-        self.docs.insert(stamp.uri.as_str().into(),OpenDocument{stamp:stamp.clone(),snapshot});Ok(stamp)
+        let semantic_base=self.docs.remove(stamp.uri.as_str()).and_then(|doc|doc.semantic_base);
+        self.docs.insert(stamp.uri.as_str().into(),OpenDocument{stamp:stamp.clone(),snapshot,semantic_base});Ok(stamp)
     }
     pub fn did_close(&mut self,writer:&mut impl Write,expected:&DocumentStamp)->Result<()>{
         ensure!(self.is_current(expected),"LSP document close is stale");
@@ -215,7 +221,7 @@ impl LspClient{
     }
     fn cancel_matching(&mut self,writer:&mut impl Write,stamp:&DocumentStamp,feature:Option<Feature>)->Result<()>{
         let ids=self.pending.iter().filter_map(|(id,p)|match &p.kind{
-            PendingKind::Document{stamp:doc,feature:kind} if !p.cancelled&&doc.uri==stamp.uri&&feature.is_none_or(|f|f==*kind)=>Some(id.clone()),
+            PendingKind::Document{stamp:doc,feature:kind,..} if !p.cancelled&&doc.uri==stamp.uri&&feature.is_none_or(|f|f==*kind)=>Some(id.clone()),
             _=>None,
         }).collect::<Vec<_>>();
         for id in ids{self.cancel_request(writer,&id)?;}Ok(())
@@ -232,14 +238,20 @@ impl LspClient{
     pub fn request_semantic_tokens(&mut self,writer:&mut impl Write,stamp:&DocumentStamp)->Result<RpcId>{
         ensure!(self.is_current(stamp)&&self.capabilities.as_ref().is_some_and(|c|c.semantic_legend.is_some()),"LSP full semantic tokens unavailable");
         self.cancel_matching(writer,stamp,Some(Feature::SemanticTokens))?;
-        self.request(writer,"textDocument/semanticTokens/full",Some(json!({"textDocument":{"uri":stamp.uri.as_str()}})),
-            PendingKind::Document{stamp:stamp.clone(),feature:Feature::SemanticTokens})
+        let base_id=if self.capabilities.as_ref().is_some_and(|c|c.semantic_delta){
+            self.docs.get(stamp.uri.as_str()).and_then(|doc|doc.semantic_base.as_ref()).map(|base|base.result_id.clone())
+        }else{None};
+        let (method,params)=if let Some(id)=base_id.as_ref(){
+            ("textDocument/semanticTokens/full/delta",json!({"textDocument":{"uri":stamp.uri.as_str()},"previousResultId":id}))
+        }else{("textDocument/semanticTokens/full",json!({"textDocument":{"uri":stamp.uri.as_str()}}))};
+        self.request(writer,method,Some(params),PendingKind::Document{
+            stamp:stamp.clone(),feature:Feature::SemanticTokens,semantic_base_id:base_id})
     }
     pub fn request_diagnostics(&mut self,writer:&mut impl Write,stamp:&DocumentStamp)->Result<RpcId>{
         ensure!(self.is_current(stamp)&&self.capabilities.as_ref().is_some_and(|c|c.pull_diagnostics),"LSP pull diagnostics unavailable");
         self.cancel_matching(writer,stamp,Some(Feature::Diagnostics))?;
         self.request(writer,"textDocument/diagnostic",Some(json!({"textDocument":{"uri":stamp.uri.as_str()}})),
-            PendingKind::Document{stamp:stamp.clone(),feature:Feature::Diagnostics})
+            PendingKind::Document{stamp:stamp.clone(),feature:Feature::Diagnostics,semantic_base_id:None})
     }
     /// Explicit native shutdown, not process destruction. Close actual
     /// document synchronization and cancel outstanding document requests.
@@ -273,22 +285,36 @@ impl LspClient{
             Err(_)=>LspEvent::Unavailable{stamp,feature:Feature::Diagnostics,reason:ProjectionUnavailable::Malformed},
         }
     }
-    fn document_response(&self,stamp:DocumentStamp,feature:Feature,result:std::result::Result<Value,RpcResponseError>)->LspEvent{
+    fn document_response(&mut self,stamp:DocumentStamp,feature:Feature,semantic_base_id:Option<String>,result:std::result::Result<Value,RpcResponseError>)->LspEvent{
         if !self.is_current(&stamp){return LspEvent::Stale;}
-        let Ok(value)=result else{return LspEvent::Unavailable{stamp,feature,reason:ProjectionUnavailable::ServerRejected}};
-        let snapshot=&self.docs.get(stamp.uri.as_str()).unwrap().snapshot;
+        let doc=self.docs.get_mut(stamp.uri.as_str()).unwrap();
+        let value=match result{
+            Ok(value)=>value,
+            Err(_)=>{
+                if feature==Feature::SemanticTokens{doc.semantic_base=None;}
+                return LspEvent::Unavailable{stamp,feature,reason:ProjectionUnavailable::ServerRejected}
+            }
+        };
         match feature{
-            Feature::Diagnostics=>match normalize_pull_diagnostics(snapshot,&value){
+            Feature::Diagnostics=>match normalize_pull_diagnostics(&doc.snapshot,&value){
                 Ok(items)=>LspEvent::Diagnostics{stamp,items},
                 Err(_)=>LspEvent::Unavailable{stamp,feature,reason:ProjectionUnavailable::Malformed},
             },
             Feature::SemanticTokens=>{
+                if value.is_null(){doc.semantic_base=None;return LspEvent::Unavailable{stamp,feature,reason:ProjectionUnavailable::NoResult}}
                 let Some(legend)=self.capabilities.as_ref().and_then(|c|c.semantic_legend.as_ref())else{
-                    return LspEvent::Unavailable{stamp,feature,reason:ProjectionUnavailable::Malformed};
+                    doc.semantic_base=None;return LspEvent::Unavailable{stamp,feature,reason:ProjectionUnavailable::Malformed};
                 };
-                match normalize_semantic_tokens(snapshot,legend,&value){
-                    Ok(result)=>LspEvent::SemanticTokens{stamp,result},
-                    Err(_)=>LspEvent::Unavailable{stamp,feature,reason:ProjectionUnavailable::Malformed},
+                // Previous result ID is bound to this exact outstanding
+                // request. An old/cancelled response never reaches here or
+                // alters the private raw base. Close/reopen removes it.
+                let base=semantic_base_id.as_ref().and_then(|id|doc.semantic_base.as_ref().filter(|base|base.result_id==*id));
+                if semantic_base_id.is_some()&&base.is_none(){
+                    doc.semantic_base=None;return LspEvent::Unavailable{stamp,feature,reason:ProjectionUnavailable::Malformed}
+                }
+                match semantic_response(&doc.snapshot,legend,&value,base){
+                    Ok((result,next))=>{doc.semantic_base=next;LspEvent::SemanticTokens{stamp,result}},
+                    Err(_)=>{doc.semantic_base=None;LspEvent::Unavailable{stamp,feature,reason:ProjectionUnavailable::Malformed}},
                 }
             }
         }
@@ -327,7 +353,7 @@ impl LspClient{
                             Err(err)=>{self.fail();Ok(LspEvent::LifecycleRejected{code:err.code})}
                         }
                     }
-                    PendingKind::Document{stamp,feature}=>Ok(self.document_response(stamp,feature,result)),
+                    PendingKind::Document{stamp,feature,semantic_base_id}=>Ok(self.document_response(stamp,feature,semantic_base_id,result)),
                 }
             }
         }

@@ -103,7 +103,7 @@ fn result_id(value:Option<&Value>)->Result<Option<String>>{
     }).transpose()
 }
 pub fn normalize_semantic_tokens(snapshot:&TextSnapshot,legend:&SemanticLegend,value:&Value)->Result<NormalizedSemanticTokens>{
-    if value.is_null(){return Ok(NormalizedSemanticTokens{tokens:vec![],result_id:None});}
+    ensure!(!value.is_null(),"No semantic token result");
     ensure!(legend.token_types.len()<=256&&!legend.token_types.is_empty()&&legend.token_modifiers.len()<=32,"Invalid negotiated LSP legend");
     let data=value.get("data").and_then(Value::as_array).context("Missing LSP full semantic token data")?;
     ensure!(data.len()%5==0&&data.len()/5<=MAX_SEMANTIC_TOKENS,"Invalid or excessive semantic token data");
@@ -139,6 +139,69 @@ pub fn normalize_semantic_tokens(snapshot:&TextSnapshot,legend:&SemanticLegend,v
     }
     Ok(NormalizedSemanticTokens{tokens,result_id:result_id(value.get("resultId"))?})
 }
+/// Exact accepted raw base for the negotiated delta method. Never exposed
+/// to the editor, never used to paint the old source. LSP edits address
+/// integer-array offsets, not normalized token indexes.
+pub(crate) struct SemanticBase{pub(crate) result_id:String,pub(crate) data:Vec<u32>}
+const MAX_RAW_SEMANTIC_VALUES:usize=MAX_SEMANTIC_TOKENS*5;
+fn raw_values(value:&Value)->Result<Vec<u32>>{
+    let rows=value.as_array().context("Missing raw semantic token array")?;
+    ensure!(rows.len()<=MAX_RAW_SEMANTIC_VALUES,"Raw semantic values exceed bound");
+    rows.iter().map(uinteger).collect()
+}
+fn semantic_delta(base:&[u32],edits:&Value)->Result<Vec<u32>>{
+    let edits=edits.as_array().context("Invalid semantic edit array")?;
+    ensure!(edits.len()<=128,"Semantic edit count exceeds bound");
+    let mut rows=Vec::with_capacity(edits.len());let mut inserted=0usize;let mut deleted=0usize;
+    for edit in edits{
+        let start=uinteger(edit.get("start").context("Missing semantic edit start")?)? as usize;
+        let count=uinteger(edit.get("deleteCount").context("Missing semantic delete count")?)? as usize;
+        let end=start.checked_add(count).context("Semantic edit offset overflow")?;
+        ensure!(end<=base.len(),"Semantic edit outside exact base array");
+        let data=edit.get("data").map(raw_values).transpose()?.unwrap_or_default();
+        inserted=inserted.checked_add(data.len()).context("Semantic inserted values overflow")?;
+        deleted=deleted.checked_add(count).context("Semantic deleted values overflow")?;
+        ensure!(inserted<=MAX_RAW_SEMANTIC_VALUES&&deleted<=base.len(),"Semantic delta exceeds aggregate bound");
+        rows.push((start,end,data));
+    }
+    // Every offset is in the SAME old raw array. Servers need not sort edits.
+    rows.sort_unstable_by_key(|r|r.0);
+    let mut cursor=0usize;let mut previous=None;
+    let capacity=base.len().checked_sub(deleted).and_then(|n|n.checked_add(inserted)).context("Semantic delta length overflow")?;
+    ensure!(capacity<=MAX_RAW_SEMANTIC_VALUES&&capacity%5==0,"Invalid reconstructed semantic array length");
+    let mut next=Vec::with_capacity(capacity);
+    for (start,end,data) in rows{
+        ensure!(start>=cursor&&previous!=Some(start),"Overlapping or ambiguous same-offset semantic edits");
+        next.extend_from_slice(&base[cursor..start]);next.extend(data);
+        cursor=end;previous=Some(start);
+    }
+    next.extend_from_slice(&base[cursor..]);
+    ensure!(next.len()==capacity,"Semantic delta length mismatch");
+    Ok(next)
+}
+/// A delta response may also return a full replacement. In both cases
+/// normalize the ENTIRE reconstructed data against the current snapshot,
+/// never display a retained old range or a partially installed edit.
+pub(crate) fn semantic_response(snapshot:&TextSnapshot,legend:&SemanticLegend,value:&Value,
+    base:Option<&SemanticBase>)->Result<(NormalizedSemanticTokens,Option<SemanticBase>)>{
+    ensure!(value.is_object()&&value.get("data").is_some()!=value.get("edits").is_some(),"Expected one full or delta semantic result");
+    let raw=if let Some(data)=value.get("data"){raw_values(data)?}else{
+        let base=base.context("Unrequested semantic delta response")?;
+        semantic_delta(&base.data,value.get("edits").unwrap())?
+    };
+    let id=result_id(value.get("resultId"))?.filter(|s|!s.is_empty());
+    if let (Some(base),Some(id))=(base,id.as_ref()){
+        ensure!(base.result_id!=*id||base.data==raw,"Semantic result ID reused for different data");
+    }
+    // Normalizer's existing full-only atomic validation and expanded label
+    // limits also apply to reconstructed delta responses.
+    let mut full=serde_json::json!({"data":&raw});
+    if let Some(id)=id.as_ref(){full["resultId"]=serde_json::json!(id);}
+    let result=normalize_semantic_tokens(snapshot,legend,&full)?;
+    let next=id.map(|result_id|SemanticBase{result_id,data:raw});
+    Ok((result,next))
+}
+
 pub(crate) fn normalize_pull_diagnostics(snapshot:&TextSnapshot,value:&Value)->Result<Vec<Diagnostic>>{
     // We never send previousResultId, so an unchanged-only or partial
     // workspace report is not an exact new document result.
@@ -150,6 +213,25 @@ pub(crate) fn normalize_pull_diagnostics(snapshot:&TextSnapshot,value:&Value)->R
 mod tests{
     use super::*;
     use serde_json::json;
+    #[test]fn raw_semantic_delta_uses_unsorted_integer_offsets_and_rejects_overlap()->Result<()>{
+        let doc=TextSnapshot::from_text("a😀".into())?;
+        let legend=SemanticLegend::from_wire(&json!({"tokenTypes":["variable","keyword"],"tokenModifiers":["readonly"]}))?;
+        let (_,base)=semantic_response(&doc,&legend,&json!({"resultId":"r1","data":[0,1,2,0,1]}),None)?;
+        let base=base.unwrap();
+        let (result,next)=semantic_response(&doc,&legend,&json!({"resultId":"r2","edits":[
+            {"start":4,"deleteCount":1,"data":[0]},{"start":3,"deleteCount":1,"data":[1]}]}),Some(&base))?;
+        assert_eq!(result.tokens[0].token_type,"keyword");assert!(result.tokens[0].modifiers.is_empty());
+        assert_eq!(next.unwrap().data,vec![0,1,2,1,0]);
+        for edits in [json!([{"start":3,"deleteCount":2,"data":[1,0]},{"start":4,"deleteCount":1,"data":[0]}]),
+            json!([{"start":99,"deleteCount":0}]),json!([{"start":0,"deleteCount":1}]),
+            json!([{"start":1,"deleteCount":0,"data":[1]},{"start":1,"deleteCount":0,"data":[2]}])]{
+            assert!(semantic_response(&doc,&legend,&json!({"edits":edits}),Some(&base)).is_err());
+        }
+        assert!(semantic_response(&doc,&legend,&json!({"edits":[]}),None).is_err());
+        assert!(semantic_response(&doc,&legend,&json!({"resultId":"r1","edits":[{"start":3,"deleteCount":1,"data":[1]}]}),Some(&base)).is_err());
+        assert!(normalize_semantic_tokens(&doc,&legend,&Value::Null).is_err());
+        Ok(())
+    }
     #[test]fn exact_diagnostic_severity_and_surrogate_rejection()->Result<()>{
         let doc=TextSnapshot::from_text("a😀b\r\n尾".into())?;
         let items=json!([{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"message":"Actual warning","severity":2},

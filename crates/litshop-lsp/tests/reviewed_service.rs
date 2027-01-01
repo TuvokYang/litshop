@@ -210,3 +210,68 @@ fn actual_editor_worker_channel_coalesces_edits_and_refuses_stale_owner_delivery
     assert_eq!(fs::read_to_string(&file)?,OLD);
     Ok(())
 }
+
+#[test]
+#[ignore="explicit controlled local semantic full/delta process; not installed server or physical editor painting"]
+fn actual_editor_worker_semantic_full_delta_stale_and_null_distinct()->Result<()>{
+    use litshop_lsp::editor_host::{EditorDelivery,EditorWorker,WorkerStatus};
+    let temp=tempfile::tempdir()?;let root=fs::canonicalize(temp.path())?;
+    let file=root.join("probe.f90");fs::write(&file,OLD)?;
+    let python=fs::canonicalize("/usr/bin/python3")?;
+    let peer=fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/semantic_stdio_peer.py"))?;
+    let registry=configured(python,vec![peer.to_str().unwrap().into()])?;
+    let mut service=LspService::start(launch(&registry,&[root.clone()])?,&registry,|spec|{
+        let mut child=Command::new(spec.executable()).args(spec.args()).current_dir(spec.working_directory())
+            .env_clear().env("PATH","/usr/bin:/bin").env("HOME",&root).env("PYTHONNOUSERSITE","1")
+            .env("PYTHONDONTWRITEBYTECODE","1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        let reader=BufReader::new(child.stdout.take().unwrap());let writer=child.stdin.take().unwrap();
+        Ok(FixtureProcess{reader,writer,child,exited:false})
+    })?;
+    assert!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(c) if c.semantic_delta&&c.semantic_legend.is_some()));
+    let (mut worker,mut port)=EditorWorker::attach(service,&registry,Uuid::new_v4(),&file,1,OLD.into())?;
+    worker.request_semantic_tokens(&registry)?;
+    assert!(matches!(worker.receive(&registry)?,ServiceEvent::SemanticTokensUpdated(_)));
+    assert!(matches!(worker.receive(&registry)?,ServiceEvent::DiagnosticsUpdated(_)));
+    let ordered=port.take_updates(OLD);
+    assert_eq!(ordered.len(),2);
+    let [EditorDelivery::SemanticTokens(first),EditorDelivery::Diagnostics(diagnostic)]=ordered.as_slice()else{panic!("Expected ordered independent semantic and diagnostic slots")};
+    assert!(first.frame.sequence<diagnostic.frame.sequence);
+    assert_eq!(first.status,SemanticStatus::Observed);
+    let json=serde_json::to_value(&first.frame)?;
+    assert_eq!(json["update"]["kind"],"semanticTokens");assert_eq!(json["update"]["tokens"][0]["tokenType"],"variable");
+    assert_eq!(json["update"]["tokens"][0]["modifiers"],json!(["readonly"]));
+    assert!(json["update"]["resultId"].is_null()); // raw provider IDs private
+    worker.request_semantic_tokens(&registry)?; // held; next change cancels
+    assert!(port.submit_text(NEW.into())?);
+    worker.commands(&registry)?;
+    assert_eq!(worker.receive(&registry)?,ServiceEvent::Ignored);
+    assert!(port.take_updates(NEW).is_empty());
+    worker.request_semantic_tokens(&registry)?;
+    assert!(matches!(worker.receive(&registry)?,ServiceEvent::SemanticTokensUpdated(_)));
+    let mut current=port.take_updates(NEW);assert_eq!(current.len(),1);
+    let EditorDelivery::SemanticTokens(delta)=current.pop().unwrap()else{panic!("Expected semantic replacement")};
+    assert_eq!(delta.frame.stamp.revision,2);assert_eq!(delta.status,SemanticStatus::Observed);
+    let json=serde_json::to_value(delta.frame)?;
+    assert_eq!(json["update"]["tokens"][0]["tokenType"],"keyword");
+    assert_eq!(json["update"]["tokens"][0]["modifiers"],json!([]));
+    assert_eq!(&NEW[json["update"]["tokens"][0]["bytes"]["start"].as_u64().unwrap() as usize
+        ..json["update"]["tokens"][0]["bytes"]["end"].as_u64().unwrap() as usize],"next");
+    for (expected,items) in [
+        (SemanticStatus::Observed,json!([])),
+        (SemanticStatus::Unavailable(ProjectionUnavailable::NoResult),serde_json::Value::Null),
+        (SemanticStatus::Observed,json!([{"range":{"start":{"line":1,"character":13},"end":{"line":1,"character":17}},
+            "bytes":{"start":23,"end":27},"tokenType":"variable","modifiers":[]}])),
+        (SemanticStatus::Unavailable(ProjectionUnavailable::Malformed),serde_json::Value::Null),
+        (SemanticStatus::Observed,json!([])),
+    ]{
+        worker.request_semantic_tokens(&registry)?;
+        assert!(matches!(worker.receive(&registry)?,ServiceEvent::SemanticTokensUpdated(_)));
+        let mut deliveries=port.take_updates(NEW);assert_eq!(deliveries.len(),1);
+        let EditorDelivery::SemanticTokens(delivery)=deliveries.pop().unwrap()else{panic!("Expected semantic replacement")};
+        assert_eq!(delivery.status,expected);assert_eq!(serde_json::to_value(delivery.frame)?["update"]["tokens"],items);
+    }
+    port.close();worker.commands(&registry)?;
+    assert_eq!(worker.receive(&registry)?,ServiceEvent::Shutdown);
+    assert_eq!(port.status(),WorkerStatus::Retired);assert_eq!(fs::read_to_string(&file)?,OLD);
+    Ok(())
+}
