@@ -4,7 +4,7 @@
 //! unsaved buffer; only an explicit Save can publish the selected file.
 use super::*;
 use gpui::AnyElement;
-use gpui_component::{Sizable,Disableable,button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem}};
+use gpui_component::{Sizable,Disableable,button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem},input::RopeExt};
 use litshop_core::editable_text::EditableTextSource;
 use litshop_publication::text_encoding::{TextEncoding,DecodedText};
 use uuid::Uuid;
@@ -30,7 +30,53 @@ impl EditableTextTab{
 #[cfg(test)]
 fn draft_is_dirty(decoded:Option<&DecodedText>,draft:&str)->bool{decoded.is_some_and(|value|value.text!=draft)}
 fn cursor_label(position:Option<(u32,u32)>)->String{
-    position.map_or_else(||"L —    C —".into(),|(line,column)|format!("L {}    C {}",line.saturating_add(1),column.saturating_add(1)))
+    position.map_or_else(||"Ln —, Col —".into(),|(line,column)|format!("Ln {}, Col {}",line.saturating_add(1),column.saturating_add(1)))
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum DraftEndings { None, Lf, Crlf, Cr, Mixed }
+fn draft_endings<'a>(chunks:impl IntoIterator<Item=&'a str>)->DraftEndings{
+    // CRLF can straddle native Rope chunks. Stop once mixed is certain;
+    // this is a read-only observation, never a newline conversion.
+    let mut modes=0u8;
+    let mut pending_cr=false;
+    for chunk in chunks{
+        for b in chunk.bytes(){
+            if pending_cr{
+                pending_cr=false;
+                if b==b'\n'{modes|=2;if modes.count_ones()>1{return DraftEndings::Mixed;}continue;}
+                modes|=4;
+            }
+            if b==b'\r'{pending_cr=true;}else if b==b'\n'{modes|=1;}
+            if modes.count_ones()>1{return DraftEndings::Mixed;}
+        }
+    }
+    if pending_cr{modes|=4;}
+    match modes{0=>DraftEndings::None,1=>DraftEndings::Lf,2=>DraftEndings::Crlf,4=>DraftEndings::Cr,_=>DraftEndings::Mixed}
+}
+fn endings_label(endings:Option<DraftEndings>)->&'static str{
+    match endings{
+        Some(DraftEndings::Lf)=>"LF",Some(DraftEndings::Crlf)=>"CRLF",Some(DraftEndings::Cr)=>"CR",
+        Some(DraftEndings::Mixed)=>i18n::compact("reader.text-status.mixed-endings"),
+        Some(DraftEndings::None)=>i18n::compact("reader.text-status.no-endings"),None=>"—",
+    }
+}
+fn editable_size(bytes:usize)->String{
+    // Same decimal size convention as the shared publication status footer.
+    let mut value=bytes as f64;let mut unit=0;
+    let units=["B","kB","MB"];
+    while unit+1<units.len()&&(value*100.).round()>=100_000.{value/=1000.;unit+=1;}
+    format!("{value:.2} {}",units[unit])
+}
+fn editable_language(path:&Path)->&'static str{
+    match path.extension().and_then(|s|s.to_str()).map(str::to_ascii_lowercase).as_deref(){
+        Some("md"|"markdown")=>"Markdown",Some("html"|"htm"|"xhtml")=>"HTML",
+        Some("txt")=>i18n::compact("reader.text.status-plain-text"),_=>"—",
+    }
+}
+fn editable_encoding(decoded:Option<&DecodedText>)->String{
+    decoded.map_or_else(||"—".into(),|d|{
+        if d.bom&&matches!(d.encoding,TextEncoding::Utf16Le|TextEncoding::Utf16Be){format!("{} BOM",d.encoding.label())}else{d.encoding.label().to_owned()}
+    })
 }
 impl TextDocument{
     fn exact_dirty(&self,cx:&Context<Workbench>)->bool{
@@ -174,10 +220,12 @@ impl Workbench{
     }
     pub(super) fn render_editable_text(&self,cx:&mut Context<Self>)->AnyElement{
         let doc=self.editable_text.document.as_ref().expect("active editable text");
-        let id=doc.id;let weak=cx.weak_entity();let dirty=self.editable_text.dirty(cx);
+        let id=doc.id;let dirty=self.editable_text.dirty(cx);
         let editable=doc.decoded.is_some()&&EditableTextSource::can_save()&&!doc.saving;
         let mut toolbar=div().w_full().h(px(36.)).flex_shrink_0().flex().items_center().gap_2().px_3().border_b_1().border_color(rgb(design_system::LINE))
             .child(div().flex_1().min_w_0().text_sm().truncate().child(i18n::text("reader.text.ordinary")))
+            .child(div().text_xs().flex_shrink_0().text_color(rgb(design_system::MUTED))
+                .child(i18n::compact(if !EditableTextSource::can_save(){"reader.text.unsupported"}else if doc.saving{"reader.text.saving"}else if dirty{"reader.text.unsaved"}else{"reader.text.local-only"})))
             .child(Button::new("editable-text-edit").small().label(i18n::compact("reader.text.edit")).disabled(!editable||doc.editing)
                 .on_click(cx.listener(move|this,_,window,cx|{
                     if let Some(d)=this.editable_text.document.as_mut().filter(|d|d.id==id&&!d.saving&&d.decoded.is_some()&&EditableTextSource::can_save()){
@@ -193,9 +241,32 @@ impl Workbench{
                 .child(Button::new("editable-text-discard").small().label(i18n::compact("reader.text.discard")).disabled(doc.saving)
                     .on_click(cx.listener(move|this,_,_,cx|this.discard_editable_text(id,cx))));
         }
-        let position=if doc.editing&&doc.decoded.is_some(){let p=doc.input.read(cx).cursor_position();Some((p.line,p.character))}else{None};
+        div().w_full().h_full().min_w_0().min_h_0().flex_1().flex().flex_col().bg(rgb(design_system::SURFACE)).overflow_hidden()
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().min_w_0().w_full().child(Input::new(&doc.input).h_full().w_full().appearance(false).disabled(!doc.editing||!editable)))
+            .children(doc.error.as_ref().map(|error|div().w_full().flex_shrink_0().px_3().text_sm().whitespace_normal().child(display_untrusted(error,1024))))
+            .into_any_element()
+    }
+
+    /// Competes with the immutable publication status for the exact same
+    /// Workbench footer slot. No secondary status bar or reserved height.
+    pub(super) fn editable_text_status(&self,cx:&mut Context<Self>)->Option<Stateful<Div>>{
+        if !self.editable_text.active()||self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some(){return None;}
+        let doc=self.editable_text.document.as_ref()?;let id=doc.id;let weak=cx.weak_entity();
+        let input=doc.input.read(cx);
+        let position=if doc.editing&&doc.decoded.is_some(){let p=input.cursor_position();Some((p.line,p.character))}else{None};
         let cursor=cursor_label(position);
-        let encoding=Button::new("editable-text-encoding").small().ghost().label(doc.encoding.label()).disabled(dirty||doc.saving)
+        let endings=doc.decoded.as_ref().map(|_|draft_endings(input.text().chunks()));
+        // Use the actual editor's logical line count (its caret coordinates
+        // also use LF), not inferred physical wrapping or syntax highlighting.
+        let lines=doc.decoded.as_ref().map_or_else(||"—".into(),|_|input.text().lines_len().to_string());
+        let line_label=i18n::format_text("reader.text-status.lines",&[("count",lines)]);
+        let dirty=doc.exact_dirty(cx);
+        let saved_size=editable_size(doc.source.bytes().len());
+        let size=if dirty||doc.saving{i18n::format_text("reader.text.status-saved-size",&[("size",saved_size)])}else{saved_size};
+        // InputState's current tab-size getter is private in the locked
+        // component. Do not guess Spaces or Tab Size from its contents.
+        let encoding=Button::new("editable-text-encoding").small().ghost().label(editable_encoding(doc.decoded.as_ref())).disabled(dirty||doc.saving)
             .dropdown_menu(move|mut menu,_,_|{
                 for enc in TextEncoding::ALL{
                     let weak=weak.clone();menu=menu.item(PopupMenuItem::new(enc.label()).on_click(move|_,window,app|{
@@ -203,15 +274,12 @@ impl Workbench{
                     }));
                 }menu
             });
-        div().w_full().h_full().min_w_0().min_h_0().flex_1().flex().flex_col().bg(rgb(design_system::SURFACE)).overflow_hidden()
-            .child(toolbar)
-            .child(div().flex_1().min_h_0().min_w_0().w_full().child(Input::new(&doc.input).h_full().w_full().appearance(false).disabled(!doc.editing||!editable)))
-            .children(doc.error.as_ref().map(|error|div().w_full().flex_shrink_0().px_3().text_sm().whitespace_normal().child(display_untrusted(error,1024))))
-            .child(div().w_full().h(px(28.)).flex_shrink_0().px_3().flex().items_center().gap_2().border_t_1().border_color(rgb(design_system::LINE))
-                .child(div().flex_1().min_w_0().truncate().text_xs().child(i18n::text(if !EditableTextSource::can_save(){"reader.text.unsupported"}else if doc.saving{"reader.text.saving"}else if dirty{"reader.text.unsaved"}else{"reader.text.local-only"})))
-                .child(div().text_xs().flex_shrink_0().whitespace_nowrap().child(cursor))
-                .child(encoding))
-            .into_any_element()
+        let details=format!("{}    {}    {}    {}",endings_label(endings),editable_language(doc.source.path()),line_label,size);
+        Some(div().id("editable-text-status").min_w_0().max_w(gpui::relative(0.60)).flex_shrink_0().overflow_hidden()
+            .flex().items_center().gap_2().text_xs().text_color(rgb(design_system::MUTED))
+            .child(div().flex_shrink_0().whitespace_nowrap().child(cursor))
+            .child(encoding)
+            .child(div().min_w_0().truncate().child(details)))
     }
 }
 
@@ -226,7 +294,25 @@ impl Workbench{
         assert!(!draft_is_dirty(Some(&saved),"new\r\n"));
         assert!(draft_is_dirty(Some(&saved),"new\n")); // real byte-affecting edit
         assert!(!draft_is_dirty(None,""));
-        assert_eq!(cursor_label(Some((2,14))),"L 3    C 15");
-        assert_eq!(cursor_label(None),"L —    C —");
+        assert_eq!(cursor_label(Some((2,14))),"Ln 3, Col 15");
+        assert_eq!(cursor_label(None),"Ln —, Col —");
     }
+    #[test]fn editable_text_status_is_actual_rope_codec_and_saved_size(){
+        assert_eq!(draft_endings(["a\r","\nb\r","\n"]),DraftEndings::Crlf);
+        assert_eq!(draft_endings(["a\r","\nb\n"]),DraftEndings::Mixed);
+        assert_eq!(draft_endings(["a\n","b\r"]),DraftEndings::Mixed);
+        assert_eq!(draft_endings(["a\r","b\r"]),DraftEndings::Cr);
+        assert_eq!(draft_endings(["a\n", "b"]),DraftEndings::Lf);
+        assert_eq!(draft_endings([""]),DraftEndings::None);
+        let rope=gpui_component::input::Rope::from("a\r\nb\r\n");
+        assert_eq!(draft_endings(rope.chunks()),DraftEndings::Crlf);
+        assert_eq!(rope.lines_len(),3);
+        assert_eq!(editable_encoding(None),"—");
+        let utf16=TextEncoding::Utf16Le.decode_strict(&[0xff,0xfe,0x41,0]).unwrap();
+        assert_eq!(editable_encoding(Some(&utf16)),"UTF-16 LE BOM");
+        assert_eq!(editable_size(1024),"1.02 kB");
+        assert_eq!(editable_size(42),"42.00 B");
+        assert_eq!(editable_language(Path::new("example.MD")),"Markdown");
+    }
+
 }

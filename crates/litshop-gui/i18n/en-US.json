@@ -11618,5 +11618,7 @@
   "reader.text.discard-question": {"compact":"Unsaved","full":"Close this text tab without saving the draft?"},
   "reader.text.keep": {"compact":"Keep","full":"Keep editing"},
   "reader.text.discard": {"compact":"Discard","full":"Discard unsaved changes"},
-  "reader.text.close": {"compact":"Close","full":"Close text tab"}
+  "reader.text.close": {"compact":"Close","full":"Close text tab"},
+  "reader.text.status-plain-text": {"compact":"Plain Text","full":"Plain Text"},
+  "reader.text.status-saved-size": {"compact":"Saved {size}","full":"Saved file size {size}"}
 }

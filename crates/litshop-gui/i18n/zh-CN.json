@@ -11618,5 +11618,7 @@
   "reader.text.discard-question": {"compact":"未存","full":"不保存草稿，直接关闭此文本标签？"},
   "reader.text.keep": {"compact":"继续","full":"继续编辑"},
   "reader.text.discard": {"compact":"放弃","full":"放弃未保存的修改"},
-  "reader.text.close": {"compact":"关闭","full":"关闭文本标签"}
+  "reader.text.close": {"compact":"关闭","full":"关闭文本标签"},
+  "reader.text.status-plain-text": {"compact":"纯文本","full":"纯文本"},
+  "reader.text.status-saved-size": {"compact":"已保存 {size}","full":"已保存文件大小 {size}"}
 }
