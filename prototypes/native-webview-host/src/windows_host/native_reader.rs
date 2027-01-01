@@ -89,14 +89,14 @@ impl ReaderLane{
 /// Reader is exclusive while waiting for actual GUI owner action. Later
 /// noncapability reads cannot replace the selected row between its admission
 /// and claim; overlap with an already pending read or action is denied.
-pub(super) fn install(view:&WebView,reader:Rc<RefCell<ReaderLane>>,router:Rc<RefCell<Router>>,menu:Rc<RefCell<MenuLane>>,notify:Rc<RefCell<NotifyLane>>)->Result<()>{
+pub(super) fn install(view:&WebView,reader:Rc<RefCell<ReaderLane>>,router:Rc<RefCell<Router>>,menu:Rc<RefCell<MenuLane>>,notify:Rc<RefCell<NotifyLane>>,task_busy:Rc<Cell<bool>>)->Result<()>{
  let web=view.webview();let mut token=0i64;
  unsafe{web.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
   let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
   let active={reader.borrow().active()};
-  if !active||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
+  if !active||task_busy.get()||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
   let mut raw=PWSTR::null();let ok=args.WebMessageAsJson(&mut raw).is_ok();let body=bounded_text(raw,MAX_READER_BODY);
-  if ok{if let Some(body)=body{
+  if ok&&!task_busy.get(){if let Some(body)=body{
    // Do not hold any Rust lane borrow across native COM. Re-check the
    // current admission immediately before offering the exact bounded body.
    if router.borrow().pending.is_empty()&&!menu.borrow().intent_pending()&&!notify.borrow().intent_pending(){reader.borrow_mut().offer(body.into_bytes())}

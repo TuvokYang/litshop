@@ -18,6 +18,10 @@ mod owner_guard;
 mod native_menu;
 mod native_notify;
 mod native_reader;
+mod native_task;
+pub use native_task::{TaskJob,TaskReply};
+use native_task::TaskLane;
+use crate::protocol::NativeTaskRequest;
 pub use native_reader::{ReaderJob,ReaderReply};
 use native_reader::ReaderLane;
 pub use native_notify::{NotifyJob,NotifyReply};
@@ -46,10 +50,12 @@ impl ReadJob {
     pub fn route(&self)->ReadRoute {self.route}
     pub fn body(&self)->&[u8] {&self.body}
     pub fn current(&self)->bool{self.live.load(Ordering::Acquire)&&self.surface.current()}
+    /// Native-only read admission serial; do not serialize as renderer authority.
+    pub fn selection_serial(&self)->u64{self.reader_serial}
 }
 pub enum ReadReply { Json(Vec<u8>), Stale, Unavailable, Invalid, Unsupported }
 struct Pending { epoch:u64, ticket:Arc<()>, live:Arc<AtomicBool>, deadline:Instant, job:Option<ReadJob>, responder:RequestAsyncResponder }
-struct Router { owner:Rc<OwnerState>, epoch:u64, open:bool, closed:bool, next:u64, pending:BTreeMap<u64,Pending>, reader_busy:Rc<std::cell::Cell<bool>>, reader_fence:Rc<std::cell::Cell<u64>> }
+struct Router { owner:Rc<OwnerState>, epoch:u64, open:bool, closed:bool, next:u64, pending:BTreeMap<u64,Pending>, reader_busy:Rc<std::cell::Cell<bool>>, task_busy:Rc<std::cell::Cell<bool>>, reader_fence:Rc<std::cell::Cell<u64>> }
 impl Router {
     fn active(&self)->bool { self.owner.read_current() && self.open && !self.closed }
     fn suspend(&mut self, close:bool)->Vec<Pending> {
@@ -103,7 +109,7 @@ fn route_request(router:&Rc<RefCell<Router>>, request:Request<Vec<u8>>, responde
         }
         Some(RequestKind::Read(route)) => {
             let mut state=router.borrow_mut();
-            if !state.active() || state.reader_busy.get() || state.pending.len()>=protocol::MAX_PENDING || state.next==u64::MAX {
+            if !state.active() || state.reader_busy.get() || state.task_busy.get() || state.pending.len()>=protocol::MAX_PENDING || state.next==u64::MAX {
                 drop(state); responder.respond(failure(409)); return;
             }
             let Some(surface)=state.owner.read_permit() else{drop(state);responder.respond(failure(409));return};
@@ -191,7 +197,7 @@ impl Drop for ProvisionalView<'_>{
 }
 /// Hold in the exact GPUI root entity, never in an unrelated detached modal.
 pub struct NativeWebViewHost {
-    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, notify:Rc<RefCell<NotifyLane>>, reader:Rc<RefCell<ReaderLane>>,reader_busy:Rc<std::cell::Cell<bool>>, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
+    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, notify:Rc<RefCell<NotifyLane>>, reader:Rc<RefCell<ReaderLane>>,reader_busy:Rc<std::cell::Cell<bool>>,task:Rc<RefCell<TaskLane>>,task_busy:Rc<std::cell::Cell<bool>>, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
 }
 impl NativeWebViewHost {
     /// # Safety
@@ -205,8 +211,8 @@ impl NativeWebViewHost {
         // native callback never enters a borrowed GPUI Window or App.
         let owner_pin=owner.pin(hwnd)?;
         let mut creation=owner.creation()?;
-        let reader_busy=Rc::new(std::cell::Cell::new(false));let reader_fence=Rc::new(std::cell::Cell::new(1));
-        let router=Rc::new(RefCell::new(Router{owner:owner.inner.clone(),epoch:1,open:false,closed:false,next:1,pending:BTreeMap::new(),reader_busy:reader_busy.clone(),reader_fence:reader_fence.clone()}));
+        let reader_busy=Rc::new(std::cell::Cell::new(false));let task_busy=Rc::new(std::cell::Cell::new(false));let reader_fence=Rc::new(std::cell::Cell::new(1));
+        let router=Rc::new(RefCell::new(Router{owner:owner.inner.clone(),epoch:1,open:false,closed:false,next:1,pending:BTreeMap::new(),reader_busy:reader_busy.clone(),task_busy:task_busy.clone(),reader_fence:reader_fence.clone()}));
         // Private invisible child parent ensures partial Wry setup failure
         // cannot leave a child attached directly to the ordinary owner HWND.
         let container=PrivateContainer::new(hwnd,owner.inner.clone())?;
@@ -216,16 +222,18 @@ impl NativeWebViewHost {
         let nav_menu=menu.clone();let load_menu=menu.clone();
         let notify=Rc::new(RefCell::new(NotifyLane::new(owner.inner.clone())));
         let nav_notify=notify.clone();let load_notify=notify.clone();
-        let reader=Rc::new(RefCell::new(ReaderLane::new(owner.inner.clone(),reader_busy.clone(),reader_fence)));
+        let reader=Rc::new(RefCell::new(ReaderLane::new(owner.inner.clone(),reader_busy.clone(),reader_fence.clone())));
         let nav_reader=reader.clone();let load_reader=reader.clone();
+        let task=Rc::new(RefCell::new(TaskLane::new(owner.inner.clone(),task_busy.clone(),reader_fence)));
+        let nav_task=task.clone();let load_task=task.clone();
         let view=WebViewBuilder::new_with_web_context(context)
             .with_https_scheme(true).with_visible(false).with_devtools(false)
             .with_incognito(true).with_clipboard(false).with_autoplay(false)
             .with_default_context_menus(false).with_browser_accelerator_keys(false)
             .with_new_window_req_handler(|_,_|NewWindowResponse::Deny)
             .with_download_started_handler(|_,_|false)
-            .with_navigation_handler(move|url|{let allow=url==ENTRY_URL && nav_router.borrow().active();if allow{nav_menu.borrow_mut().new_document();nav_notify.borrow_mut().new_document();nav_reader.borrow_mut().new_document();}allow})
-            .with_on_page_load_handler(move|event,url|{if url==ENTRY_URL||url=="litshop://localhost/browser.html"{let done=matches!(event,wry::PageLoadEvent::Finished);page_state.set(done);if !done{load_menu.borrow_mut().new_document();load_notify.borrow_mut().new_document();load_reader.borrow_mut().new_document();}}})
+            .with_navigation_handler(move|url|{let allow=url==ENTRY_URL && nav_router.borrow().active();if allow{nav_menu.borrow_mut().new_document();nav_notify.borrow_mut().new_document();nav_reader.borrow_mut().new_document();nav_task.borrow_mut().new_document();}allow})
+            .with_on_page_load_handler(move|event,url|{if url==ENTRY_URL||url=="litshop://localhost/browser.html"{let done=matches!(event,wry::PageLoadEvent::Finished);page_state.set(done);if !done{load_menu.borrow_mut().new_document();load_notify.borrow_mut().new_document();load_reader.borrow_mut().new_document();load_task.borrow_mut().new_document();}}})
             .with_asynchronous_custom_protocol(protocol::SCHEME.into(),move|_,request,responder|route_request(&protocol_router,request,responder))
             .build_as_child(&container)?;
         let mut provisional=ProvisionalView{view:Some(view),container:&container,owner:owner.inner.clone()};
@@ -234,16 +242,17 @@ impl NativeWebViewHost {
             return Err(denied("owner changed during attach").into())
         }
         install_filters(provisional.view.as_ref().expect("provisional view"))?;
-        native_menu::install(provisional.view.as_ref().expect("provisional view"),menu.clone(),reader_busy.clone())?;
-        native_notify::install(provisional.view.as_ref().expect("provisional view"),notify.clone(),reader_busy.clone())?;
-        native_reader::install(provisional.view.as_ref().expect("provisional view"),reader.clone(),router.clone(),menu.clone(),notify.clone())?;
+        native_menu::install(provisional.view.as_ref().expect("provisional view"),menu.clone(),reader_busy.clone(),task_busy.clone())?;
+        native_notify::install(provisional.view.as_ref().expect("provisional view"),notify.clone(),reader_busy.clone(),task_busy.clone())?;
+        native_reader::install(provisional.view.as_ref().expect("provisional view"),reader.clone(),router.clone(),menu.clone(),notify.clone(),task_busy.clone())?;
+        native_task::install(provisional.view.as_ref().expect("provisional view"),task.clone(),router.clone(),menu.clone(),notify.clone(),reader_busy.clone())?;
         if !container.current()||!owner.pin_current(hwnd){return Err(denied("native owner changed while installing filters").into())}
         // Close request during construction: drop actual view/container while
         // the native creation guard still holds; no child publication. The
         // owner subsequently replays the exact deferred ordinary close.
         if !creation.publish(){return Err(denied("owner close deferred during attach").into())}
         let view=provisional.take();drop(provisional);
-        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,notify,reader,reader_busy,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
+        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,notify,reader,reader_busy,task,task_busy,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
     }
     fn check(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<&WebView>{
         if !Rc::ptr_eq(&self.owner,&owner.inner)||!self.owner.live.get()||!owner.pin_current(self.hwnd)||!self.owner_pin.current(self.hwnd)||exact_hwnd(window)?!=self.hwnd {
@@ -257,7 +266,7 @@ impl NativeWebViewHost {
     /// Failure => drop/close child before opening modal; never rely on an
     /// overlapping GPUI overlay to prevent child-window input.
     pub fn suspend(&mut self)->Result<()>{
-        self.visible=false;self.menu.borrow_mut().visibility(false);self.notify.borrow_mut().visibility(false);self.reader.borrow_mut().visibility(false);self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
+        self.visible=false;self.menu.borrow_mut().visibility(false);self.notify.borrow_mut().visibility(false);self.reader.borrow_mut().visibility(false);self.task.borrow_mut().visibility(false);self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
         if let Some(view)=&self.view {
             let _call=self.owner.call(true)?;
             let container=self.container.as_ref().ok_or_else(||denied("private child missing"))?;
@@ -312,7 +321,7 @@ impl NativeWebViewHost {
             if !self.started {view.load_url(ENTRY_URL)?;}
             Ok(())
         })();
-        if result.is_ok(){self.started=true;self.visible=show;self.menu.borrow_mut().visibility(show);self.notify.borrow_mut().visibility(show);self.reader.borrow_mut().visibility(show);} else if self.suspend().is_err(){let _=self.close_inner();}
+        if result.is_ok(){self.started=true;self.visible=show;self.menu.borrow_mut().visibility(show);self.notify.borrow_mut().visibility(show);self.reader.borrow_mut().visibility(show);self.task.borrow_mut().visibility(show);} else if self.suspend().is_err(){let _=self.close_inner();}
         result
     }
     pub fn focus(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<()>{
@@ -323,7 +332,7 @@ impl NativeWebViewHost {
     /// Exact owner UI timer: expire bounded jobs, then hand a plain ReadJob
     /// to the actual serial read adapter. No GPUI or Wry responder on worker.
     pub fn take_read(&mut self)->Option<ReadJob>{
-        self.reader.borrow_mut().expire();if self.reader_busy.get(){return None;}
+        self.reader.borrow_mut().expire();self.task.borrow_mut().expire();if self.reader_busy.get()||self.task_busy.get(){return None;}
         let _call=self.owner.call(true).ok()?;
         if !self.container.as_ref().is_some_and(|c|c.current()){self.owner.fault();return None;}
         let expired=self.router.borrow_mut().expire(); respond_pending(expired,503);
@@ -398,7 +407,7 @@ impl NativeWebViewHost {
     }
     /// Actual UI-STA owner loop only: no generic IPC dispatch/read worker.
     pub fn take_menu(&mut self)->Option<MenuJob>{
-        self.reader.borrow_mut().expire();if self.reader_busy.get(){return None;}
+        self.reader.borrow_mut().expire();self.task.borrow_mut().expire();if self.reader_busy.get()||self.task_busy.get(){return None;}
         let Some(view)=self.menu_view()else{self.menu.borrow_mut().invalidate();return None};
         let _call=self.owner.call(false).ok()?;
         if !native_menu::current_document(view){self.menu.borrow_mut().invalidate();return None}
@@ -408,7 +417,7 @@ impl NativeWebViewHost {
     /// BEFORE intentional physical conceal, consume the same live transport
     /// job once. This is NOT action approval or successful handler execution.
     pub fn admit_menu_intent(&mut self,job:&mut MenuJob)->Result<bool>{
-        if self.reader_busy.get(){return Ok(false)}
+        if self.reader_busy.get()||self.task_busy.get(){return Ok(false)}
         let Some(view)=self.menu_view()else{return Ok(false)};
         let _call=self.owner.call(false)?;
         if !native_menu::current_document(view){self.menu.borrow_mut().invalidate();return Ok(false)}
@@ -487,7 +496,7 @@ impl NativeWebViewHost {
     }
     /// Owner STA only; not part of the serial read dispatcher.
     pub fn take_notify(&mut self)->Option<NotifyJob>{
-        self.reader.borrow_mut().expire();if self.reader_busy.get(){return None;}
+        self.reader.borrow_mut().expire();self.task.borrow_mut().expire();if self.reader_busy.get()||self.task_busy.get(){return None;}
         let Some(view)=self.menu_view()else{self.notify.borrow_mut().disable();return None};
         let _call=self.owner.call(false).ok()?;
         if !native_menu::current_document(view){self.notify.borrow_mut().disable();return None}
@@ -497,7 +506,7 @@ impl NativeWebViewHost {
     /// displayed revision, without running any operation in this transport.
     /// Job.current remains the live physical permit for the owner's final check.
     pub fn admit_notify_intent(&mut self,job:&mut NotifyJob)->Result<bool>{
-        if self.reader_busy.get(){return Ok(false)}
+        if self.reader_busy.get()||self.task_busy.get(){return Ok(false)}
         let Some(view)=self.menu_view()else{return Ok(false)};
         let _call=self.owner.call(false)?;
         if !native_menu::current_document(view){self.notify.borrow_mut().disable();return Ok(false)}
@@ -573,7 +582,7 @@ impl NativeWebViewHost {
     /// Future separate owner action lanes must deny overlap with this actual
     /// pending/claimed reader transport. No provider/operation permit.
     pub fn reader_action_pending(&self)->bool{self.reader_busy.get()}
-    fn reader_no_overlap(&self)->bool{self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
+    fn reader_no_overlap(&self)->bool{!self.task_busy.get()&&self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
     pub fn take_reader(&mut self)->Option<ReaderJob>{
         let Some(view)=self.menu_view()else{self.reader.borrow_mut().disable();return None};
         let _call=self.owner.call(false).ok()?;
@@ -608,12 +617,103 @@ impl NativeWebViewHost {
         if !native_menu::current_document(view)||!self.reader.borrow().same_document(&job){return Ok(false)}
         native_reader::post(view,native_reader::result_wire(&job,reply))
     }
+    /// Owner has connected the actual same Workbench's task gate. No select
+    /// or live prompt control is available merely by loading the page.
+    pub fn enable_task(&mut self)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.task.borrow_mut().disable();return Ok(false)}
+        let already={self.task.borrow().enabled()};
+        if !self.task.borrow_mut().enable(){return Ok(false)}
+        if !already{match native_task::post(view,native_task::ready_wire()){
+            Ok(true)=>{},Ok(false)=>{self.task.borrow_mut().disable();return Ok(false)},Err(e)=>{self.task.borrow_mut().disable();return Err(e)}
+        }}
+        Ok(self.task.borrow().enabled())
+    }
+    /// Actual host supplies the exact already-issued CURRENT public row from a
+    /// retained independently verified native read-scope receipt. Must use the
+    /// original successful ReadJob.selection_serial(), never a renderer input
+    /// or new caller path. Physical task scope is still independently checked
+    /// by NativeWebviewTaskOwner before native navigation or live action.
+    pub fn offer_task_selection(&mut self,selection:&[u8],read_serial:u64)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.task.borrow_mut().disable();return Ok(false)}
+        let Some(selection)=protocol::parse_task_selection(selection)else{return Ok(false)};
+        Ok(self.task.borrow_mut().offer_selection(selection,read_serial))
+    }
+    pub fn task_projection_current(&self)->bool{self.menu_view().is_some()&&self.task.borrow().projection_current()}
+    pub fn task_action_pending(&self)->bool{self.task_busy.get()}
+    fn task_no_overlap(&self)->bool{!self.reader_busy.get()&&self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
+    pub fn take_task(&mut self)->Option<TaskJob>{
+        let Some(view)=self.menu_view()else{self.task.borrow_mut().disable();return None};
+        let _call=self.owner.call(false).ok()?;
+        if !native_menu::current_document(view){self.task.borrow_mut().disable();return None}
+        if !self.task_no_overlap(){return None}
+        self.task.borrow_mut().take()
+    }
+    /// Consumes the exact physical one-use request before actual native
+    /// selection or owner action. Job.current remains the physical permit;
+    /// real task owner still rechecks actor/route/control revision.
+    pub fn admit_task_request(&mut self,job:&mut TaskJob)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.task.borrow_mut().disable();return Ok(false)}
+        if !self.task_no_overlap(){return Ok(false)}
+        Ok(self.task.borrow_mut().admit(job))
+    }
+    fn post_task_snapshot(&self,bytes:&[u8],job:Option<&TaskJob>)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.task.borrow_mut().disable();return Ok(false)}
+        let Some((snapshot,projection))=native_task::checked_snapshot(bytes)else{return Ok(false)};
+        let publication={let lane=self.task.borrow();if job.is_some_and(|j|!lane.same_document(j)){return Ok(false)}lane.publication_context(&projection)};
+        let Some((document,surface,serial))=publication else{return Ok(false)};
+        if !native_task::post(view,native_task::snapshot_wire(snapshot,job.map(|j|j.request().request_id())))?{return Ok(false)}
+        Ok(self.task.borrow_mut().publish_after_post(projection,document,surface,serial))
+    }
+    /// Push only an actual changed/reconnected current selected owner projection.
+    pub fn publish_task_snapshot(&mut self,bytes:&[u8])->Result<bool>{self.post_task_snapshot(bytes,None)}
+    /// Presentation retirement, not actor stop/close. Real owner controls
+    /// native review/modal and provider lifecycle through existing handlers.
+    pub fn clear_task(&mut self)->Result<()>{
+        self.task.borrow_mut().disable();
+        if !self.owner.live.get()||!self.owner_pin.current(self.hwnd)||!self.container.as_ref().is_some_and(|c|c.current()){return Ok(())}
+        if let Some(view)=self.view.as_ref(){let _call=self.owner.call(true)?;let _=native_task::post(view,native_task::clear_wire())?;}
+        Ok(())
+    }
+    /// Replies are actual selected actor projection or exact native action
+    /// receipt (prompt admitted / requested / unknown), never fake completion.
+    pub fn complete_task(&mut self,job:TaskJob,reply:TaskReply)->Result<bool>{
+        if !self.task.borrow_mut().consume(&job){return Ok(false)}
+        let request_id=job.request().request_id();
+        match reply{
+            TaskReply::Snapshot(bytes) if matches!(job.request(),NativeTaskRequest::Select{..})&&job.admitted()=>{
+                if self.post_task_snapshot(&bytes,Some(&job))?{return Ok(true)}
+            }
+            TaskReply::Receipt(bytes)=>{
+                if let Some(receipt)=native_task::checked_receipt(&job,&bytes){
+                    let Some(view)=self.menu_view()else{return Ok(false)};
+                    let _call=self.owner.call(false)?;
+                    if !native_menu::current_document(view)||!self.task.borrow().same_document(&job){return Ok(false)}
+                    return native_task::post(view,native_task::result_wire(receipt,request_id))
+                }
+            }
+            _=>{}
+        }
+        if !self.task.borrow().same_document(&job){return Ok(false)}
+        let Some(view)=self.menu_view()else{return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view)||!self.task.borrow().same_document(&job){return Ok(false)}
+        let _=native_task::post(view,native_task::unavailable_wire(request_id))?;
+        Ok(false)
+    }
     /// Existing native close/dirty guard calls this only after it has itself
     /// approved closure. A failed child cleanup remains observable; ordinary
     /// user close must not be silently converted to a direct window removal.
     pub fn close(&mut self)->Result<()>{self.close_inner()}
     fn close_inner(&mut self)->Result<()>{
-        self.visible=false;self.menu.borrow_mut().close();self.notify.borrow_mut().close();self.reader.borrow_mut().close();self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
+        self.visible=false;self.menu.borrow_mut().close();self.notify.borrow_mut().close();self.reader.borrow_mut().close();self.task.borrow_mut().close();self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
         if self.view.is_none()&&self.container.is_none(){return Ok(())}
         self.owner.begin_drop();
         if self.container.as_ref().is_some_and(|c|c.current()){respond_pending(pending,409);}else{drop(pending);}

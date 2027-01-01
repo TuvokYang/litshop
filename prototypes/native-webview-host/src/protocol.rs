@@ -246,3 +246,7 @@ pub(crate) use native_notify::{NotifyReceipt,NotifyProjectionGate,decimal as not
 mod native_reader;
 pub use native_reader::{NativeReaderIntent,parse_native_reader_intent,MAX_READER_BODY};
 pub(crate) use native_reader::{ReaderProjection,ReaderProjectionGate};
+
+mod native_task;
+pub use native_task::{NativeTaskSelection,NativeTaskOperation,NativeTaskRequest,parse_task_selection,parse_native_task_request,MAX_TASK_TEXT,MAX_TASK_WIRE};
+pub(crate) use native_task::{TaskProjection,TaskProjectionGate};

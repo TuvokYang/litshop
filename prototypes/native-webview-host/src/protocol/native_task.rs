@@ -1,0 +1,189 @@
+//! Closed native task selection/action transport. Public read identities and
+//! one actual owner projection only; no path, profile, launch, tool, review or
+//! generic permission. The actual native owner gate still proves actor/route.
+pub const MAX_TASK_TEXT:usize=128*1024;
+pub const MAX_TASK_WIRE:usize=MAX_TASK_TEXT*6+2048;
+const MAX_ID:u64=9_007_199_254_740_991;
+fn safe(n:u64)->bool{n>0&&n<=MAX_ID}
+fn decimal(s:&str)->Option<u64>{let n=s.parse::<u64>().ok()?;(n>0&&n.to_string()==s).then_some(n)}
+fn uuid(s:&str)->bool{super::native_reader::canonical_uuid(s,false)}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum NativeTaskSelection{
+ Coordinator{project_id:String,generation:String,view_revision:u64,conversation_id:String,main_revision:String},
+ Task{project_id:String,generation:String,view_revision:u64,task_id:String,task_revision:String},
+ Independent{chat_id:String,catalog_revision:String},
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum NativeTaskOperation{Send,Stop,Close}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub enum NativeTaskRequest{Select{request_id:u64,selection:NativeTaskSelection},Intent{request_id:u64,revision:u64,operation:NativeTaskOperation}}
+impl NativeTaskRequest{pub fn request_id(&self)->u64{match self{Self::Select{request_id,..}|Self::Intent{request_id,..}=>*request_id}}}
+// Small bounded *span* grammar, not general JSON transport. Objects at most
+// 4 levels, keys unescaped ASCII, no duplicate/unknown keys, no arrays/null,
+// numbers only safe positive canonical integers. Preserve original payload;
+// only the explicit Send text may contain arbitrary JSON string escapes.
+#[derive(Clone,Copy)]enum Token<'a>{String(&'a[u8]),Integer(u64),Object(&'a[u8])}
+struct Parser<'a>{bytes:&'a[u8],pos:usize}
+type Fields<'a>=Vec<(&'a str,Token<'a>)>;
+impl<'a> Parser<'a>{
+ fn ws(&mut self){while self.bytes.get(self.pos).is_some_and(|b|matches!(b,b' '|b'\n'|b'\r'|b'\t')){self.pos+=1;}}
+ fn take(&mut self,b:u8)->Option<()>{self.ws();if self.bytes.get(self.pos).copied()!=Some(b){return None}self.pos+=1;Some(())}
+ fn hex4(&mut self)->Option<u16>{
+  let end=self.pos.checked_add(4)?;let s=std::str::from_utf8(self.bytes.get(self.pos..end)?).ok()?;
+  if !s.bytes().all(|b|b.is_ascii_hexdigit()){return None}let n=u16::from_str_radix(s,16).ok()?;self.pos=end;Some(n)
+ }
+ fn quoted(&mut self)->Option<&'a[u8]>{
+  self.take(b'"')?;let start=self.pos;
+  while let Some(&b)=self.bytes.get(self.pos){
+   self.pos+=1;
+   match b{
+    b'"'=>return Some(&self.bytes[start..self.pos-1]),
+    b'\\'=>{
+     let escape=*self.bytes.get(self.pos)?;self.pos+=1;
+     match escape{
+      b'"'|b'\\'|b'/'|b'b'|b'f'|b'n'|b'r'|b't'=>{},
+      b'u'=>{let unit=self.hex4()?;if (0xd800..=0xdbff).contains(&unit){
+          if self.bytes.get(self.pos..self.pos.checked_add(2)?)?!=b"\\u"{return None}self.pos+=2;
+          if !(0xdc00..=0xdfff).contains(&self.hex4()?){return None}
+        }else if (0xdc00..=0xdfff).contains(&unit){return None}},
+      _=>return None,
+     }
+    },0..=31=>return None,_=>{},
+   }
+  }None
+ }
+ fn token(&mut self,depth:usize)->Option<Token<'a>>{
+  self.ws();match self.bytes.get(self.pos).copied()?{
+   b'"'=>self.quoted().map(Token::String),
+   b'{'=>{let start=self.pos;self.object(depth+1)?;Some(Token::Object(&self.bytes[start..self.pos]))},
+   b'0'..=b'9'=>{let start=self.pos;while self.bytes.get(self.pos).is_some_and(|b|b.is_ascii_digit()){self.pos+=1}
+     let s=std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;if s.len()>16||s.starts_with('0'){return None}
+     let n=s.parse::<u64>().ok()?;safe(n).then_some(Token::Integer(n))},_=>None
+  }
+ }
+ fn object(&mut self,depth:usize)->Option<Fields<'a>>{
+  if depth>4{return None}self.take(b'{')?;let mut fields=Vec::with_capacity(8);
+  loop{let key=self.quoted()?;if key.is_empty()||!key.iter().all(|b|b.is_ascii_alphanumeric()||*b==b'_')||fields.len()>=8{return None}
+   let key=std::str::from_utf8(key).ok()?;if fields.iter().any(|(k,_)|*k==key){return None}
+   self.take(b':')?;fields.push((key,self.token(depth)?));self.ws();match self.bytes.get(self.pos).copied()?{b'}'=>{self.pos+=1;return Some(fields)},b','=>self.pos+=1,_=>return None}
+  }
+ }
+}
+fn fields(bytes:&[u8])->Option<Fields<'_>>{
+ if bytes.is_empty()||bytes.len()>MAX_TASK_WIRE{return None}std::str::from_utf8(bytes).ok()?;
+ let mut p=Parser{bytes,pos:0};let result=p.object(1)?;p.ws();(p.pos==bytes.len()).then_some(result)
+}
+fn get<'a>(f:&Fields<'a>,key:&str)->Option<Token<'a>>{f.iter().find(|(k,_)|*k==key).map(|(_,v)|*v)}
+fn simple<'a>(f:&Fields<'a>,key:&str)->Option<&'a str>{
+ let Token::String(s)=get(f,key)?else{return None};if s.contains(&b'\\'){return None}std::str::from_utf8(s).ok()
+}
+fn uint(f:&Fields<'_>,key:&str)->Option<u64>{let Token::Integer(n)=get(f,key)?else{return None};Some(n)}
+fn object<'a>(f:&Fields<'a>,key:&str)->Option<&'a[u8]>{let Token::Object(s)=get(f,key)?else{return None};Some(s)}
+fn id(f:&Fields<'_>,key:&str)->Option<String>{let v=simple(f,key)?;uuid(v).then(||v.into())}
+fn rev(f:&Fields<'_>,key:&str)->Option<String>{let v=simple(f,key)?;decimal(v)?;Some(v.into())}
+pub fn parse_task_selection(bytes:&[u8])->Option<NativeTaskSelection>{
+ if bytes.len()>2048{return None}let f=fields(bytes)?;
+ match simple(&f,"kind")?{
+  "coordinator" if f.len()==6=>Some(NativeTaskSelection::Coordinator{project_id:id(&f,"projectId")?,generation:rev(&f,"generation")?,view_revision:uint(&f,"viewRevision")?,conversation_id:id(&f,"conversationId")?,main_revision:rev(&f,"mainRevision")?}),
+  "task" if f.len()==6=>Some(NativeTaskSelection::Task{project_id:id(&f,"projectId")?,generation:rev(&f,"generation")?,view_revision:uint(&f,"viewRevision")?,task_id:id(&f,"taskId")?,task_revision:rev(&f,"taskRevision")?}),
+  "independent" if f.len()==3=>Some(NativeTaskSelection::Independent{chat_id:id(&f,"chatId")?,catalog_revision:rev(&f,"catalogRevision")?}),
+  _=>None
+ }
+}
+/// Returns exact original nested payload bytes, not reserialized model text.
+/// Actual Windows ingress additionally decodes the bounded Send text and
+/// native owner performs its existing domain validation. No raw actor identity.
+pub fn parse_native_task_request(bytes:&[u8])->Option<(NativeTaskRequest,&[u8])>{
+ let outer=fields(bytes)?;if outer.len()!=4||uint(&outer,"version")?!=1{return None}
+ let request_id=uint(&outer,"requestId")?;let payload=object(&outer,"payload")?;let request=fields(payload)?;
+ if uint(&request,"version")?!=1{return None}
+ let result=match simple(&outer,"type")?{
+  "workbench.task.select" if request.len()==3&&simple(&request,"type")?=="nativeOwner.select"=>{
+    NativeTaskRequest::Select{request_id,selection:parse_task_selection(object(&request,"selection")?)?}
+  },
+  "workbench.task.intent" if simple(&request,"type")?=="nativeOwner.intent"=>{
+   let revision=uint(&request,"revision")?;
+   let operation=match simple(&request,"operation")?{
+    "send" if request.len()==5&&matches!(get(&request,"text"),Some(Token::String(_)))=>NativeTaskOperation::Send,
+    "stop" if request.len()==4=>NativeTaskOperation::Stop,"close" if request.len()==4=>NativeTaskOperation::Close,
+    _=>return None,
+   };
+   NativeTaskRequest::Intent{request_id,revision,operation}
+  },_=>return None
+ };Some((result,payload))
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) struct TaskProjection{pub(crate) revision:u64,pub(crate) selection:NativeTaskSelection,pub(crate) kind:String,pub(crate) send:bool,pub(crate) stop:bool,pub(crate) close:bool}
+impl TaskProjection{
+ pub(crate) fn checked(revision:u64,selection:NativeTaskSelection,kind:String,send:bool,stop:bool,close:bool)->Option<Self>{
+  let kind_ok=match &selection{NativeTaskSelection::Coordinator{..}=>kind=="coordinator",NativeTaskSelection::Independent{..}=>kind=="independent",
+    NativeTaskSelection::Task{..}=>matches!(kind.as_str(),"manual"|"pending_task"|"running_task")};
+  if !safe(revision)||!kind_ok||matches!(kind.as_str(),"pending_task"|"running_task")&&(send||stop||close){return None}Some(Self{revision,selection,kind,send,stop,close})
+ }
+ fn permits(&self,revision:u64,operation:NativeTaskOperation)->bool{self.revision==revision&&match operation{NativeTaskOperation::Send=>self.send,NativeTaskOperation::Stop=>self.stop,NativeTaskOperation::Close=>self.close}}
+}
+#[derive(Default)]
+pub(crate) struct TaskProjectionGate{
+ offered:Option<(u64,NativeTaskSelection)>,last_offered:Option<(u64,NativeTaskSelection)>,selected_serial:u64,publication:Option<TaskProjection>,last:Option<TaskProjection>,consumed_revision:u64,last_request:u64,
+}
+impl TaskProjectionGate{
+ pub(crate) fn clear(&mut self){self.offered=None;self.publication=None;}
+ pub(crate) fn new_document(&mut self){self.clear();self.last_request=0;}
+ pub(crate) fn offer_selection(&mut self,selection:NativeTaskSelection,serial:u64)->bool{
+  if serial==0{return false}
+  if self.offered.as_ref()==Some(&(serial,selection.clone())){return true}
+  if self.last_offered.as_ref().is_some_and(|(old,_)|serial<=*old){return false}
+  self.publication=None;self.last_offered=Some((serial,selection.clone()));self.offered=Some((serial,selection));true
+ }
+ pub(crate) fn current(&self,serial:u64)->bool{self.offered.as_ref().is_some_and(|(s,_)|*s==serial)&&self.publication.is_some()}
+ pub(crate) fn can_publish(&self,p:&TaskProjection,serial:u64)->bool{
+  self.offered.as_ref().is_some_and(|(s,sel)|*s==serial&&*sel==p.selection)&&p.revision>self.consumed_revision&&
+  self.last.as_ref().is_none_or(|last|p.revision>last.revision||p==last)
+ }
+ pub(crate) fn publish(&mut self,p:TaskProjection,serial:u64)->bool{
+  if !self.can_publish(&p,serial){return false}self.last=Some(p.clone());self.publication=Some(p);true
+ }
+ pub(crate) fn matches(&self,request:&NativeTaskRequest,serial:u64)->bool{
+  let Some((bound,s))=self.offered.as_ref()else{return false};if *bound!=serial{return false}
+  match request{
+   NativeTaskRequest::Select{selection,..}=>selection==s&&self.selected_serial!=serial,
+   NativeTaskRequest::Intent{revision,operation,..}=>self.publication.as_ref().is_some_and(|p|p.selection==*s&&p.permits(*revision,*operation)),
+  }
+ }
+ pub(crate) fn offer_request(&mut self,request:&NativeTaskRequest,serial:u64)->bool{
+  if request.request_id()<=self.last_request||!self.matches(request,serial){return false}self.last_request=request.request_id();true
+ }
+ pub(crate) fn admit(&mut self,request:&NativeTaskRequest,serial:u64)->bool{
+  if self.last_request!=request.request_id()||!self.matches(request,serial){return false}
+  match request{NativeTaskRequest::Select{..}=>self.selected_serial=serial,NativeTaskRequest::Intent{revision,..}=>self.consumed_revision=*revision}
+  self.publication=None;true
+ }
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ const CHAT:&str="12345678-aaaa-bbbb-cccc-123456789abc";
+ fn selection()->String{format!(r#"{{"kind":"independent","chatId":"{CHAT}","catalogRevision":"18446744073709551615"}}"#)}
+ fn select(id:u64)->String{format!(r#"{{"version":1,"type":"workbench.task.select","requestId":{id},"payload":{{"version":1,"type":"nativeOwner.select","selection":{}}}}}"#,selection())}
+ fn action(id:u64,revision:u64)->String{format!(r#"{{"version":1,"type":"workbench.task.intent","requestId":{id},"payload":{{"version":1,"type":"nativeOwner.intent","revision":{revision},"operation":"stop"}}}}"#)}
+ #[test]fn exact_selection_and_original_unicode_send_span(){
+  let i=select(1);let (request,_)=parse_native_task_request(i.as_bytes()).unwrap();assert!(matches!(request,NativeTaskRequest::Select{..}));
+  let s=action(2,3).replace("\"operation\":\"stop\"","\"operation\":\"send\",\"text\":\"中文 \\n \\uD83D\\uDE00 \\\"x\\\"\"");let (req,payload)=parse_native_task_request(s.as_bytes()).unwrap();
+  assert!(matches!(req,NativeTaskRequest::Intent{operation:NativeTaskOperation::Send,..}));assert!(std::str::from_utf8(payload).unwrap().contains("\\uD83D\\uDE00"));
+ }
+ #[test]fn rejects_unreviewed_operations_and_extra_duplicate_fields(){
+  let s=action(1,1);for bad in [s.replace("stop","connect"),s.replace("stop","review_task"),s.replace("stop","cancel_task"),
+   s.replace("\"operation\":\"stop\"","\"operation\":\"stop\",\"text\":\"unexpected\""),
+   s.replace("\"operation\":\"stop\"","\"operation\":\"send\",\"text\":\"\\uD800\""),
+   s.replace("\"operation\":\"stop\"","\"operation\":\"send\",\"text\":\"x\",\"path\":\"private\""),
+   s.replace("\"revision\":1","\"revision\":1,\"revision\":1"),s.replace("\"revision\":1","\"\\u0072evision\":1"),
+   s.replace("\"revision\":1","\"revision\":9007199254740992"),format!("{}{}",s," ".repeat(MAX_TASK_WIRE))]{assert!(parse_native_task_request(bad.as_bytes()).is_none(),"{:.200}",bad)}
+ }
+ #[test]fn actual_offer_serial_rights_and_consumed_revision_cannot_replay(){
+  let sel=parse_task_selection(selection().as_bytes()).unwrap();let mut g=TaskProjectionGate::default();
+  let s=select(1);let (req,_)=parse_native_task_request(s.as_bytes()).unwrap();assert!(!g.offer_request(&req,1));
+  assert!(g.offer_selection(sel.clone(),2));assert!(!g.offer_request(&req,1));assert!(g.offer_request(&req,2));assert!(g.admit(&req,2));assert!(!g.admit(&req,2));
+  let p=TaskProjection::checked(4,sel.clone(),"independent".into(),false,true,false).unwrap();assert!(g.publish(p.clone(),2));let a=action(2,4);let (intent,_)=parse_native_task_request(a.as_bytes()).unwrap();assert!(g.offer_request(&intent,2));assert!(g.admit(&intent,2));assert!(!g.admit(&intent,2));assert!(!g.publish(p,2));
+  g.clear();assert!(g.offer_selection(sel.clone(),3));assert!(g.publish(TaskProjection::checked(5,sel,"independent".into(),false,true,false).unwrap(),3));
+  assert!(!g.offer_request(&intent,3));g.new_document();assert!(!g.current(3));
+ }
+}
