@@ -116,5 +116,9 @@ C++20 `-O0 -g0 -Wall -Wextra -Wpedantic -Werror`, existing SQLite 3.46.0:
 **8/8 actual PASS** (3 isolated SQLite candidate checks and 5 shared layout
 classification checks). The exact retained-gap slot stamp follow-up adds
 an explicit same-object/ctime-drift denial on owned and fresh recovery
-paths; its independent rerun is required before claiming acceptance of
-that refinement. Do not advertise either as production support.
+paths; the exact final source `a0a1ff482d970648e70c5bd13535f9a7f1e98957` was
+independently rebuilt with the same strict GCC C++20 and SQLite 3.46.0
+and passed **8/8 actual** (including retained-slot stamp negatives on
+owned and recovery paths). Do not advertise either as production support.
+The separate [platform verification plan](PROTECTED_NAMESPACE_PUBLICATION.md)
+does not activate any host backend.

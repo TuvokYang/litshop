@@ -55,3 +55,47 @@
 | `NOREPLACE` 删除源被替换为一个不同对象 | 实际移出了竞争对象，因此不伪造成功或“原路径未变化”；`ConflictHeld` 保留它和旧原件，无自动回退。 |
 
 实验证实**局部 kernel 不覆盖目标/保留实际换出对象的机制**，不证明当前 Engine 已采用安全协议，也不证明所有 namespace 竞争均无损、外部 writer 排除、断电持久性或多文件原子可见。tmpfs 实验尤其不可能证明掉电持久性；ext-family 局部调用合格也不推断其它卷。下一阶段仍需受控 writer namespace、持久 retention intent/terminal receipt 和完整 fresh-recovery/cleanup 故障矩阵；未获得这些证据前不启用 production/native/MXC。
+
+
+## Alpha.82 后的实现选择：先复用 verified handle，再验证真实步骤收据
+
+2027-01-01；审查 dev `3a5a5f2752e321af1e84898ebbd1e83711bdfe45`，独立研究合并 `2b5a2648992d0eda745c2c03d97b922d3b925668`。上一阶段 [portable retention candidate](RETENTION_JOURNAL_CANDIDATE.md) 最终源 `a0a1ff482d970648e70c5bd13535f9a7f1e98957` 已严格 GCC C++20 / SQLite 3.46.0 实测 8/8；它只证明数据归约/SQLite CAS 与合成 layout，不证明真实原语和 journal 一起完成持久化。当前 CMake 整体仍明确仅 Linux；Windows/macOS 无真机结果。
+
+**选择：共享既有 C++ portable 状态机（不新增第二套 Engine），平台层只做最小物理见证与一次移动。** Windows 优先 NTFS 两步 no-clobber（同一 handle），Linux 使用已经局部验证过的 no-replace/exchange，macOS APFS 在实际 capability 与元数据准入后使用 FD-relative exclusive/swap。保留现有 `wte_fs_capability.hpp` 的 verified copy、`wte_retention_layout.hpp::classify/immediate_observation/decide` 与 `wte_retention_journal.hpp` 同一 actor/request/path step 归约；未来只升级原权威日志 wire 版本，不把候选 SQLite 文件装在真实 workspace 旁边当第二权威。
+
+### 原语与可取得的现有证据
+
+| 平台 | 优先普通文件方案 | 必须独立核验并保留的边界 |
+|---|---|---|
+| Windows fixed NTFS | 复用当前 Rust `study_workspace_windows.rs`: `identity` (120 行)、`plain`、`checked_file`/`streams` (796–825)、`open_file` (838)、`new_file` (860)、`rename_guarded` (884–925)。既有 file identity 为 volume serial + 16-byte file ID，ancestor HANDLE 不共享 DELETE，mutable source 不共享 WRITE/DELETE；拒绝 reparse/ADS/多链接、检查私有 ACL 与实际 volume。由 **已持有的原件 HANDLE** 向已固定父目录 `FileRenameInfo` no-replace 移入 retention，再以已独立 stage HANDLE no-replace 安装。参见 [Microsoft File ID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info)、[FILE_RENAME_INFO](https://learn.microsoft.com/en-us/windows/desktop/api/winbase/ns-winbase-file_rename_info)、[SetFileInformationByHandle](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle)。 | 不截断 128-bit ID、不采用路径字符串 DeleteFile/MoveFileEx copy-allow/overwrite，也不使用 NTFS hardlink 作 copy-on-write。原源访问、分享模式和 parent 证明都需真实创建打开成功；现有 share denial 不能自动证明所有之前的 mapping/descendant 已退出。保留精确 `Snapshot` 的 modified/change time，另核验实际链接、属性与 ACL/streams；不能把 `FILE_ID_INFO` 当全时段版本。当前 `apply_write` (1630–1666) 第二步直接 `rename` 并非 fresh current-guard；这是现有直接写的实现，**不能整体包成新 retention 一步成功**。将来只桥接单一低层移动并按当前 journal 逐步审查，第一步已发生后 revoke 就保留 gap，fresh recovery 才可继续。这里不修改现有写入逻辑。 |
+| Linux local verified fs | 现有真实 `wte_namespace_primitive_test.cpp` 已在 tmpfs/ext-family 各 5/5。实际操作应由持有的父 FD 和相对单叶名执行 [renameat2](https://man7.org/linux/man-pages/man2/rename.2.html) no-replace/exchange；路径解析阶段候选 [openat2](https://man7.org/linux/man-pages/man2/openat2.2.html) beneath/no-symlink/no-magiclink/no-xdev，FD stat 与独立目标 st_dev/st_ino/full stamp+SHA、single-link、普通 metadata。FICLONE 仅物化优化，失败策略维持既有 verified copy。 | 源路径 rename 不是按已打开 file FD 移动，不是 CAS；交换保留实际异物不代表禁止其被移出。固定 root/parent、可信物理 name-binding、whole-writer custody 仍必要。同设备 bind mount 需真实 no-xdev 解析；路径可能随后移动，不能只检查一次。仅明确已证明支持卷准入，不回退 plain rename。 |
+| macOS local APFS | [Apple XNU rename(2)](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/rename.2) 定义 `renameatx_np` 及 `RENAME_EXCL` / `RENAME_SWAP`；实际 `getattrlist` volume capability 与部署 SDK/OS 实验需分别证明。文档还介绍 no-follow/beneath flags；只在实际支持且通过测试时使用。普通独立目标可探索 [fclonefileat](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2)，否则在支持的已准入普通文件上保守独立 stream。 | 现有产品 secure workspace 非 Linux/Windows 不可用，不能据公开 API 打开 app gate。保持 FD-relative component/name/identity 验证、实际卷身份、Unicode/case/aliases、ACL/xattrs/resource fork 和 flags 的完整准入。Apple 文档说明 rename 不会自动赋予目的目录继承 ACL，因此实际源/保留/后像各自安全对象检查不能省略。未知 metadata 必须拒绝，不把 clone 当完整元数据/整树事务。 |
+
+### 必须先证明的持久化顺序（不是简单 bool）
+
+现有候选 `Prepared/Step/Terminal.sync_digest` 为合成 fixture 值，`DurableStep.durable_sync_receipt` 不可从调用者字符串、路径或 syscall return 直接生成生产 authority。未来窄桥由实际 host 持有 move-only root/parent/source/stage/retention 见证；一次调用只返回 host-private typed observation，绝不收 raw path 或命令。保持原 `Binding`/request/review/operation/generation/prior_step/prefix，绑定 **本次**实际文件 ID、全 stamp（未移动者 ctime 必须精确不变）/内容 SHA、完整已接受 metadata witness、前后 layout、涉及的每个 parent 和同步结果；任何新增字段需要原日志版本化，不将旧 synthetic receipt 变成可信证明。
+
+1. 独占预留 stage 与 retention slots；取 complete reviewed before/after 物化的 immutable references，实际内容/metadata sync，持久化其 names/parents。**先**完成原 PREPARED 的存储事务与当前 prefix CAS，才允许第一次原语；拒绝无能力、未知文件类型或空间不足。
+2. 每一步重新核验 scope/physical parent/root/current owner / worker quiescence 和计划中 exact layout，执行一个原语，独立重获三个实际 name-slot 观察（不凭函数返回猜位置）。重验所有受影响对象及持久化下列边界。若原语返回失败但已可能产生可见效果，保留并重新观察，绝不重试为破坏性操作。
+3. 文件数据持久性与 name/parent 持久性是不同证据：
+   - Linux [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html)：文件 flush 不能替代目录 FD flush；跨父目录移位需分别核验两父，含私有 retention/stage 所在父。不以 tmpfs 局部实验宣称掉电安全。
+   - Windows [FlushFileBuffers](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers) 与 [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) 说明文件 flush/write-through；不推断其已覆盖任意 directory entry/两父/卷持久化。现有 `Directory::sync` (435–441) 明确实际 HANDLE sync 失败即拒绝；保留此 gate，不请求管理员 volume handle，禁止用普通 file sync 成功替代目录失败。NTFS 真机上验证目标 HANDLE、文件及父同步结果与 crash/reopen；不能用编译或文档宣称 supported。
+   - macOS [Apple fsync(2)](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/fsync.2) 描述 `F_FULLFSYNC` 的额外设备缓存请求；文件 sync、真实目录 sync、fullfsync 各需在目标平台测试，任何不支持/未知直接 held，不静默降级。SQLite 的 [fullfsync pragma](https://www.sqlite.org/pragma.html#pragma_fullfsync) 仅是候选日志 VFS 选项，须读回实际能力与配置，不能替代文件/目录同步。
+4. 持久化且 exact immediate observation 才提交 STEP CAS。Windows gap 已记录时，第二步不得改变 retention slot 的完整 stamp；当前 guard 失效则停止，不自行回退、不 unlink、不发表成功。中间状态可见，不声称多路径原子 rename。若 SQLite commit 返回错误且可能已完成，检查原 request/operation 原日志，不能再执行原语。对于已发生未记录的 immediate next，仅 fresh exact owner review + 重验/同步后记录 **RecoveredObservation**，无旧授权复活。异物、未知对象、跳步、已 durable stamp drift 全部明确 held。
+5. 最终全部 durable After、真实当前 layout 与相同 namespace custody 再核验，由原 TERMINAL 唯一推进 generation；Undo/Redo 是新 owner-reviewed request，仍引用原始 before/after/terminal/last effect，原 actor 不覆盖。正常 retained cleanup 另需原权威 terminal+exact retained proof+无 pin/read lease；异常/未知对象保留，普通生成成果不进保护历史也不自动清除。
+
+SQLite 自身 [官方故障说明](https://www.sqlite.org/howtocorrupt.html) 明确外部错误写入和底层 sync/锁故障边界。SQLite事务不能与任意 rename 神奇成为跨文件系统原子事务；物理掉电验收仍与受控 process interruption 明确分离。没有真实 whole-writer custody、同步与 exact owner gate 就只有历史/恢复 inspect，关闭 writable backend，不让此前 native lease 或已持久 receipt 自动授权。
+
+### 下一阶段最小 C++20 验收设计（只设计，未执行）
+
+不再造新的 state store。沿用 `wte_retention_state_test` 和 `wte_retention_journal_test` 做实际单一权威候选 frame/CAS；新平台物理 test driver 将独立编译为现有 contract 的 host-specific primitive fixture（当前整体 CMake Linux-only，未来只把 portable 测试目标单独跨平台构建，不改整个 Linux Engine）。所有试验仅在程序自己建的随机私有测试根、≤16 个很小普通文件、有限 step 和受控 fixture writer；不接收用户路径/外部程序，不做 mount、管理员安装、任意 shell/exec、真实用户文件操作。未知能力用 explicit skip/held，不计 PASS。未来的必要顺序：
+
+| Gate | 同套 fixture 验收条件（各真实平台/卷独立记录） |
+|---|---|
+| A. Identity + clone/copy | 初始源/目标 identity 必须不同，变更副本验证源不变；探机制 flags，连实际不支持与 ENOSPC 一并区分；路径外 canary 原样、metadata 精确接受或拒绝。额外 Windows ADS/reparse/short-name/share/mapping；mac ACL/resource fork/Unicode；Linux symlink/hardlink/special/bind mount（bind-mount 项需要已有经过授权的隔离环境，当前只记录未测，不创建挂载）。 |
+| B. 原语 | no-replace 源/目标竞争、retain slot 碰撞、源物理同 bytes 不同 ID、source/parent root drift。Linux/mac exchange 插入竞争对象须实际保全并 held；Windows 两步 gap 禁止占有新 live 目标。绝不自动交换回去。所有对象和 canary 字节/身份核验。 |
+| C. 晚撤权、真实观察 | 注入停止在 PREPARED 后、物理移动后/同步前、同步后/STEP 前、durable gap 后、TERMINAL 前五个边界；记录相同 operation ID；核验未移动对象 full stamp、过期 owner/进程不会重新派发，未重获 exact authority 一步不动；新 owner 仅确认可证明 immediate next，不吞异物。 |
+| D. 实际持久化 | 在独立测试盘同一实际 SQLite 配置验证 rollback、离线 reopen/prefix、故障 sync/commit 与 retained objects 保全；杀死 fixture 自己的受控 writer 待真实回收后继续检查。进程退出不证明所有句柄释放或断电持久，故后两项单列，未实际环境不宣称验收。挂载、掉电、外部 writer 和任意 guest workload 不在本次试验范围。 |
+| E. 用户可见语义 | 原 timeline 显示同 request 的阶段与原/实际恢复 actor；第 N 步还未终端没有假 “完成”；Undo/Redo 同一 source operation，不能覆盖其后修改，ordinary generated outputs 不变，只有事前明确审查的后续 edit/delete 才加入 reversible history。无物理权威不开放执行。 |
+
+**先做 Windows fixed NTFS 物理 A/B + 目录同步真机 gate**（用户目标 Windows），同时现有 Linux fixture 可继续 C/D 的既有受控测试；macOS 安全 scope 先行，后做 A/B。采用可用的 OS SDK 和标准库，不引入内核、driver、GPL/APSL 实现复制或新的第三方依赖。参考 [Linux syscall note](https://github.com/torvalds/linux/blob/master/LICENSES/exceptions/Linux-syscall-note)、[Apple XNU license](https://github.com/apple-oss-distributions/xnu/blob/main/APPLE_LICENSE)、[SQLite copyright](https://www.sqlite.org/copyright.html)。这只是源码/API/许可证来源复核，不是授权重新许可第三方代码；仅自己实现薄 API wrappers，保留既有依赖原许可，遵循项目现有 LicenseRef-MITNC-1.0。没有复制这些上游实现、SDK 二进制或商业文件（也不安装 SDK）。现有 MXC `workload_backend_accepted` 仍为 false；不以本文、C++ 测试或任何 capability flag 改变当前执行 gate。
