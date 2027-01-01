@@ -27,10 +27,18 @@ for line in sys.stdin:
         assert '_meta' not in p and len(p['prompt'])==1
         wire=p['prompt'][0]['text']; instruction,body=wire.split('\n',1)
         assert 'quoted data' in instruction and 'Do not call tools' in instruction
-        data=json.loads(body); assert set(data)=={'selection','reading_request'}
+        data=json.loads(body)
+        assert set(data) in ({'selection','reading_request'},{'selection','retained_dialogue','reading_request'})
         assert data['selection']=='A selected reading passage.'
         req=data['reading_request']; count+=1
-        if req['action']=='translate':
+        if 'retained_dialogue' in data:
+            assert count==1 and req=={'action':'discuss','question':'Continue saved dialogue'}
+            assert data['retained_dialogue']==[{'role':'user','text':'Explain this passage'},{'role':'assistant','text':'Reader discussion turn 1.'},{'role':'user','text':'Continue discussing the passage'},{'role':'assistant','text':'Reader discussion turn 3.'}]
+            chunk('Continued from exact saved history.'); result={'stopReason':'end_turn'}
+        elif req.get('question')=='Continue newly opened dialogue':
+            assert count==2 and 'retained_dialogue' not in data
+            chunk('No repeated history.'); result={'stopReason':'end_turn'}
+        elif req['action']=='translate':
             assert count==1 and req=={'action':'translate','target_language':'zh-CN'}
             chunk('Translated selection.'); result={'stopReason':'end_turn'}
         elif req['question']=='Slow proof':
@@ -151,5 +159,115 @@ fn actual_reading_assistant_translation_cache_conversation_and_cancel()->Result<
     live.store(false,Ordering::Release);assert!(runtime.submit(ready,true).is_err());
     runtime.close(id)?;reap(&mut runtime,id)?;
     assert_eq!(fs::read_to_string(root.path().join("spawned"))?,"spawn\nspawn\n");
+    // Explicit fresh session with exact retained record and stable actual model.
+    let guard=ResultGuard::default();let seed=reader.load_current_reader_conversation(&source,&chat.id,chat.revision)?;assert_eq!(seed,chat);
+    assert!(reader.load_current_reader_conversation(&source,&chat.id,1).is_err());
+    assert!(reader.load_current_reader_conversation(&source,&record.id,record.revision).is_err());
+    assert!(launch(&registry_path,&assistant.id,&source,chat_kind,None)?.with_retained_conversation(&reader,&seed,&guard).is_err());
+    assert!(launch(&registry_path,&assistant.id,&source,chat_kind,Some("other-model"))?.with_retained_conversation(&reader,&seed,&guard).is_err());
+    let denied=launch(&registry_path,&assistant.id,&source,chat_kind,Some("fixture-model"))?.with_retained_conversation(&reader,&seed,&guard)?;
+    live.store(true,Ordering::Release);assert!(runtime.open(denied,false,validity.clone()).is_err());
+    assert_eq!(fs::read_to_string(root.path().join("spawned"))?,"spawn\nspawn\n");
+    let continuation=launch(&registry_path,&assistant.id,&source,chat_kind,Some("fixture-model"))?.with_retained_conversation(&reader,&seed,&guard)?;
+    let resumed=runtime.open(continuation,true,validity.clone())?;assert_ne!(resumed,id);wait(&mut runtime,resumed,|p|p.phase==ReaderPhase::Ready)?;
+    let denied=runtime.prepare_request(resumed,ReaderAction::Chat{question:"Continue saved dialogue".into()})?;
+    assert!(denied.includes_retained_history());assert!(runtime.submit(denied,false).is_err());
+    let reviewed=runtime.prepare_request(resumed,ReaderAction::Chat{question:"Continue saved dialogue".into()})?;
+    assert_eq!(reviewed.key(),&chat.key);assert!(reviewed.includes_retained_history());
+    let wire=reviewed.outgoing_prompt();assert!(wire.contains("Reader discussion turn 3.")&&!wire.contains(&unit)&&!wire.contains(&assistant.id)&&!wire.contains(&chat.id));
+    // Only the disposable fixture source is changed and restored.
+    let stored=library.root().join("units").join(&unit).join(&original.relative_path);
+    let held=root.path().join("held-exact-fixture-original");fs::rename(&stored,&held)?;
+    fs::write(&stored,"Synthetic changed bytes")?;let denied=runtime.submit(reviewed,true);
+    fs::remove_file(&stored)?;fs::rename(&held,&stored)?;assert!(denied.is_err());
+    let request=runtime.prepare_request(resumed,ReaderAction::Chat{question:"Continue saved dialogue".into()})?;
+    let request=runtime.submit(request,true)?;let resumed_terminal=finish(&mut runtime,request)?;
+    assert_eq!(resumed_terminal.disposition,ReaderDisposition::Completed);assert_eq!(resumed_terminal.key,chat.key);
+    assert_eq!(resumed_terminal.answer.as_deref(),Some("Continued from exact saved history."));
+    let revision=chat.revision;chat.append_messages(vec![ReaderAssistantMessage{role:ReaderAssistantRole::User,text:resumed_terminal.user_text,created_at_ms:resumed_terminal.admitted_at_ms},ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:resumed_terminal.answer.unwrap(),created_at_ms:resumed_terminal.finished_at_ms}])?;
+    library.save_reader_assistant(&chat,Some(revision),&||true)?;
+    assert_eq!(&chat.messages[..seed.messages.len()],seed.messages.as_slice());assert_eq!(chat.messages.len(),6);
+    assert!(reader.load_current_reader_conversation(&source,&chat.id,revision).is_err());
+    let following=runtime.prepare_request(resumed,ReaderAction::Chat{question:"Continue newly opened dialogue".into()})?;
+    assert!(!following.includes_retained_history()&&!following.outgoing_prompt().contains("retained_dialogue"));
+    let request=runtime.submit(following,true)?;let followed=finish(&mut runtime,request)?;
+    assert_eq!(followed.answer.as_deref(),Some("No repeated history."));
+    runtime.close(resumed)?;reap(&mut runtime,resumed)?;
+    assert_eq!(reader.load_reader_assistant(&unit,&chat.id)?,chat);
+    assert_eq!(fs::read_to_string(root.path().join("spawned"))?,"spawn\nspawn\nspawn\n");
+    assert_eq!(library.load(&unit)?.attachments[0],original);
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "requires isolated XDG_CONFIG_HOME/TMPDIR and controlled local ACP peer"]
+fn actual_reviewed_reader_history_queued_idle_config_drift_never_delivers()->Result<()>{
+    use litshop_plugins::{acp::{AcpClient,AcpSessionSetup},acp_sessions::{SessionManager,SessionPhase,ReviewedReaderHistoryGuard}};
+    const BODY:&str="EXACT_REVIEWED_HISTORY_IDLE_DRIFT_FIXTURE";
+    let root=tempfile::tempdir_in(std::env::current_dir()?)?;
+    let peer=root.path().join("drift-peer");
+    let script=r#"#!/usr/bin/python3
+import json,sys,pathlib,threading,time
+base=pathlib.Path(__file__).parent
+sid='reader-config-drift'
+def send(v): print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def option(model):return {'id':'model','name':'Model','category':'model','type':'select','currentValue':model,'options':[{'value':'original-model','name':'Original'},{'value':'changed-model','name':'Changed'}]}
+def drift():
+ deadline=time.monotonic()+10
+ while not (base/'admit-queued').exists() and time.monotonic()<deadline:time.sleep(.005)
+ if not (base/'admit-queued').exists():return
+ send({'method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'config_option_update','configOptions':[option('changed-model')]}}})
+ (base/'idle-update-flushed').write_text('actual model notification')
+for line in sys.stdin:
+ v=json.loads(line);m=v['method'];i=v.get('id')
+ if m=='initialize':r={'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
+ elif m=='session/new':
+  r={'sessionId':sid,'configOptions':[option('original-model')]};threading.Thread(target=drift,daemon=True).start()
+ elif m=='session/prompt':
+  (base/'history-crossed-wire').write_text('unexpected history send');r={'stopReason':'end_turn'}
+ elif m=='session/close':r={}
+ else:raise ValueError(m)
+ if i is not None:send({'id':i,'result':r})
+"#;
+    fs::write(&peer,script)?;fs::set_permissions(&peer,fs::Permissions::from_mode(0o700))?;
+    let mut profile=AgentProfile::new("Synthetic idle config drift".into(),peer)?;profile.timeout_seconds=10;
+    {let local=Uuid::new_v4().to_string();let mut direct=AcpClient::spawn_reviewed(&profile.review()?,true)?;direct.initialize()?;
+        direct.set_session_setup(AcpSessionSetup::new(None,None)?.with_session_authority_guard(||true).for_reviewed_reader_history(&local)?)?;
+        assert!(direct.load_session("old-remote",|_|{}).unwrap_err().to_string().contains("new session, not load"));
+        assert!(direct.resume_session("old-remote").unwrap_err().to_string().contains("new session, not resume"));}
+    let guard=ResultGuard::default();let once=Arc::new(AtomicBool::new(false));let exposed=once.clone();let base=root.path().to_owned();
+    // Fixture-only synchronization: the first body projection occurs under
+    // the actual admission lock after preflight. A real controlled peer then
+    // flushes an actual idle model notification before releasing that lock.
+    guard.replace_matcher(Arc::new(move|bytes|{
+        if bytes==BODY.as_bytes()&&!exposed.swap(true,Ordering::AcqRel){
+            if fs::write(base.join("admit-queued"),b"queued").is_err(){return true;}
+            let until=Instant::now()+Duration::from_secs(5);
+            while !base.join("idle-update-flushed").exists()&&Instant::now()<until{thread::sleep(Duration::from_millis(5));}
+            if !base.join("idle-update-flushed").exists(){return true;}
+            thread::sleep(Duration::from_millis(200));
+        }false
+    }));
+    let mut manager=SessionManager::new();manager.set_result_guard(guard)?;
+    let id=Uuid::new_v4().to_string();let setup=AcpSessionSetup::new(None,None)?.with_session_authority_guard(||true).for_reviewed_reader_history(&id)?;
+    manager.open_new_with_setup(id.clone(),profile.review()?,vec![],setup,true,|_|None)?;
+    let deadline=Instant::now()+Duration::from_secs(10);
+    let ready=loop{let status=manager.status(&id).context("Reader actor disappeared")?;if status.phase==SessionPhase::Ready{break status;}
+        ensure!(Instant::now()<deadline&&status.phase!=SessionPhase::Failed,"Fixture opening failed");thread::sleep(Duration::from_millis(5));};
+    assert_eq!(ready.negotiated.as_ref().and_then(|c|c.reviewed_reader_model()),Some("original-model"));
+    assert!(manager.send_visible(&id,"Must not bypass exact history".into(),"Not approved".into(),true).is_err());
+    let release=ReviewedReaderHistoryGuard::new(ready.config_revision,"original-model".into(),Arc::new(||true))?;
+    assert_eq!(manager.send_exact_reader_history_guarded(&id,&ready.session_epoch,BODY.into(),"Reviewed fixture question".into(),true,release)?,1);
+    assert!(once.load(Ordering::Acquire));assert!(root.path().join("idle-update-flushed").exists());
+    let deadline=Instant::now()+Duration::from_secs(10);
+    let final_status=loop{let status=manager.status(&id).context("Reader actor disappeared")?;if status.phase==SessionPhase::Failed{break status;}
+        ensure!(Instant::now()<deadline,"Queued changed-model history was not denied");thread::sleep(Duration::from_millis(5));};
+    assert!(final_status.config_revision>ready.config_revision);
+    assert_eq!(final_status.negotiated.as_ref().and_then(|c|c.reviewed_reader_model()),Some("changed-model"));
+    assert!(!root.path().join("history-crossed-wire").exists());
+    assert!(manager.last_turn(&id).is_none());
+    manager.close(&id)?;let deadline=Instant::now()+Duration::from_secs(10);
+    while !manager.worker_reaped(&id,&ready.session_epoch){ensure!(Instant::now()<deadline,"Reader worker not reaped");thread::sleep(Duration::from_millis(5));}
     Ok(())
 }
