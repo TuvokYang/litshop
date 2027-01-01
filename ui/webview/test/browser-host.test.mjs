@@ -83,3 +83,18 @@ test('sealed result root requires actual capability, uses opaque continuation, a
  assert.deepEqual(parsePreviewSelection({mode:'library',sealedResults:true,itemId:rid}),{mode:'library',sealedResults:true,itemId:rid});
  assert.equal(parsePreviewSelection({mode:'library',sealedResults:true,cursor:token}),undefined);
 });
+
+test('ordinary library uses exact opaque continuation and keeps each page bounded',async()=>{
+ const token='10000000-0000-4000-8000-000000000002';
+ const row=i=>({id:'20000000-0000-4000-8000-'+String(i).padStart(12,'0'),title:'Fixture '+i,revision:'1'});
+ const first={items:Array.from({length:64},(_,i)=>row(i+1)),hasMore:true,nextToken:token},second={items:[row(65)],hasMore:false};
+ const requests=[];
+ const host=new BrowserReadHost(async(url,options)=>{requests.push([url,options.body]);return Response.json(url.endsWith('/page')?second:first)});
+ assert.deepEqual(await host.library(),first);assert.deepEqual(await host.library(undefined,token),second);
+ assert.deepEqual(requests,[['/api/preview/library',undefined],['/api/preview/library/page',JSON.stringify({token})]]);
+ for(const invalid of [{...first,nextToken:undefined},{...first,nextToken:'raw key'},{...first,items:[row(1)]},{...first,items:[...first.items,row(65)]},{...first,hasMore:false},{...first,cursor:{title:'private',id:row(64).id}}]){
+  await assert.rejects(()=>new BrowserReadHost(async()=>Response.json(invalid)).library());
+ }
+ await assert.rejects(()=>new BrowserReadHost(async()=>Response.json(first)).library(undefined,token));
+ await assert.rejects(()=>host.library(undefined,'untrusted'));
+});
