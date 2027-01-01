@@ -53,3 +53,37 @@ checks, not physical Windows WebView2 acceptance. The source does not
 register a physical settings IPC lane or automatically activate native
 form capabilities; that requires the genuine window owner and a proven
 surface-takeover path.
+
+## Read-only canonical settings lane
+
+Source checkpoint `9bc65938149a373dd0a015cbf1185c693288ec90` adds the
+host-only `NativeAgentSettingsReadLane` bound to the explicitly reviewed
+same device config root and the actual owner/job lifetime. Each read has
+a fresh view and revision; all seven action capabilities remain false.
+The same `AgentSettingsView` can present the validated owner-only read
+snapshot with no command host. The physical private main-frame read-only
+mount does not discover a URL or enable ordinary preview. The existing
+native form handoff mount requires a trusted user activation. Closing or
+retiring views does not mutate the settings database or live prompts.
+
+Future physical routing must enable only the closed `GET agent/settings`
+read (no request body) if the actual host retains this same reviewed
+device owner. The canonical top-level modal must not claim a new editor,
+MCP connection, research/task Rules, save, or approval capability until
+each is independently wired. The existing native GPUI editor remains an
+actual separate handler. No physical route has been activated by this
+checkpoint.
+
+Actual normal-union integration commit
+`41a5d419a49be6a88a029b0a3e01e58bfa8f6a2e`
+(tree `e12d3c8c1b00552b06e53dabee270c81b6ef0402`):
+- Locked RPC full suite: 42 passed, 0 failed, 3 ignored, 19.78s. All four
+  settings read tests passed, including both new lane tests for exact
+  reviewed root, owner retirement, truthful empty state, saved-config
+  refresh, dynamic guard refusal and physical root replacement.
+- Shared WebView `npm test`: 169 total, 168 passed, 0 failed, 1 browser
+  skip. All five settings owner/read-only controller tests passed.
+
+The latest Chromium DOM/real-gesture fixture source has not yet been
+executed in this combined candidate. These results do not certify
+physical Windows WebView2 rendering or actual settings route activation.
