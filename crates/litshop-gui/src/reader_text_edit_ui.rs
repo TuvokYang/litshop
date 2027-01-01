@@ -5,7 +5,7 @@
 use super::*;
 use gpui::AnyElement;
 use gpui_component::{Sizable,Disableable,button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem},input::RopeExt};
-use litshop_core::editable_text::EditableTextSource;
+use litshop_core::editable_text::{EditableTextSource,EDITABLE_TEXT_TYPES,editable_text_language};
 use litshop_publication::text_encoding::{TextEncoding,DecodedText};
 use uuid::Uuid;
 
@@ -71,7 +71,7 @@ impl EditableEncodingStore{
         // Keep this durable port independently strict even if a future host
         // caller forgets to validate the selected codec or current source.
         source.check_current()?;
-        anyhow::ensure!(!encoding.decode_strict(source.bytes())?.text.contains('\0'),"Unsupported text preference");
+        source.decode(encoding)?;
         let directory=self.checked_directory(true)?.context("Ordinary encoding preference directory unavailable")?;
         let target=directory.join(source.encoding_preference_key());
         match std::fs::symlink_metadata(&target){
@@ -143,9 +143,9 @@ fn editable_size(bytes:usize)->String{
     format!("{value:.2} {}",units[unit])
 }
 fn editable_language(path:&Path)->&'static str{
-    match path.extension().and_then(|s|s.to_str()).map(str::to_ascii_lowercase).as_deref(){
-        Some("md"|"markdown")=>"Markdown",Some("html"|"htm"|"xhtml")=>"HTML",
-        Some("txt")=>i18n::compact("reader.text.status-plain-text"),_=>"—",
+    match editable_text_language(path){
+        Some("Plain Text")=>i18n::compact("reader.text.status-plain-text"),
+        Some(language)=>language,None=>"—",
     }
 }
 fn editable_encoding(decoded:Option<&DecodedText>)->String{
@@ -174,8 +174,9 @@ impl Workbench{
             anyhow::bail!("{}",i18n::text("reader.text.finish-first"));
         }
         anyhow::ensure!(self.guard_switch(cx),"{}",i18n::text("reader.text.finish-first"));
+        let extensions=EDITABLE_TEXT_TYPES.iter().map(|(suffix,_)|*suffix).collect::<Vec<_>>();
         let request=file_picker::Request::file().title(i18n::text("reader.text.open"))
-            .filter(i18n::text("reader.text.files"),&["txt","md","markdown","html","htm","xhtml"]);
+            .filter(i18n::text("reader.text.files"),&extensions);
         self.pick_path(request,window,cx,|this,path,window,cx|this.begin_editable_text(path,window,cx))
     }
     fn begin_editable_text(&mut self,path:PathBuf,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
@@ -203,7 +204,7 @@ impl Workbench{
     fn install_editable_text(&mut self,source:EditableTextSource,preferred:Result<Option<TextEncoding>>,window:&mut Window,cx:&mut Context<Self>){
         let selected=preferred.as_ref().ok().copied().flatten();
         let encoding=selected.unwrap_or_else(||TextEncoding::default_for_bytes(source.bytes()));
-        let decoded=encoding.decode_strict(source.bytes()).ok().filter(|d|!d.text.contains('\0'));
+        let decoded=source.decode(encoding).ok();
         let remember_encoding=selected.is_some()&&decoded.is_some();
         let initial=decoded.as_ref().map_or("",|d|d.text.as_str()).to_owned();
         let error=if decoded.is_none(){Some(i18n::text("reader.text.decode-failed").to_owned())}
@@ -270,9 +271,7 @@ impl Workbench{
         stamp.source.check_current()?;
         // Re-decode the exact owner-opened bytes; no conversion, file write
         // or preference mutation until strict decoding actually succeeds.
-        let decoded=encoding.decode_strict(stamp.source.bytes()).and_then(|d|{
-            anyhow::ensure!(!d.text.contains('\0'),"Text contains an unsupported null character");Ok(d)
-        });
+        let decoded=stamp.source.decode(encoding);
         self.activate_editable_text(cx)?;
         let Some(doc)=self.editable_text.document.as_mut().filter(|d|d.id==stamp.id&&d.encoding_revision==stamp.revision&&Arc::ptr_eq(&d.source,&stamp.source)&&!d.saving&&!d.exact_dirty(cx))else{
             anyhow::bail!("{}",i18n::text("reader.text.finish-first"));
@@ -299,9 +298,7 @@ impl Workbench{
         doc.saving=true;doc.error=None;
         let task=cx.background_executor().spawn(async move{
             let bytes=codec.encode_strict(&draft).map_err(|_|anyhow!(i18n::text("reader.text.encode-failed")))?;
-            let decoded=codec.encoding.decode_strict(&bytes)?;
-            anyhow::ensure!(decoded.text==draft&&decoded.bom==codec.bom,"Encoded text differs from reviewed text");
-            let receipt=source.save(&bytes,&||true)?;
+            let (receipt,decoded)=source.save_encoded_text(&codec,&bytes,&draft,&||true)?;
             // Only a real successful source receipt can address the new
             // physical identity. Failure here must never undo that save or
             // turn a confirmed source write into an uncertain write.
@@ -423,6 +420,8 @@ impl Workbench{
         assert_eq!(editable_size(1024),"1.02 kB");
         assert_eq!(editable_size(42),"42.00 B");
         assert_eq!(editable_language(Path::new("example.MD")),"Markdown");
+        assert_eq!(editable_language(Path::new("example.TS")),"TypeScript");
+        assert_eq!(editable_language(Path::new("example.hpp")),"C++ Header");
     }
 
     #[cfg(target_os="linux")]
@@ -443,7 +442,8 @@ impl Workbench{
         let records=std::fs::read_dir(&directory)?.collect::<std::io::Result<Vec<_>>>()?;
         assert_eq!(records.len(),1);assert_eq!(records[0].file_name().len(),64);
         assert_eq!(std::fs::read_to_string(records[0].path())?,"gbk\n");
-        let next=source.save(&TextEncoding::Gbk.encode_strict("新\r\n",false)?,&||true)?;
+        let original=source.decode(TextEncoding::Gbk)?;
+        let (next,_)=source.save_encoded_text(&original,&original.encode_strict("新\r\n")?,"新\r\n",&||true)?;
         assert_eq!(store.read(&next)?,None);assert!(store.write(&source,TextEncoding::Gbk).is_err());
         store.write(&next,TextEncoding::Gbk)?;
         assert_eq!(store.read(&EditableTextSource::open(&a,&library)?)?,Some(TextEncoding::Gbk));

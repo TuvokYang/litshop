@@ -306,10 +306,18 @@ impl Render for CascadeMenu{
 }
 
 
+// The ordinary editor is a real last tab, not a literature attachment.
+pub(super) fn editable_menu_key(tab:uuid::Uuid)->String{format!("ordinary-editor:{tab}")}
+fn context_tab_order(mut readers:Vec<String>,editor:Option<uuid::Uuid>)->Vec<String>{
+    readers.extend(editor.map(editable_menu_key));readers
+}
 impl Workbench{
+    pub(super) fn reader_cascade_order(&self)->Vec<String>{
+        context_tab_order(self.tabs.items.iter().map(reader_tabs::Location::key).collect(),self.editable_text.stamp())
+    }
     fn reader_cascade_current(&self,menu:&CascadeMenu)->bool{
         self.mode==WorkbenchMode::Library&&self.profiles.superseded_target().is_none()&&!self.pending_native_review()
-            &&menu.is_open()&&menu.matches(&self.root,&self.tabs.items.iter().map(reader_tabs::Location::key).collect::<Vec<_>>())
+            &&menu.is_open()&&menu.matches(&self.root,&self.reader_cascade_order())
     }
     pub(super) fn reader_cascade_menu_view(&self,cx:&App)->Option<Entity<CascadeMenu>>{
         self.reader_cascade_menu.as_ref().filter(|view|self.reader_cascade_current(view.read(cx))).cloned()
@@ -323,6 +331,18 @@ impl Workbench{
 
 #[cfg(test)]
 mod tests{
+    #[test]fn context_order_includes_exact_ordinary_editor_and_rejects_replacement(){
+        let readers=vec!["unit:attachment:1:publication:false".to_owned(),"other:attachment:1:pdf:original".to_owned()];
+        let tab=uuid::Uuid::new_v4();let replacement=uuid::Uuid::new_v4();
+        let order=super::context_tab_order(readers.clone(),Some(tab));
+        assert_eq!(&order[..2],readers.as_slice());
+        assert_eq!(order.last(),Some(&super::editable_menu_key(tab)));
+        assert_ne!(order,super::context_tab_order(readers.clone(),Some(replacement)));
+        assert_ne!(order,super::context_tab_order(readers.clone(),None));
+        let mut reversed=readers;reversed.reverse();
+        assert_ne!(order,super::context_tab_order(reversed,Some(tab)));
+        assert_eq!(super::context_tab_order(vec![],Some(tab)),vec![super::editable_menu_key(tab)]);
+    }
     use super::*;
     fn rectangle(left:f32,top:f32,right:f32,bottom:f32)->aim::Rect{aim::Rect{left,top,right,bottom}}
     #[test]fn actual_row_geometry_ignores_disabled_separator_clipped_and_wrong_child(){

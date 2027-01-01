@@ -20,11 +20,66 @@ impl Snapshot{
 pub struct EditableTextSource{
     path:PathBuf,protected_root:PathBuf,parent_identity:(u64,u64),snapshot:Snapshot,bytes:Vec<u8>,
 }
-fn text_extension(path:&Path)->bool{
-    path.extension().and_then(OsStr::to_str).is_some_and(|v|["txt","md","markdown","html","htm","xhtml"].iter().any(|e|v.eq_ignore_ascii_case(e)))
+/// One explicit file-picker/validation/language registry. These labels
+/// describe the selected extension only, not detected syntax/highlighting.
+/// No scripts are executed and no credential or unknown file type is opened.
+pub const EDITABLE_TEXT_TYPES:&[(&str,&str)]=&[
+    ("txt","Plain Text"),("md","Markdown"),("markdown","Markdown"),("html","HTML"),("htm","HTML"),("xhtml","HTML"),
+    ("rs","Rust"),("py","Python"),("pyw","Python"),("c","C"),("h","C/C++ Header"),("cpp","C++"),("cc","C++"),("cxx","C++"),
+    ("hpp","C++ Header"),("hh","C++ Header"),("hxx","C++ Header"),("ts","TypeScript"),("tsx","TypeScript JSX"),
+    ("js","JavaScript"),("jsx","JavaScript JSX"),("mjs","JavaScript"),("cjs","JavaScript"),("java","Java"),("go","Go"),
+    ("json","JSON"),("jsonl","JSON Lines"),("toml","TOML"),("yaml","YAML"),("yml","YAML"),("ini","INI"),("cfg","Config"),
+    ("conf","Config"),("properties","Properties"),("xml","XML"),("css","CSS"),("scss","SCSS"),("sh","Shell Script"),
+    ("bash","Shell Script"),("zsh","Shell Script"),("ps1","PowerShell"),("bat","Batch"),("cmd","Batch"),("tex","LaTeX"),
+    ("bib","BibTeX"),("csv","CSV"),("tsv","TSV"),("sql","SQL"),("r","R"),("lua","Lua"),("rb","Ruby"),("kt","Kotlin"),
+    ("swift","Swift"),("cmake","CMake"),("log","Log Text"),
+];
+pub fn editable_text_language(path:&Path)->Option<&'static str>{
+    let ext=path.extension()?.to_str()?;
+    EDITABLE_TEXT_TYPES.iter().find(|(suffix,_)|suffix.eq_ignore_ascii_case(ext)).map(|(_,label)|*label)
+}
+fn credential_location(path:&Path)->bool{
+    let blocked_dir=[".ssh",".aws",".gnupg",".kube",".azure"];
+    if path.ancestors().skip(1).any(|ancestor|ancestor.file_name().and_then(OsStr::to_str).is_some_and(|name|blocked_dir.iter().any(|d|name.eq_ignore_ascii_case(d)))){return true;}
+    let Some(name)=path.file_name().and_then(OsStr::to_str).map(str::to_ascii_lowercase)else{return true};
+    let reserved_prefixes=[".env",".netrc",".npmrc",".pypirc","id_rsa","id_dsa","id_ecdsa","id_ed25519","authorized_keys"];
+    if reserved_prefixes.iter().any(|prefix|name==*prefix||name.strip_prefix(*prefix).is_some_and(|rest|rest.starts_with(['.','-','_']))){return true;}
+    let config=path.extension().and_then(OsStr::to_str).is_some_and(|ext|["txt","json","jsonl","toml","yaml","yml","ini","cfg","conf","properties","xml","csv"].iter().any(|suffix|suffix.eq_ignore_ascii_case(ext)));
+    let credential_stems=["credentials","credential","secret","secrets","private_key","private-key","service_account","service-account","access_token","access-token","token","tokens","client_secret","client-secret","api_key","api-key","application_default_credentials"];
+    config&&credential_stems.iter().any(|prefix|name==*prefix||name.strip_prefix(*prefix).is_some_and(|rest|rest.starts_with(['.','-','_'])))
+}
+fn private_key_header(bytes:&[u8])->bool{
+    bytes.windows(11).enumerate().any(|(offset,prefix)|{
+        if prefix!=b"-----BEGIN "{return false;}
+        let tail=&bytes[offset+11..];let tail=&tail[..tail.len().min(69)];
+        tail.windows(5).position(|w|w==b"-----").is_some_and(|end|end<=64&&tail[..end].windows(11).any(|w|w==b"PRIVATE KEY"))
+    })
+}
+fn ensure_not_binary(bytes:&[u8])->Result<()>{
+    let signatures:&[&[u8]]=&[
+        b"%PDF-",b"\x89PNG\r\n\x1a\n",b"\xff\xd8\xff",b"GIF87a",b"GIF89a",b"PK\x03\x04",b"PK\x05\x06",b"PK\x07\x08",
+        b"\x7fELF",b"SQLite format 3\0",b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",b"\x1f\x8b",b"7z\xbc\xaf\x27\x1c",
+        b"Rar!\x1a\x07",b"\0asm",b"\xfe\xed\xfa\xce",b"\xfe\xed\xfa\xcf",b"\xce\xfa\xed\xfe",b"\xcf\xfa\xed\xfe",
+    ];
+    let pe=bytes.starts_with(b"MZ")&&bytes.get(0x3c..0x40).and_then(|offset|offset.try_into().ok()).map(u32::from_le_bytes)
+        .and_then(|offset|bytes.get(offset as usize..)).is_some_and(|section|section.starts_with(b"PE\0\0"));
+    ensure!(!pe&&!signatures.iter().any(|signature|bytes.starts_with(signature)),"Binary files cannot be opened in the ordinary text editor");
+    ensure!(!private_key_header(bytes),"Private-key documents are not available in the ordinary text editor");
+    Ok(())
+}
+fn ensure_editor_text(text:&str)->Result<()>{
+    // Actual decoded text, not raw UTF-16 NUL bytes. Permit ordinary text
+    // whitespace, reject NUL and non-text control content even when a codec
+    // could otherwise round-trip it. No arbitrary binary classification claim.
+    ensure!(!text.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t'|'\u{000c}'|'\u{0085}')),"Unsupported binary/control characters in ordinary text");
+    // Refuse recognizable private-key material even when renamed to an
+    // otherwise allowed extension or encoded in another supported charset.
+    ensure!(!private_key_header(text.as_bytes()),"Private-key documents are not available in the ordinary text editor");
+    Ok(())
 }
 fn ensure_ordinary_location(path:&Path,protected:&Path)->Result<PathBuf>{
-    ensure!(path.is_absolute()&&text_extension(path),"Choose an ordinary Markdown, HTML or text file");
+    ensure!(path.is_absolute()&&editable_text_language(path).is_some(),"Choose an ordinary supported text or source file");
+    ensure!(!credential_location(path),"Credential and private-key files are not supported by the ordinary text editor");
     // Reject every original reparse/symlink ancestor; canonicalisation alone
     // could otherwise convert the owner's chosen link into a different file.
     for p in path.ancestors(){
@@ -33,6 +88,7 @@ fn ensure_ordinary_location(path:&Path,protected:&Path)->Result<PathBuf>{
         ensure!(if p==path{md.is_file()}else{md.is_dir()},"Not an ordinary selected text file");
     }
     let path=fs::canonicalize(path)?;
+    ensure!(!credential_location(&path),"Credential and private-key files are not supported by the ordinary text editor");
     let protected=fs::canonicalize(protected)?;
     ensure!(!path.starts_with(&protected),"Literature attachments are immutable; choose a separate editable text file");
     let parent=path.parent().context("Text file parent unavailable")?;
@@ -142,10 +198,31 @@ impl EditableTextSource{
         let parent=open_directory(parent_path)?;let parent_identity=identity(&parent,true)?;
         let name=path.file_name().context("Text name missing")?;
         let (snapshot,bytes)=capture(&parent,parent_path,name)?;
+        ensure_not_binary(&bytes)?;
         ensure!(identity(&open_directory(parent_path)?,true)?==parent_identity,"Text parent changed");
         Ok(Self{path,protected_root,parent_identity,snapshot,bytes})
     }
     pub fn bytes(&self)->&[u8]{&self.bytes}
+    /// Strictly decode the exact captured source; a plausible binary or
+    /// credential payload must not become a rendered editable document.
+    pub fn decode(&self,encoding:litshop_publication::text_encoding::TextEncoding)->Result<litshop_publication::text_encoding::DecodedText>{
+        ensure_not_binary(&self.bytes)?;
+        let decoded=encoding.decode_strict(&self.bytes)?;
+        ensure_editor_text(&decoded.text)?;Ok(decoded)
+    }
+    /// The only public commit port accepts a strict reviewed source decode
+    /// and exact edited bytes. A codec failure, NUL/control/private key or
+    /// changed source is rejected before atomic exchange.
+    pub fn save_encoded_text(&self,selected:&litshop_publication::text_encoding::DecodedText,bytes:&[u8],expected_text:&str,current:&dyn Fn()->bool)
+        ->Result<(Self,litshop_publication::text_encoding::DecodedText)>{
+        ensure!(bytes.len() as u64<=MAX_EDITABLE_TEXT_BYTES,"Text document exceeds the 2 MiB editor limit");
+        ensure!(self.decode(selected.encoding)?==*selected,"Text encoding source changed");
+        ensure_editor_text(expected_text)?;ensure_not_binary(bytes)?;
+        let decoded=selected.encoding.decode_strict(bytes)?;
+        ensure_editor_text(&decoded.text)?;
+        ensure!(decoded.text==expected_text&&decoded.bom==selected.bom,"Encoded text differs from reviewed text");
+        let receipt=self.save(bytes,current)?;Ok((receipt,decoded))
+    }
     pub fn path(&self)->&Path{&self.path}
     pub fn sha256(&self)->&str{&self.snapshot.sha256}
     /// Device-local opaque preference identity. No source locator or native
@@ -180,7 +257,7 @@ impl EditableTextSource{
     /// Explicit local owner save. The bytes must have been strictly encoded
     /// by the text editor. No arbitrary path, model invocation, or implicit
     /// rewrite. The caller replaces its stale editor token with this receipt.
-    pub fn save(&self,bytes:&[u8],current:&dyn Fn()->bool)->Result<Self>{
+    fn save(&self,bytes:&[u8],current:&dyn Fn()->bool)->Result<Self>{
         ensure!(Self::can_save(),"Safe atomic text replacement is unavailable on this platform");
         ensure!(bytes.len() as u64<=MAX_EDITABLE_TEXT_BYTES&&current(),"Text save cancelled or exceeds editor limit");
         let parent_path=self.path.parent().context("Text parent missing")?;
@@ -328,6 +405,47 @@ mod tests{
         fs::write(&a,b"external")?;
         assert!(saved.check_current().is_err());
         assert_ne!(saved.encoding_preference_key(),EditableTextSource::open(&a,&library)?.encoding_preference_key());
+        Ok(())
+    }
+
+    #[test]fn explicit_source_type_registry_refuses_credentials_and_binary_content()->Result<()>{
+        use litshop_publication::text_encoding::TextEncoding;
+        let t=tempfile::tempdir()?;let library=t.path().join("library");fs::create_dir(&library)?;
+        assert!(EDITABLE_TEXT_TYPES.len()<=64,"Native picker supports at most 64 extensions per filter");
+        for (extension,label) in EDITABLE_TEXT_TYPES{
+            let path=t.path().join(format!("example.{extension}"));
+            fs::write(&path,b"owner-selected plain source\n")?;
+            assert_eq!(editable_text_language(&path),Some(*label));
+            assert_eq!(EditableTextSource::open(&path,&library)?.decode(TextEncoding::Utf8)?.text,"owner-selected plain source\n");
+        }
+        assert_eq!(editable_text_language(Path::new("example.TS")),Some("TypeScript"));
+        assert_eq!(editable_text_language(Path::new("example.H")),Some("C/C++ Header"));
+        for name in [".env",".env.json",".env-production.json","credentials.json","credentials-prod.json","private_key.txt","service-account.yaml","id_rsa.txt","example.pem","example.key","example.exe","example.pdf"]{
+            let path=t.path().join(name);fs::write(&path,b"not displayed")?;
+            assert!(EditableTextSource::open(&path,&library).is_err(),"{name}");
+        }
+        let ssh=t.path().join(".ssh");fs::create_dir(&ssh)?;let key=ssh.join("config.txt");fs::write(&key,b"local credentials")?;
+        assert!(EditableTextSource::open(&key,&library).is_err());
+        let renamed_binary=t.path().join("image.ts");fs::write(&renamed_binary,b"\x89PNG\r\n\x1a\n")?;
+        assert!(EditableTextSource::open(&renamed_binary,&library).is_err());
+        let nul=t.path().join("nul.rs");fs::write(&nul,b"one\0two")?;
+        assert!(EditableTextSource::open(&nul,&library)?.decode(TextEncoding::Utf8).is_err());
+        let private=t.path().join("sample.json");
+        let synthetic="-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic fixture only\n-----END OPENSSH PRIVATE KEY-----";
+        fs::write(&private,TextEncoding::Utf16Le.encode_strict(synthetic,true)?)?;
+        assert!(EditableTextSource::open(&private,&library)?.decode(TextEncoding::Utf16Le).is_err());
+        let valid=t.path().join("valid_utf16.ts");let valid_text="const title = '测试';\r\n";
+        fs::write(&valid,TextEncoding::Utf16Le.encode_strict(valid_text,true)?)?;
+        let source=EditableTextSource::open(&valid,&library)?;let selected=source.decode(TextEncoding::Utf16Le)?;
+        assert_eq!(selected.text,valid_text);
+        let illegal=selected.encode_strict("bad\0source")?;
+        assert!(source.save_encoded_text(&selected,&illegal,"bad\0source",&||true).is_err());
+        let denied=selected.encode_strict(synthetic)?;
+        assert!(source.save_encoded_text(&selected,&denied,synthetic,&||true).is_err());
+        assert_eq!(fs::read(&valid)?,source.bytes());
+        let edited="const title = '更新';\r\n";let bytes=selected.encode_strict(edited)?;
+        let (saved,decoded)=source.save_encoded_text(&selected,&bytes,edited,&||true)?;
+        assert_eq!(decoded.text,edited);assert_eq!(saved.bytes(),bytes);assert_eq!(fs::read(&valid)?,bytes);
         Ok(())
     }
 
