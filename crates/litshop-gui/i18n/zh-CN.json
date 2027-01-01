@@ -1,4 +1,8 @@
 {
+  "library.panel.items": {
+    "compact": "条目",
+    "full": "当前文献条目列表"
+  },
   "reader.inspector.info": {"compact":"信息","full":"信息"},
   "reader.inspector.abstract": {"compact":"原摘要","full":"原摘要"},
   "reader.inspector.activity": {"compact":"阅读活动","full":"阅读活动"},

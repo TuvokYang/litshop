@@ -204,7 +204,7 @@ impl Workbench {
         }
         if !self.pdf_reader_in_center() || cx.has_active_drag() || self.desktop.split_drag.is_some() { return; }
         let (panes,total,_)=self.library_split_metrics(window);
-        let width=panes.reader_fit_width(total);
+        let width=panes.pdf_document_fit_width(total,self.reader.as_ref().is_some_and(|r|r.sidebar_open));
         let desired=((width/620.*100.).floor() as u32).clamp(35,250);
         let Some(r)=self.reader.as_mut() else{return;};
         // A live auto-fit follows constrained/clamped pane widths and actual
@@ -286,7 +286,7 @@ impl Workbench {
         cx.notify();
     }
     pub(super) fn request_reader_thumbnails(&mut self,page:u32,cx:&mut Context<Self>)->Result<()>{
-        if !self.desktop.reader_sidebar{return Ok(());}
+        if !self.pdf_reader_in_center(){return Ok(());}
         let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
         if !r.sidebar_open||r.sidebar_tab!=reader::ReaderSidebar::Thumbnails{return Ok(());}
         if r.loading||r.thumb_loading{r.requested_thumb=Some(page);return Ok(());}
@@ -312,7 +312,7 @@ impl Workbench {
     /// Deferred while page/thumbnail work is active; callbacks check both
     /// open-tab and per-request serial plus the complete exact source proof.
     pub(super) fn request_reader_outline(&mut self,cx:&mut Context<Self>)->Result<()>{
-        if !self.desktop.reader_sidebar{return Ok(());}
+        if !self.pdf_reader_in_center(){return Ok(());}
         let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
         if !r.sidebar_open||r.sidebar_tab!=reader::ReaderSidebar::Outline||r.outline.is_some()||r.outline_loading||r.loading||r.thumb_loading{return Ok(());}
         let Some(identity)=r.viewport_source.clone()else{return Ok(());};
@@ -347,11 +347,10 @@ impl Workbench {
     pub(super) fn toggle_reader_navigation(&mut self,cx:&mut Context<Self>){
         if self.pdf_reader_in_center(){
             let page=if let Some(r)=self.reader.as_mut(){
-                r.sidebar_open=!(r.sidebar_open&&self.desktop.reader_sidebar);r.fit_pending=r.auto_fit;
+                r.sidebar_open=!r.sidebar_open;r.fit_pending=r.auto_fit;
                 if !r.sidebar_open{r.cancel_outline();}
                 r.visible_page
             }else{return;};
-            self.desktop.reader_sidebar=true;
             self.desktop.split_drag=None;
             let _=self.request_reader_thumbnails(page,cx);let _=self.request_reader_outline(cx);
         }else{
@@ -1135,7 +1134,7 @@ impl Workbench {
     pub(super) fn render_reader_sidebar(&self,width:f32,cx:&mut Context<Self>)->Div{
         use crate::design_system as ds;
         let Some(r)=self.reader.as_ref()else{return div();};
-        let mut panel=div().w(px(width)).min_w_0().min_h_0().flex_1().overflow_hidden().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
+        let mut panel=div().id("pdf-page-navigation").w(px(width)).h_full().min_w_0().min_h_0().flex_shrink_0().overflow_hidden().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
             .child(div().flex().items_center().gap_1().h(px(40.)).px_1()
                 .child(ds::action("pdf-thumbs","grid",crate::i18n::action("pdf-thumbs"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Thumbnails{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Thumbnails,cx))))
                 .child(ds::action("pdf-annotations","note",crate::i18n::action("pdf-annotations"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Annotations{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Annotations,cx))))
@@ -1232,12 +1231,13 @@ impl Workbench {
         panel
     }
 
-    pub(super) fn render_reader(&self,cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_reader(&self,center_width:f32,cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = self.reader.as_ref() else {
             return div().into_any_element();
         };
         let pages=r.pages;
-        let sidebar_visible=self.library_pane_visibility().left==crate::library_split::LeftPane::PdfNavigation;
+        let sidebar_visible=r.sidebar_open;
+        let page_navigation_width=crate::library_split::pdf_navigation_width(center_width,sidebar_visible);
         use crate::{design_system as ds,pdf_view_history::Direction};
         let toolbar=div().flex().flex_col().bg(rgb(0xF7F7F7)).border_b_1().border_color(rgb(BORDER))
             .child(div().h(px(41.)).items_center().flex().gap_1().px_1()
@@ -1424,6 +1424,7 @@ impl Workbench {
             .children(r.error.as_ref().map(|e|div().p_2().text_color(rgb(0xB42318)).child(e.clone())))
              .children((r.loading && r.viewport_source.is_none()).then(||muted(crate::i18n::text("ui.reader-ui.loading-page-in-the-background"))))
             .child(div().flex().flex_1().min_h_0().min_w_0().relative()
+                .children((page_navigation_width>0.).then(||self.render_reader_sidebar(page_navigation_width,cx)))
                 .child(div().id("pdf-horizontal").bg(crate::native_theme::pdf_surround()).flex_1().min_w_0().min_h_0().overflow_x_scroll().flex().child(gpui::list(r.list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_continuous_page(i,cx))).flex_1().min_h_0().min_w(px(r.logical_width()+24.)))))
             .children((r.composer_open||r.select_region||!self.reader_comment_input.read(cx).value().trim().is_empty()).then(||div().border_t_1().border_color(rgb(BORDER)).p_1().bg(rgb(0xffffff)).flex().flex_col().gap_1()
                 .children(r.select_region.then(||div().flex().flex_col().gap_1()

@@ -1,4 +1,8 @@
 {
+  "library.panel.items": {
+    "compact": "Items",
+    "full": "Current literature items"
+  },
   "reader.inspector.info": {"compact":"Info","full":"Info"},
   "reader.inspector.abstract": {"compact":"Abstract","full":"Abstract"},
   "reader.inspector.activity": {"compact":"Reading activity","full":"Reading activity"},

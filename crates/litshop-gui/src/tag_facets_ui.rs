@@ -152,19 +152,19 @@ impl Workbench {
         cx.notify();
         result
     }
-    pub(super) fn render_tag_facets(&self,cx:&mut Context<Self>)->Div{
+    pub(super) fn render_tag_facets(&self,open:bool,cx:&mut Context<Self>)->Div{
+        use crate::desktop_ui::library_section_layout as sections;
         let available=self.library.is_some()&&self.job.is_none()&&!self.search_pending&&!self.trash.open;
         let binding=self.tag_binding(cx);
         let current=self.tag_facets.binding.as_ref()==binding.as_ref()&&binding.is_some();
         let page=self.tag_facets.page.as_ref().filter(|_|current);
         let selected=&self.tag_facets.selected;
         let shown=self.search_hits.is_some();
-        let header=div().h(px(26.)).flex_shrink_0().flex().items_center().gap_1().px_1()
-            .child(ds::icon("filter",ds::MUTED,14.))
-            .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child(crate::i18n::compact("tag.filter.title")))
+        let header=div().h(px(sections::HEADER)).min_w_0().flex_shrink_0() .flex().items_center().gap_1().px_1()
+            .child(ds::section_title("library-section-tags",crate::i18n::action("tag.filter.title"),open)
+                .on_click(cx.listener(|this,_,_,cx|this.toggle_library_section(sections::TAGS,cx))))
             .children((!selected.is_empty()).then(||div().rounded_sm().bg(rgb(ds::SELECTED)).px_1().text_xs().child(selected.len().to_string())))
-            .child(div().flex_1())
-            .children(page.map(|p|div().id("tag-facet-count").text_xs().text_color(rgb(ds::MUTED)).child(format!("{} {}",p.matching_units,crate::i18n::compact(if self.search_hits.is_some(){"tag.filter.shown"}else{"tag.filter.units"}))).tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(SharedString::from(crate::i18n::text(if shown{"tag.filter.shown"}else{"tag.filter.units"}))).build(window,cx))))
+            .children(open.then_some(page).flatten().map(|p|div().id("tag-facet-count").text_xs().text_color(rgb(ds::MUTED)).child(format!("{} {}",p.matching_units,crate::i18n::compact(if self.search_hits.is_some(){"tag.filter.shown"}else{"tag.filter.units"}))).tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(SharedString::from(crate::i18n::text(if shown{"tag.filter.shown"}else{"tag.filter.units"}))).build(window,cx))))
             .children((available&&!selected.is_empty()).then(||ds::action("tag-facet-reset","close",crate::i18n::action("tag.filter.reset"),false).on_click(cx.listener(|this,_,_,cx|{let result=this.set_sidebar_tag(None,cx);this.report(result,"");cx.notify();}))));
         let selected_rows=div().id("tag-selected-chips").max_h(px(48.)).flex_shrink_0().overflow_y_scroll().flex().flex_wrap().gap_1().px_1()
             .children(selected.iter().enumerate().map(|(i,(_,tag))|{
@@ -174,8 +174,9 @@ impl Workbench {
                     .child(ds::icon("close",ds::ACCENT,12.))
                     .when(available,|d|d.on_click(cx.listener(move|this,_,_,cx|{let result=this.set_sidebar_tag(Some(tag.clone()),cx);this.report(result,"");cx.notify();})))
             }));
-        div().h(px(192.)).flex_shrink_0().min_h_0().flex().flex_col().gap_1()
+        div().h_full().min_h_0().min_w_0().flex().flex_col().overflow_hidden()
             .child(header)
+            .children(open.then(||div().flex_1().min_h_0().min_w_0().flex().flex_col().gap_1().px_1().overflow_hidden()
             .children((!selected.is_empty()).then_some(selected_rows))
             .child(div().id("scoped-tags-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(1.))
                 .children(page.into_iter().flat_map(|p|p.values.iter()).enumerate().map(|(i,t)|{
@@ -193,7 +194,7 @@ impl Workbench {
             .child(div().flex().items_center().gap_1().child(div().flex_1().min_w_0().child(Input::new(&self.tag_facets.lookup)))
                 .children((current&&self.tag_facets.paged&&available&&!self.tag_facets.pending).then(||ds::action("tag-facet-first","chevron-left",crate::i18n::action("tag.filter.first"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(binding)=this.tag_binding(cx){this.begin_tag_facet_page(binding,None,cx);}cx.notify();}))))
                 .children(page.and_then(|p|p.next.clone()).filter(|_|available&&!self.tag_facets.pending).map(|cursor|ds::action("tag-facet-next","chevron-right",crate::i18n::action("tag.filter.next"),false).on_click(cx.listener(move|this,_,_,cx|{if let Some(binding)=this.tag_binding(cx){this.begin_tag_facet_page(binding,Some(cursor.clone()),cx);}cx.notify();}))))
-                .children((current&&self.tag_facets.error&&available).then(||ds::action("tag-facet-retry","refresh",crate::i18n::action("tag.filter.retry"),false).on_click(cx.listener(|this,_,_,cx|{this.tag_facets.invalidate();cx.notify();})))))
+                .children((current&&self.tag_facets.error&&available).then(||ds::action("tag-facet-retry","refresh",crate::i18n::action("tag.filter.retry"),false).on_click(cx.listener(|this,_,_,cx|{this.tag_facets.invalidate();cx.notify();})))))))
     }
 }
 

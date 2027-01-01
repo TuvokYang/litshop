@@ -208,6 +208,18 @@ pub(super) fn tree_row_body(id:impl Into<ElementId>)->Stateful<Div>{
         .flex().items_center().gap_1().pr_1().cursor_pointer().text_sm()
         .focus(|s|s.border_1().border_color(rgb(ACCENT)))
 }
+/// A sidebar section header is itself a single keyboard-operable disclosure;
+/// actions like Add/Reset are separate siblings, never nested click handlers.
+pub(super) fn section_title(id:impl Into<ElementId>,label:crate::i18n::ActionText,open:bool)->Stateful<Div>{
+    let tip=label.full;
+    div().id(id).tab_index(0).h_full().flex_1().min_w_0().flex().items_center().gap_1()
+        .cursor_pointer().text_sm().text_color(rgb(INK))
+        .hover(|s|s.bg(rgb(HOVER))).focus(|s|s.border_1().border_color(rgb(ACCENT)))
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(div().w(px(TREE_CARET_WIDTH)).h_full().flex_shrink_0().flex().items_center().justify_center()
+            .child(icon(if open{"chevron-down"}else{"chevron-right"},MUTED,14.)))
+        .child(div().flex_1().min_w_0().truncate().child(label.label))
+}
 /// Bordered, text-only actions for an owned dialog's content/footer.
 pub fn dialog_button(id: impl Into<ElementId>, label: crate::i18n::ActionText) -> Stateful<Div> {
     crate::button(id, label).h(px(CONTROL_HEIGHT)).min_w(px(64.))
