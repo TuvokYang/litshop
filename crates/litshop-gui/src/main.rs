@@ -2563,7 +2563,7 @@ impl Workbench {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(rgb(0xE9E9E9))
+            .bg(crate::native_theme::workbench_header())
             .border_b_1()
             .border_color(rgb(design_system::LINE))
             .child(div().w(px(64.)).h_full().flex_shrink_0()

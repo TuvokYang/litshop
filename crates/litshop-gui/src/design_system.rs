@@ -299,13 +299,13 @@ pub fn nav_action(
 ) -> Stateful<Div> {
     let tip = label.full;
     let selected = label.selected;
-    let foreground = if selected { 0x202020 } else { MUTED };
+    let foreground = crate::native_theme::workbench_nav_ink_key(selected);
     div().id(id).tab_index(0).w(px(56.)).h(px(52.)).flex_shrink_0()
         .flex().flex_col().items_center().justify_center().gap_1()
         .rounded_lg().border_1().border_color(rgb(SIDEBAR))
         .text_xs().text_color(rgb(foreground)).cursor_pointer()
-        .when(selected, |el| el.bg(rgb(0xE3E3E3)))
-        .hover(|s| s.bg(rgb(0xE9E9E9)))
+        .when(selected, |el| el.bg(crate::native_theme::workbench_nav_active()))
+        .hover(move|s| s.bg(crate::native_theme::workbench_nav_hover(selected)))
         .focus(|s| s.border_color(rgb(ACCENT)).bg(rgb(ACCENT_HOVER)))
         .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .child(icon(name, foreground, 20.))
