@@ -2105,10 +2105,10 @@ impl AgentWindow{
              }))))
              .children(self.can_open_context_compaction().then(||session_controls::composer_action_themed("agent-context-compact","document",i18n::action("agent.compact.title"),true,true,cx)
                  .on_click(cx.listener(|this,_,window,cx|{let result=this.open_context_compaction(window,cx);this.report(result,cx);}))))
-             .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx));
+             ;
         let telemetry_controls=div().flex_shrink_0().flex().items_center().gap_1().h(px(34.))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
-             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected&&session_controls::has_reported_usage(s)).map(|s|self.render_live_session_usage(s,compact_composer,cx)));
+             .child(self.render_live_session_usage(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected),cx));
 
         let research_draft=draft&&!c.independent;
         let grant_controls=div().id("agent-composer-grant-bar").flex_1().min_w_0().flex().items_center().overflow_x_scroll().gap_1().h(px(26.))
