@@ -13,12 +13,14 @@ use crate::notify_bridge::NativeNotifyOwnerLane;
 use crate::desktop_ui::menu_owner::{DesktopMenuAction,NativeMenuOwner,NativeMenuIntent,NativeMenuAdmission,NativeMenuDispatchOutcome};
 use litshop_rpc::{ReadScope,native_webview_library::NativeWebviewLocale,native_webview_read::{NativeWebviewReadDispatcher,NativeWebviewMethod,NativeWebviewReadError}};
 use gpui::Global;
+use litshop_plugins::execution_result_guard::ResultGuard;
 mod reader;
 use reader::NativePresentedReaderLane;
 mod task;
 use task::{NativeTaskLane,TaskPresentation};
 use litshop_rpc::native_webview_read::NativeWebviewTaskSelectionReceipt;
 use litshop_rpc::native_webview_library::NativeLibrarySelectionReceipt;
+use litshop_rpc::native_webview_read::NativeWebviewRootWitness;
 
 #[derive(Default)]
 struct Control{
@@ -319,6 +321,24 @@ impl Workbench{
                     let user_close=control.binding.deferred_close_pending();
                     control.retire();control.takeover.set(true);if !user_close{runtime.failure=true;}
                 }
+                // Worker asked only after verifying the same actual opt-in
+                // device config root and retained root witness. Capture the
+                // original shared managed guard in the real owner UI, not a
+                // new manager or on ordinary library-only startup.
+                if let Some(witness)=runtime.take_settings_guard_request(){
+                    let guard=cx.update(|window,app|weak.update(app,|this,cx|{
+                        let modal_free=!crate::owned_dialog::active(window,cx)&&!crate::file_picker::active(window);
+                        let current=||modal_free&&Rc::ptr_eq(&control,&this.native_webview_owner.0)&&!control.retiring.get()
+                            &&control.bound_epoch.borrow().as_ref().is_some_and(|epoch|Arc::ptr_eq(epoch,&this.library_open_epoch))
+                            &&control.scope_live.borrow().as_ref().is_some_and(|live|live.load(Ordering::Acquire))
+                            &&control.binding.current_native_cookie(window).is_ok()&&this.library.as_ref().is_some_and(|lib|lib.root()==this.root.as_path())
+                            &&this.profiles.superseded_target().is_none()&&!this.pending_native_review()&&this.job.is_none();
+                        if witness.verify_current(&current).is_err(){return None}
+                        let guard=crate::agent_ui::shared_reader_result_guard(cx);
+                        witness.verify_current(&current).ok().map(|_|guard)
+                    })).ok().and_then(|v|v.ok()).flatten();
+                    runtime.supply_settings_guard(guard);
+                }
                 // Enable only the current actual physical top-frame
                 // reader lane; no read receipt alone grants an intent route.
                 runtime.update_reader_enabled(&control);
@@ -559,7 +579,7 @@ fn wire_route(route:ReadRoute)->(&'static str,NativeWebviewMethod){
     use NativeWebviewMethod::{Get,Post};
     use ReadRoute::*;
     match route{
-        Capabilities=>("capabilities",Get),Library=>("library",Get),LibraryPage=>("library/page",Post),SealedResults=>("library/results",Get),
+        Capabilities=>("capabilities",Get),AgentSettings=>("agent/settings",Get),Library=>("library",Get),LibraryPage=>("library/page",Post),SealedResults=>("library/results",Get),
         SealedResultsPage=>("library/results/page",Post),LibrarySelect=>("library/select",Post),
         Research=>("research",Get),ResearchPage=>("research/page",Post),ResearchSelect=>("research/select",Post),Task=>("research/task",Post),
         TaskDetails=>("research/task-details",Post),Evidence=>("research/evidence",Post),Events=>("research/events",Post),
@@ -579,6 +599,9 @@ struct Worker{
     replies:mpsc::Receiver<NativeReadCompletion>,
     active:bool,
     ready:mpsc::Receiver<bool>,
+    settings_guard_request:mpsc::Receiver<Arc<NativeWebviewRootWitness>>,
+    settings_guard_reply:Option<mpsc::SyncSender<Option<ResultGuard>>>,
+    settings_guard_waiting:Arc<AtomicBool>,
     join:Option<JoinHandle<()>>,
     opened:bool,
 }
@@ -587,6 +610,9 @@ impl Worker{
         let live=Arc::new(AtomicBool::new(true));let current=live.clone();
         let (tx,rx)=mpsc::sync_channel::<ReadJob>(8);let (answers,replies)=mpsc::sync_channel(8);
         let (opened,ready)=mpsc::sync_channel(1);
+        let (request_guard,settings_guard_request)=mpsc::sync_channel::<Arc<NativeWebviewRootWitness>>(1);
+        let (settings_guard_reply,guard_answer)=mpsc::sync_channel::<Option<ResultGuard>>(1);
+        let settings_guard_waiting=Arc::new(AtomicBool::new(false));let waiting=settings_guard_waiting.clone();
         let join=thread::Builder::new().name("native-webview-read".into()).spawn(move||{
             // Optional roots are explicitly supplied by the opted-in local
             // owner, and must equal the existing native application's
@@ -599,34 +625,49 @@ impl Worker{
                 anyhow::ensure!(canonical==expected()?.canonicalize()?,"Reviewed read root differs from native configuration");
                 Ok(Some(canonical))
             }
-            let scope=(||->Result<ReadScope>{
+            let scope=(||->Result<(ReadScope,Option<PathBuf>)>{
                 let research=reviewed("LITSHOP_NATIVE_WEBVIEW_RESEARCH_ROOT",litshop_research::study_project::default_project_base)?;
                 let mut scope=ReadScope::open(&root,research.as_deref())?;
                 let archive=reviewed("LITSHOP_NATIVE_WEBVIEW_CONFIG_ROOT",||{
                     let p=litshop_plugins::agent_profiles::default_registry_path()?;
                     Ok(p.parent().context("Native configuration unavailable")?.to_path_buf())
                 })?;
-                if let Some(path)=archive{
+                if let Some(path)=archive.as_ref(){
                     if research.is_some()&&path.join("research-lifecycle").is_dir(){scope=scope.with_reviewed_progress_archive_base(&path)?;}
                     // Dedicated host-only read projection; never the generic
                     // independent-chat owner, create/start or workspace base.
                     scope=scope.with_reviewed_native_webview_chat_root(&path)?;
                 }
-                Ok(scope)
+                Ok((scope,archive))
             })();
-            let scope=match scope{Ok(s)=>s,Err(_)=>{let _=opened.send(false);return}};
+            let (scope,settings_root)=match scope{Ok(s)=>s,Err(_)=>{let _=opened.send(false);return}};
             let mut dispatcher=NativeWebviewReadDispatcher::new(scope,locale);
             // Retain only the actual startup-reviewed physical roots for
             // transient surface revocation. Reopened readers are fresh
             // scopes with no previous selected row or alias.
             let root_current=||current.load(Ordering::Acquire);
             let reviewed=match dispatcher.root_witness(&root_current){
-                Ok(witness)=>witness,Err(_)=>{let _=opened.send(false);return}
+                Ok(witness)=>Arc::new(witness),Err(_)=>{let _=opened.send(false);return}
             };
             // This worker belongs solely to an explicitly opted-in real
             // native host. Selection receipts remain internal until its
             // actual physical reader action lane is enabled.
             if dispatcher.enable_reader_selection_receipts(&root_current).is_err()||dispatcher.enable_task_selection_receipts(&root_current).is_err(){let _=opened.send(false);return}
+            // Only after actual explicit CONFIG_ROOT was reviewed against the
+            // existing native directory and pinned in the real root witness:
+            // request the original shared owner guard from the real Workbench
+            // UI. Library-only startup never initializes the secret manager.
+            // No settings cap if the current owner declines/times out.
+            let settings_guard=if settings_root.is_some()&&root_current(){
+                waiting.store(true,Ordering::Release);
+                let guard=if request_guard.try_send(reviewed.clone()).is_ok(){guard_answer.recv_timeout(Duration::from_secs(5)).ok().flatten()}else{None};
+                waiting.store(false,Ordering::Release);
+                guard
+            }else{None};
+            if !root_current(){let _=opened.send(false);return}
+            if let (Some(path),Some(guard))=(&settings_root,&settings_guard){
+                let _=dispatcher.enable_agent_settings_reads(path,guard.clone(),&root_current);
+            }
             if opened.send(true).is_err(){return}
             while current.load(Ordering::Acquire){
                 let job=match rx.recv_timeout(Duration::from_millis(100)){Ok(job)=>job,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(_)=>break};
@@ -644,6 +685,12 @@ impl Worker{
                             if fresh.enable_reader_selection_receipts(&live).is_err()||fresh.enable_task_selection_receipts(&live).is_err(){
                                 if answers.try_send(NativeReadCompletion{job,reply:ReadReply::Stale,selection:None,task_selection:None}).is_err(){break}
                                 continue
+                            }
+                            // Exact same retained original root witness was
+                            // just reopened. Never rebind settings from a naked
+                            // replacement path or a renderer-supplied root.
+                            if let (Some(path),Some(guard))=(&settings_root,&settings_guard){
+                                let _=fresh.enable_agent_settings_reads(path,guard.clone(),&live);
                             }
                             dispatcher=fresh;
                         },
@@ -669,7 +716,14 @@ impl Worker{
             }
             dispatcher.retire();current.store(false,Ordering::Release);
         })?;
-        Ok(Self{live,jobs:Some(tx),replies,ready,join:Some(join),opened:false,active:false})
+        Ok(Self{live,jobs:Some(tx),replies,ready,settings_guard_request,settings_guard_reply:Some(settings_guard_reply),settings_guard_waiting,join:Some(join),opened:false,active:false})
+    }
+    fn take_settings_guard_request(&mut self)->Option<Arc<NativeWebviewRootWitness>>{
+        let witness=self.settings_guard_request.try_recv().ok()?;
+        (self.settings_guard_waiting.swap(false,Ordering::AcqRel)&&self.live.load(Ordering::Acquire)).then_some(witness)
+    }
+    fn supply_settings_guard(&mut self,guard:Option<ResultGuard>){
+        if let Some(reply)=self.settings_guard_reply.take(){let _=reply.try_send(guard);}
     }
     fn poll_ready(&mut self)->Result<bool>{
         if self.opened{return Ok(true)}
@@ -691,7 +745,7 @@ impl Worker{
         }
         Ok(())
     }
-    fn stop(&mut self){self.live.store(false,Ordering::Release);self.jobs.take();}
+    fn stop(&mut self){self.live.store(false,Ordering::Release);self.settings_guard_waiting.store(false,Ordering::Release);self.settings_guard_reply.take();self.jobs.take();}
     fn reaped(&mut self)->bool{
         if self.join.as_ref().is_some_and(|j|j.is_finished()){if let Some(j)=self.join.take(){let _=j.join();}}
         self.join.is_none()
@@ -786,6 +840,8 @@ impl Runtime{
             self.notify_clear_pending=false;
         }
     }
+    fn take_settings_guard_request(&mut self)->Option<Arc<NativeWebviewRootWitness>>{self.worker.as_mut()?.take_settings_guard_request()}
+    fn supply_settings_guard(&mut self,guard:Option<ResultGuard>){if let Some(worker)=self.worker.as_mut(){worker.supply_settings_guard(guard);}}
     fn update_task_enabled(&mut self,control:&Control){
         if self.task_clear_pending{self.clear_task();if self.task_clear_pending{return;}}
         let enabled=!control.retiring.get()&&control.visible.get()&&self.host.as_mut().is_some_and(|host|host.visible()&&host.enable_task().unwrap_or(false));

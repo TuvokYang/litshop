@@ -8,7 +8,7 @@ pub const MAX_PENDING: usize = 8;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ReadRoute {
-    Capabilities, Library, LibraryPage, SealedResults, SealedResultsPage, LibrarySelect,
+    Capabilities, AgentSettings, Library, LibraryPage, SealedResults, SealedResultsPage, LibrarySelect,
     Research, ResearchPage, ResearchSelect, Task, TaskDetails, Evidence, Events,
     Coordinator, CoordinatorHistory, TaskHistory, Handoffs, HandoffDetail,
     Chats, ChatsPage, ChatHistory, ClearSelection,
@@ -31,6 +31,7 @@ pub fn classify<'a>(method: &str, path: &'a str, query: Option<&str>,
         return match (route, get, post) {
             ("assets-version", true, _) => Some(RequestKind::AssetVersion),
             ("capabilities", true, _) => Some(RequestKind::Read(Capabilities)),
+            ("agent/settings", true, _) => Some(RequestKind::Read(AgentSettings)),
             ("library", true, _) => Some(RequestKind::Read(Library)),
             ("library/results", true, _) => Some(RequestKind::Read(SealedResults)),
             ("research", true, _) => Some(RequestKind::Read(Research)),
@@ -104,6 +105,18 @@ mod tests {
         assert!(classify("POST","/api/preview/library/select",None,true,true,MAX_BODY).is_some());
         assert_eq!(classify("POST","/api/preview/library/select",None,true,true,MAX_BODY+1),None);
         assert_eq!(classify("GET","/api/preview/library",Some("x=1"),true,false,0),None);
+    }
+    #[test]
+    fn agent_settings_exact_read_only_route(){
+        let p="/api/preview/agent/settings";
+        assert_eq!(classify("GET",p,None,true,false,0),Some(RequestKind::Read(ReadRoute::AgentSettings)));
+        assert_eq!(classify("POST",p,None,true,true,2),None);
+        assert_eq!(classify("GET",p,None,true,false,1),None);
+        assert_eq!(classify("GET",p,Some("root=private"),true,false,0),None);
+        assert_eq!(classify("GET",p,None,false,false,0),None);
+        for p in ["/api/preview/agent/settings/edit","/api/preview/agent/settings/save","/api/preview/agent/settings/"]{
+            assert_eq!(classify("GET",p,None,true,false,0),None);
+        }
     }
     #[test]
     fn ordinary_paging_only_exact_private_read_shape(){
