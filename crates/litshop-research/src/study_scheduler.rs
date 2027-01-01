@@ -41,7 +41,7 @@ pub(crate) use result_completion::{read_result_completion,ResultCompletion};
 #[path="study_task_replacement.rs"] pub(crate) mod task_replacement;
 #[path="study_interactive_mode.rs"] mod interactive_mode;
 #[cfg(test)]
-pub(crate) use interactive_mode::ControlledInteractiveCheckpoint;
+pub(crate) use interactive_mode::{ControlledInteractiveCheckpoint,ControlledOwnerReview,ControlledCommittedOwnerIntent};
 pub use task_replacement::{TaskReplacementDraft,TaskReplacementReceipt,ReplacementHandoffOrigin,TaskReplacementPreview,ReplacementTaskView,ReplacementTodoView};
 pub use handoff::*;
 #[path="study_prompt_graph_controls.rs"] mod graph_controls;
@@ -959,9 +959,10 @@ impl Projection {
         self.todos.values().any(|t|t.task_id==task&&matches!(t.status,TodoStatus::Pending|TodoStatus::Running))
     }
     fn apply(&mut self, seq: u64, action: &Action,current:bool) -> Result<()> {
-        self.apply_with_launch(seq,action,current,None)
+        self.apply_with_interactive_admissions(seq,action,current,None,None)
     }
-    fn apply_with_launch(&mut self,seq:u64,action:&Action,current:bool,launch:Option<&interactive_mode::InteractiveLaunchAdmission>)->Result<()>{
+    fn apply_with_interactive_admissions(&mut self,seq:u64,action:&Action,current:bool,
+        launch:Option<&interactive_mode::InteractiveLaunchAdmission>,owner:Option<&interactive_mode::ControlledOwnerReview>)->Result<()>{
         ensure!(
             seq == self.revision + 1 && seq <= MAX_STUDY_EVENTS,
             "Research journal sequence mismatch/limit"
@@ -974,7 +975,7 @@ impl Projection {
             Action::Coordinator { operation } => self.apply_coordinator(seq, operation, current)?,
             Action::Handoff { operation } => self.apply_handoff(seq, operation,current)?,
             Action::InteractiveAttempt{receipt}=>self.apply_interactive_mode(seq,receipt,current,launch)?,
-            Action::InteractiveOwnerTurn{task,run,operation}=>self.apply_interactive_owner_turn(seq,task,run,operation,current)?,
+            Action::InteractiveOwnerTurn{task,run,operation}=>self.apply_interactive_owner_turn(seq,task,run,operation,current,owner)?,
             Action::TaskReplacement{operation}=>self.apply_task_replacement(seq,operation)?,
             Action::ClaimAssessment {operation}=>self.apply_claim(seq,operation)?,
             Action::PromptGraphPin{id,expected,pin}=>{ensure!(!self.resident_task(id,current),"Dedicated resident cannot have a prompt graph pin");self.apply_graph_pin(seq,id,*expected,pin)?;},
@@ -1773,15 +1774,23 @@ impl StudyStore {
         self.append_guarded(actions, &|| true)
     }
     fn append_guarded(&mut self, actions: Vec<Action>, guard: &dyn Fn() -> bool) -> Result<()> {
-        self.append_guarded_with_launch(actions,guard,None)
+        self.append_guarded_with_interactive_admissions(actions,guard,None,None)
     }
+    #[cfg(test)]
     fn append_guarded_with_launch(&mut self,actions:Vec<Action>,guard:&dyn Fn()->bool,
         launch:Option<&interactive_mode::InteractiveLaunchAdmission>)->Result<()>{
+        self.append_guarded_with_interactive_admissions(actions,guard,launch,None)
+    }
+    fn append_guarded_with_interactive_admissions(&mut self,actions:Vec<Action>,guard:&dyn Fn()->bool,
+        launch:Option<&interactive_mode::InteractiveLaunchAdmission>,owner:Option<&interactive_mode::ControlledOwnerReview>)->Result<()>{
         self.healthy()?;
+        ensure!(launch.is_none()||owner.is_none(),"Interactive launch and owner continuation must not share an admission");
         #[cfg(not(test))]
-        ensure!(launch.is_none(),"Interactive task launch is not enabled");
+        ensure!(launch.is_none()&&owner.is_none(),"Interactive task admission is not enabled");
         #[cfg(test)]
         if let Some(launch)=launch{launch.validate_batch(&self.head,&actions)?;}
+        #[cfg(test)]
+        if let Some(owner)=owner{owner.validate_batch(&self.head,&actions)?;}
         ensure!(guard(), "Reviewed scheduler edit revoked");
         if actions.is_empty() {
             return Ok(());
@@ -1792,7 +1801,7 @@ impl StudyStore {
         for action in actions {
             let previous = head.digest.clone();
             let seq = head.seq + 1;
-            next.apply_with_launch(seq,&action,true,launch)?;
+            next.apply_with_interactive_admissions(seq,&action,true,launch,owner)?;
             let body = serde_json::to_string(&action)?;
             ensure!(
                 body.len() <= MAX_EVENT && head.bytes + body.len() as u64 <= MAX_JOURNAL,
@@ -1817,10 +1826,13 @@ impl StudyStore {
             .count() as u64 + u64::from(next.coordinator.main.as_ref().is_some_and(|m|m.phase.is_open()));
         let open_claims=next.open_claim_count();
         let open_summaries=next.open_summary_dispatches();
+        // Each admitted interactive claim/intent needs one independent
+        // settlement record as well as the normal attempt retirement.
+        let open_owner_intents=next.interactive.owner_turns.pending_settlements();
         ensure!(
-            head.seq + active + open_claims + open_summaries <= MAX_STUDY_EVENTS
+            head.seq + active + open_claims + open_summaries + open_owner_intents <= MAX_STUDY_EVENTS
                 && head.bytes + active * MAX_EVENT as u64 + open_claims * claim_settlement::CLAIM_RETIRE_EVENT_BYTES
-                    + open_summaries * summary_dispatch::SUMMARY_SETTLE_EVENT_BYTES <= MAX_JOURNAL,
+                    + open_summaries * summary_dispatch::SUMMARY_SETTLE_EVENT_BYTES + open_owner_intents * MAX_EVENT as u64 <= MAX_JOURNAL,
             "Research journal capacity reserved for attempt completion"
         );
         let mut denied = false;

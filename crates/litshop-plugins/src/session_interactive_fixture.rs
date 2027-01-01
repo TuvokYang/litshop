@@ -15,8 +15,8 @@ pub(super) struct FixtureReady{
 }
 impl FixtureReady{
     fn observe(s:&State)->Option<Self>{
-        if !s.logical.authorized(){return None}
-        Self::observe_shape(s)
+        let ready=Self::observe_shape(s)?;
+        s.logical.authorized().then_some(ready)
     }
     fn observe_shape(s:&State)->Option<Self>{
         if !s.logical.fixture_interactive()||!s.logical.config_current(s.status.config_revision)||!s.runtime_idle()||s.cancel_requested||s.queue.is_some()

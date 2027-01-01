@@ -191,6 +191,50 @@ impl Projection{
 #[cfg(test)]
 pub(crate) struct ControlledInteractiveCheckpoint{checkpoint:owner_turn::AwaitCheckpoint}
 
+/// Private exact owner review and single journal transaction. No production
+/// constructor or transport path. The prepared move-only token is retained
+/// across the same sole writer's head CAS and cannot be deserialized.
+#[cfg_attr(not(test),allow(dead_code))]
+pub(crate) struct ControlledOwnerReview{
+    #[cfg(test)] expected_head:Head,
+    #[cfg(test)] actions:Vec<Action>,
+    #[cfg(test)] input:litshop_plugins::acp_sessions::ControlledPreparedOwnerInput,
+}
+#[cfg(test)]
+impl ControlledOwnerReview{
+    pub(crate) fn request_id(&self)->&str{self.input.request_id()}
+    fn authorizes(&self,seq:u64,task:&str,run:&str,event:&OwnerTurnEvent)->bool{
+        seq.checked_sub(self.expected_head.seq).and_then(|n|n.checked_sub(1)).and_then(|n|self.actions.get(n as usize))
+            ==Some(&Action::InteractiveOwnerTurn{task:task.into(),run:run.into(),operation:event.clone()})
+    }
+    pub(super) fn validate_batch(&self,head:&Head,actions:&[Action])->Result<()>{
+        ensure!(&self.expected_head==head&&self.actions==actions&&actions.len()==3,"Reviewed owner input cursor or batch changed");
+        let [Action::InteractiveOwnerTurn{task,run,operation:OwnerTurnEvent::AwaitingCheckpoint{receipt}},
+            Action::InteractiveOwnerTurn{task:claim_task,run:claim_run,operation:OwnerTurnEvent::Claim{expected:claim_expected,claim}},
+            Action::InteractiveOwnerTurn{task:intent_task,run:intent_run,operation:OwnerTurnEvent::Intent{expected:intent_expected,request_id,bound_wire_sha256}}]=actions else{
+            anyhow::bail!("Owner input requires exactly checkpoint+claim+intent")
+        };
+        ensure!(task==&receipt.actor.task_id&&run==&receipt.actor.run_id&&claim_task==task&&claim_run==run&&intent_task==task&&intent_run==run
+            &&head.seq.checked_add(1)==Some(*claim_expected)&&head.seq.checked_add(2)==Some(*intent_expected)
+            &&claim.request_id==self.input.request_id()&&claim.next_logical_id==self.input.logical_id()
+            &&claim.owner_input_sha256==self.input.owner_input_sha256()&&claim.bound_wire_sha256==self.input.bound_wire_sha256()
+            &&request_id==&claim.request_id&&bound_wire_sha256==&claim.bound_wire_sha256,
+            "Reviewed owner input transaction differs from its prepared actor or wire");
+        Ok(())
+    }
+}
+/// Actual durable intent from the existing sole writer. No mailbox or
+/// provider request has been issued. Dropping this token never retries.
+#[cfg(test)]
+pub(crate) struct ControlledCommittedOwnerIntent{
+    input:litshop_plugins::acp_sessions::ControlledPreparedOwnerInput,intent_sequence:u64,
+}
+#[cfg(test)]
+impl ControlledCommittedOwnerIntent{
+    pub(crate) fn request_id(&self)->&str{self.input.request_id()}
+    pub(crate) fn intent_sequence(&self)->u64{self.intent_sequence}
+}
+
 #[cfg(test)]
 impl StudyStore{
     /// Test-only sole-owner route, after the genuine approved StudyRunner
@@ -305,6 +349,46 @@ impl StudyStore{
         // Crucially use the original captured checkpoint, not a newly
         // synthesized one from changed lifecycle/checklist/dependency state.
         checkpoint.validate_ready_identity(mode,record,ready.binding(),ready.terminal(),prefix,&checklist_sha256,&dependency_fence_sha256)
+    }
+    pub(crate) fn validate_controlled_interactive_live_lifecycle(&self,frozen:&ControlledInteractiveCheckpoint,
+        live:&crate::lifecycle_tools::LifecycleSnapshot)->Result<()>{
+        ensure!(frozen.checkpoint.matches_live_lifecycle(live),"Actual lifecycle lease differs from captured owner checkpoint");
+        Ok(())
+    }
+    /// Freeze current sole writer head, original captured checkpoint and
+    /// actual reserved input. No journal event on review alone.
+    pub(crate) fn review_controlled_owner_input_fixture(&self,id:&str,run:&str,ready:&litshop_plugins::acp_sessions::ControlledInteractiveReady,
+        frozen:&ControlledInteractiveCheckpoint,input:litshop_plugins::acp_sessions::ControlledPreparedOwnerInput)->Result<ControlledOwnerReview>{
+        self.validate_controlled_interactive_ready(id,run,ready,frozen)?;
+        ensure!(!self.state.interactive.owner_turns.rows.contains_key(run),"Owner Ready window already consumed");
+        let mode=self.state.interactive.receipts.get(run).context("Interactive mode missing")?;
+        let ExecutionMode::Interactive{limits}=&mode.execution else{anyhow::bail!("Interactive limits missing")};
+        ensure!(frozen.checkpoint.provider_rounds<limits.max_provider_rounds
+            &&frozen.checkpoint.bounded_bytes.checked_add(input.bound_bytes() as u64).is_some_and(|n|n<=limits.max_bytes),
+            "Prepared owner input exceeds remaining attempt budget");
+        let claim=owner_turn::OwnerClaim{request_id:input.request_id().into(),next_logical_id:input.logical_id().into(),
+            owner_input_sha256:input.owner_input_sha256().into(),bound_wire_sha256:input.bound_wire_sha256().into()};
+        let action=|operation|Action::InteractiveOwnerTurn{task:id.into(),run:run.into(),operation};
+        let actions=vec![action(OwnerTurnEvent::AwaitingCheckpoint{receipt:frozen.checkpoint.clone()}),
+            action(OwnerTurnEvent::Claim{expected:self.head.seq.checked_add(1).context("Owner checkpoint sequence overflow")?,claim:claim.clone()}),
+            action(OwnerTurnEvent::Intent{expected:self.head.seq.checked_add(2).context("Owner claim sequence overflow")?,
+                request_id:claim.request_id,bound_wire_sha256:claim.bound_wire_sha256})];
+        let review=ControlledOwnerReview{expected_head:self.head.clone(),actions,input};
+        review.validate_batch(&self.head,&review.actions)?;
+        Ok(review)
+    }
+    /// Consume an actual private review and commit the three adjacent events
+    /// atomically with the existing scheduler head CAS. Revalidation callback
+    /// checks exact live worker, immutable archive, disclosure and role/lease
+    /// *without* holding the SessionManager State lock. Generic append cannot
+    /// publish these events. Returned evidence is not permission to replay.
+    pub(crate) fn commit_controlled_owner_input_fixture(&mut self,review:ControlledOwnerReview,approved:bool,
+        current:&dyn Fn(&litshop_plugins::acp_sessions::ControlledPreparedOwnerInput)->bool)->Result<ControlledCommittedOwnerIntent>{
+        ensure!(approved,"Owner continuation review declined");
+        review.validate_batch(&self.head,&review.actions)?;
+        let actions=review.actions.clone();
+        self.append_guarded_with_interactive_admissions(actions,&||current(&review.input),None,Some(&review))?;
+        Ok(ControlledCommittedOwnerIntent{input:review.input,intent_sequence:self.head.seq})
     }
     pub(crate) fn assert_interactive_launch_fixture_replay_denied(&mut self,run:&str)->Result<()>{
         let receipt=self.state.interactive.receipts.get(run).context("Missing reviewed interactive receipt")?.clone();

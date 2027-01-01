@@ -80,8 +80,8 @@ impl SessionLoop {
 
     #[cfg(any(test,feature="interactive-test-lane"))]
     pub(super) fn fixture_ready(&self)->Option<LoopTerminal>{
-        if !self.authorized(){return None}
-        self.fixture_ready_shape()
+        let terminal=self.fixture_ready_shape()?;
+        self.authorized().then_some(terminal)
     }
     /// Structural lock-local snapshot only: the controlled host observer
     /// checks the same cloned session authority outside the State mutex.

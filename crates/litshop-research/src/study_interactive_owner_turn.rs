@@ -1,5 +1,5 @@
 //! Replay contract for the first explicit owner continuation of an
-//! interactive task. No current writer or transport can admit this action.
+//! interactive task. No production writer or transport can admit this action.
 //! The same scheduler journal is the sole authority; derived maps are only
 //! indexes for exact historical validation. No duplicated transcript text.
 use super::*;
@@ -110,6 +110,22 @@ impl AwaitCheckpoint{
             &&prefix.pending_question.is_none()&&!prefix.completed,
             "Invalid first interactive AwaitingOwnerInput checkpoint");
         Ok(())
+    }
+
+    /// Reconstruct the *actual* frozen lifecycle prefix from its existing
+    /// lease snapshot, not a new scheduler state synthesized after review.
+    /// This snapshot/check runs outside the SessionManager State mutex.
+    #[cfg(test)]
+    pub(in crate::study_scheduler) fn matches_live_lifecycle(&self,snapshot:&crate::lifecycle_tools::LifecycleSnapshot)->bool{
+        if snapshot.revoked||snapshot.completion.is_some()||snapshot.pending_question.is_some()
+            ||snapshot.binding.project.as_deref()!=Some(self.actor.project_id.as_str())
+            ||snapshot.binding.task.as_deref()!=Some(self.actor.task_id.as_str())
+            ||snapshot.binding.attempt!=self.actor.run_id||snapshot.binding.conversation!=self.actor.run_id{return false}
+        let mut prefix=LifecyclePrefix::empty();
+        for (index,event) in snapshot.events.iter().enumerate(){
+            if prefix.append(index as u32,event).is_err(){return false}
+        }
+        prefix.count==self.lifecycle_count&&prefix.sha256==self.lifecycle_prefix_sha256&&prefix.pending_question.is_none()&&!prefix.completed
     }
 
     /// Pure cross-layer identity check for future live Ready reservation.
@@ -241,6 +257,9 @@ impl OwnerTurnProjection{
             }
         }
     }
+    pub(in crate::study_scheduler) fn pending_settlements(&self)->u64{
+        self.rows.values().filter(|row|row.retired.is_none()&&matches!(&row.state,OwnerTurnState::Claimed{..}|OwnerTurnState::Intent{..})).count() as u64
+    }
     #[cfg(test)]
     pub(in crate::study_scheduler) fn prefix(&self,run:&str)->Option<&LifecyclePrefix>{self.prefixes.get(run)}
     /// Settlement records an already-consumed Ready window's refusal or
@@ -318,10 +337,16 @@ impl Projection{
         ensure!(record.consumed==deps,"Interactive dependency result changed");
         Ok((digest(&checklist)?,digest(&deps)?))
     }
-    pub(in crate::study_scheduler) fn apply_interactive_owner_turn(&mut self,seq:u64,task:&str,run:&str,event:&OwnerTurnEvent,current:bool)->Result<()>{
-        // Stage2 real transport is not yet accepted. No deserialized event,
-        // synthetic receipt or owner boolean can enable a live send.
-        ensure!(!current,"Interactive owner continuation is not enabled");
+    pub(in crate::study_scheduler) fn apply_interactive_owner_turn(&mut self,seq:u64,task:&str,run:&str,event:&OwnerTurnEvent,current:bool,
+        _owner:Option<&ControlledOwnerReview>)->Result<()>{
+        // Generic current writes and all production writes remain disabled.
+        // Controlled fixture accepts only the exact move-only reviewed batch.
+        if current{
+            #[cfg(not(test))]
+            anyhow::bail!("Interactive owner continuation is not enabled");
+            #[cfg(test)]
+            ensure!(_owner.is_some_and(|owner|owner.authorizes(seq,task,run,event)),"Interactive owner continuation is not enabled");
+        }
         let mode=self.interactive.receipts.get(run).context("Interactive attempt mode missing")?.clone();
         ensure!(mode.task_id==task&&!self.resident_task(task,true),"Interactive owner continuation scope changed");
         let record=self.attempt(task,run)?.clone();
