@@ -213,7 +213,7 @@ impl SessionManager{
         use crate::{agent_loop::TerminalReason,turn_telemetry::TurnOutcome,turn_transcript::TurnTranscriptStore};
         let entry=self.entries.get(id).context("Controlled completion actor unavailable")?;
         let observe=|s:&State|->Result<(LoopTerminal,crate::acp::OwnedTurnGuard)>{
-            let t=s.logical.machine.as_ref().and_then(|m|m.terminal()).context("Actual logical terminal absent")?;
+            let t=s.logical.fixture_terminal().context("Actual logical terminal absent")?;
             let final_turn=t.final_turn.context("Actual final turn absent")?;
             ensure!(!entry.worker.is_finished()&&entry.worker_liveness.ptr_eq(&ready.worker)
                 &&s.controlled_interactive.as_ref().is_some_and(|c|c.ready_taken&&c.seal==ready.seal)
@@ -231,7 +231,7 @@ impl SessionManager{
                 &&s.status.completed_turn==Some(final_turn)&&s.status.started_turn_count==Some(final_turn)
                 &&s.last_turn.as_ref().is_some_and(|v|v.turn==final_turn&&v.result.stop_reason=="end_turn"),
                 "Exact actual controlled final terminal unavailable");
-            Ok((t.clone(),s.logical.authority_guard().context("Controlled final authority unavailable")?))
+            Ok((t,s.logical.authority_guard().context("Controlled final authority unavailable")?))
         };
         let (terminal,authority)=observe(&*entry.shared.lock().map_err(|_|anyhow::anyhow!("Controlled actor unavailable"))?)?;
         ensure!(authority()&&verified_ready_transcript(id,&ready.ready)?==ready.prefix_sha256,"First actual transcript changed");

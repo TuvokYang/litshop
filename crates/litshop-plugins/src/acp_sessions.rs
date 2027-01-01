@@ -1352,10 +1352,15 @@ impl SessionManager{
                                 }
                                 // Source and credential I/O outside State lock; observed exact
                                 // model/config fence rechecked at actual writer admission.
-                                let reader_writer=||{if let Some(TurnRelease::ReaderHistory(g))=&release{
+                                // Extract only the synchronous guards: the controlled fixture
+                                // release also owns a one-shot, Send-only environment delivery.
+                                // Writer callbacks must not borrow that wider release enum.
+                                let reader_release=match &release{Some(TurnRelease::ReaderHistory(g))=>Some(g),_=>None};
+                                let quick_release=match &release{Some(TurnRelease::QuickMaterial(g))=>Some(g),_=>None};
+                                let reader_writer=||{if let Some(g)=reader_release{
                                     (g.current)()&&worker_state.lock().is_ok_and(|s|g.admitted_current(&s,turn))
                                 }else{false}};
-                                let quick_writer=||{if let Some(TurnRelease::QuickMaterial(g))=&release{
+                                let quick_writer=||{if let Some(g)=quick_release{
                                     (g.current)()&&guard.verify(&review).is_ok()&&worker_state.lock().is_ok_and(|s|g.admitted_current(&s,turn))
                                 }else{false}};
                                 let original_release=match &release{
