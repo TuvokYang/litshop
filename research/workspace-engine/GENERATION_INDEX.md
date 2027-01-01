@@ -152,4 +152,34 @@ g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror wte_incremental_page_pack_te
 /path/to/private-test-binary
 ```
 
-测试的 20,000 个 synthetic heads、1 个更新、31 个更新报告新可达页、共享 frontier、实际访问/旧树比较次数与规范 payload bytes；显式测试 oracle 另全走两棵树，核验「已有页 + packet」确实包含全部新 root 所需页且不更改旧页。实际 AVL root 旋转、非文件帧、tombstone、同版本 ABA、旧历史引用、非法字段/重复/顺序/超限/foreign scope/prefix 负例均在测试。当前源码已通过 GCC14.2 strict `-fsyntax-only`（新 fixture 与原 generation/checkpoint index fixture）；尚待独立实际 binary 运行，不能把预计计数写成测量或产品性能。没有创建/挂载/修改实际用户文件或执行外部 workload。
+测试的 20,000 个 synthetic heads、1 个更新、31 个更新报告新可达页、共享 frontier、实际访问/旧树比较次数与规范 payload bytes；显式测试 oracle 另全走两棵树，核验「已有页 + packet」确实包含全部新 root 所需页且不更改旧页。实际 AVL root 旋转、非文件帧、tombstone、同版本 ABA、旧历史引用、非法字段/重复/顺序/超限/foreign scope/prefix 负例均在测试。初次源码已通过 GCC14.2 strict `-fsyntax-only`（新 fixture 与原 generation/checkpoint index fixture），随后在独立测试目录完成下面实际运行。没有创建/挂载/修改实际用户文件或执行外部 workload。
+
+### 实际独立运行结果
+
+精确研究源码 `655f8eb6f3ab1b1d5597e1cfa50c4deed58a207d`,
+tree `a7775a2938c1b7500375fb19f2150fb9abb31cc6` 在 GCC14.2 C++20
+`-O2 -Wall -Wextra -Wpedantic -Werror` 下实际构建并运行新 packet fixture，
+**4/4 PASS**。同条件旧 generation index 回归 **8/8 PASS**，无改变旧 hash/authority 语义。
+
+| 完整合成受保护集合 | 新可达页 | 旧共享 frontier | 实际访问节点 | 旧 AVL 查找步数 | 独立核验旧树步数 | 规范新 page bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| 20,000 heads，1 次单键更新 | 14 | 13 | 27 | 209 | 272 | 6,930 |
+| 同集合，31 个 touched keys 的同一 terminal | 240 | 206 | 446 | 4,732 | 3,618 | 118,800 |
+
+旧 path-copy 回归中另一个 key 分布夹具的 31 点累计建新节点为 414；本包的 240 是当前可达规范新页，不复制同一事务中的中间弃用节点。两者并非同一测量条件，不能据此宣称缩小比例，更不能混作磁盘 I/O。
+真实测试还验证损坏、重复、out-of-order/超限、foreign/stale scope/epoch 拒绝，
+实际 AVL 旋转、无文件帧不增加页、tombstone/undo/同版本 ABA、旧 immutable
+版本仍保留；测试 oracle 另全量核对两棵树包含的规范页。日志：
+`wte_incremental_page_pack_test.log`、`wte_generation_index_test.log`。
+这是实际 C++ 合成元数据 fixture 的算法计数，不是生产 SQLite DB/WAL 字节数、
+磁盘 copy-up、RSS、文件扫描延时或突破整个 workspace 的吞吐。
+
+旧 v1 checkpoint 回归实际 `-O0` strict **5/5 PASS**
+（`wte_generation_checkpoint_test_debug.log`）。在 GCC14.2 `-O2 -Werror`
+的原临时 `Head` move 处编译诊断 `maybe-uninitialized`：`Head::evidence{}`
+原本即为 disengaged optional，legacy v1 不含完整 physical witness。没有放宽警告；
+此后窄修将已保留容量 vector 中的 row/Head 原位 value-initialize，再赋原四个
+字段，非零版本才 emplace，evidence 保持明确空值。相同 exact C++ 源在
+`-O2 -Wall -Wextra -Wpedantic -Werror -S -o -` optimized codegen 的原写法
+独立复现 exit1，修正后 exit0（汇编 stdout，不生成/运行 binary）。
+修正后旧 checkpoint 的真实 O2 binary 运行仍另行验收，不能代用该 codegen 结果。

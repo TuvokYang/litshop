@@ -80,7 +80,15 @@ public:
                 const auto key=r.u64(),version=r.u64(),revision=r.u64(),stamp=r.u64();
                 need(key>previous&&revision<=prefix.generation&&((version>0)==(stamp>0))&&(version>0||revision>0)&&
                     (!version||expected.retained_history.contains(version)),"invalid checkpoint head");
-                previous=key;heads.emplace_back(key,Head{version?Version{version}:Version{},revision,stamp});
+                previous=key;
+                // Legacy v1 contains only numeric head tokens. Construct the
+                // value-initialized Head in its reserved vector slot; no
+                // temporary move of the deliberately disengaged evidence.
+                heads.emplace_back();
+                auto& row=heads.back();row.first=key;
+                auto& head=row.second;
+                if(version)head.version.emplace(version);
+                head.revision=revision;head.stamp=stamp;
             }
             need(r.end(),"extra checkpoint bytes");
             GenerationIndex restored({});restored.root_=build(restored.stats_,heads,0,heads.size());
