@@ -207,3 +207,29 @@ final projection have not yet been compiled/run. Earlier ordinary Native/XML
 signal tests and the separate actual five-child DAG live fixture are distinct
 evidence. Actual retained graph-signal WebView motion, commercial-model use,
 Windows/macOS runtime and production authorization are not yet verified.
+
+### Actual retained Native signal result
+
+The exact retained-fixture source checkpoint
+`1c1ef520e9e746789d6433f128563ed248381814` (tree
+`f2a10576232ae06d35866cfbe0e4084ab11346b8`) was built in the coordinated
+locked/offline Research test graph in 1m58s. The exact ignored Native fixture
+completed **1/1**, exit 0, 7.65s, through its explicit release gate. The
+verified durable head was 25; the actual graph signal enqueue sequence was
+15, final row revision 21, protocol Native, graph revision 1, output port
+`result_ready`, input slot `result_data`, with distinct source and recipient
+task and attempt identities. The recorded terminal state was
+`ApiAdmitted`, turn 1, through the original recipient's actual admission
+rather than a simulated or inferred send; the excluded task stayed pending.
+The final receipt records actual local ACP, actual child processes reaped,
+and the true canonical board signal projection verified. Its read-only
+projection contains no payload. The supervising actual Rust daemon facade
+check against the same fixture also passed 1/1, preserving exact scope and
+read-only journal. These are real isolated controlled peers and domain/RPC
+observations, not commercial model or physical Windows use.
+
+The original **five-role** live DAG preview separately completed 1/1 and
+showed actual Coordinator and task/dependency events. The retained **graph
+signal** fixture was not swapped into that currently inspected user view;
+physical routed signal animation from this newly retained fixture is therefore
+still not claimed. The XML retained variant remains independently unrun.
