@@ -1,4 +1,5 @@
 {
+  "reader.lsp.choose-language": {"compact":"Choose language","full":"Choose language"},
   "reader.lsp.stopped": {"compact":"Language service stopped","full":"Language service stopped"},
   "reader.lsp.closing": {"compact":"Language service closing","full":"Language service closing"},
   "reader.lsp.uncertain": {"compact":"Language service stop unconfirmed","full":"Language service stop unconfirmed"},

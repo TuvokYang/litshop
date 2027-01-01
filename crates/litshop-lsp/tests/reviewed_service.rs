@@ -168,9 +168,11 @@ fn actual_editor_worker_channel_coalesces_edits_and_refuses_stale_owner_delivery
     assert!(matches!(service.receive(&registry)?,ServiceEvent::Initialized(_)));
     let id=Uuid::new_v4();
     let (mut worker,mut port)=EditorWorker::attach(service,&registry,id,&file,1,OLD.into())?;
-    assert!(port.matches_owner(id,&file,OLD));
-    assert!(!port.matches_owner(Uuid::new_v4(),&file,OLD));
-    assert!(!port.matches_owner(id,&file,NEW));
+    assert_eq!(port.language(),LanguageId::Fortran);
+    assert!(port.matches_owner(id,&file,LanguageId::Fortran,OLD));
+    assert!(!port.matches_owner(Uuid::new_v4(),&file,LanguageId::Fortran,OLD));
+    assert!(!port.matches_owner(id,&file,LanguageId::Fortran,NEW));
+    assert!(!port.matches_owner(id,&file,LanguageId::Cpp,OLD));
     assert!(matches!(worker.receive(&registry)?,ServiceEvent::DiagnosticsUpdated(_)));
     assert!(port.update_pending());
     // A delayed GUI callback cannot paint a valid-range earlier frame

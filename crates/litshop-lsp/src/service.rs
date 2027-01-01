@@ -3,7 +3,7 @@
 //! after review; this module cannot discover/install/launch a server itself.
 //! Blocking receive belongs on the owner worker, never the paint thread.
 use crate::{
-    language_registry::{language_for_path,DocumentBinding,FileLanguage,LanguageServerRegistry,LaunchSpec},
+    language_registry::{language_for_path,DocumentBinding,FileLanguage,LanguageId,LanguageServerRegistry,LaunchSpec},
     Diagnostic,DiagnosticCode,DocumentStamp,DocumentUri,Feature,LspClient,LspEvent,LspPhase,
     OffsetRange,ProjectionUnavailable,Range,ServerCapabilities,Severity,TextSnapshot,NormalizedSemanticTokens,
 };
@@ -165,6 +165,7 @@ impl<T:OwnedLspStdio>LspService<T>{
     }
     pub fn phase(&self)->LspPhase{self.client.phase()}
     pub fn server_epoch(&self)->Uuid{self.client.session_id()}
+    pub(crate) fn language(&self)->LanguageId{self.launch.language()}
     pub fn observed_capabilities(&self)->Option<&ServerCapabilities>{self.client.capabilities()}
     fn invalidate(&mut self){self.client.transport_failed();self.documents.clear();}
     fn check_authority(&mut self,registry:&LanguageServerRegistry)->Result<()>{

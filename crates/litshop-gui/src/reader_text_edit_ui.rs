@@ -8,6 +8,7 @@ use gpui::{AnyElement,Focusable as _};
 use gpui_component::{Sizable,Disableable,button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem},input::{RopeExt,TabSize}};
 use litshop_core::editable_text::{EditableTextSource,EDITABLE_TEXT_TYPES,EDITABLE_LSP_SOURCE_TYPES,editable_text_language};
 use litshop_publication::text_encoding::{TextEncoding,DecodedText};
+use litshop_lsp::language_registry::{language_for_path,FileLanguage,LanguageId};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -19,7 +20,7 @@ struct TextDocument{
     encoding:TextEncoding,encoding_revision:Uuid,remember_encoding:bool,
     indentation:EditorIndent,indent_revision:Uuid,remember_indent:bool,indent_warning:Option<String>,
     editing:bool,dirty:bool,saving:bool,error:Option<String>,
-    lsp:Option<crate::lsp_editor_host::NativeEditorLsp>,
+    language:NativeLanguageChoice,lsp:Option<crate::lsp_editor_host::NativeEditorLsp>,
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum EditorIndent{
@@ -46,6 +47,24 @@ fn set_native_indentation(state:&mut InputState,indent:EditorIndent,window:&mut 
     *state=live.tab_size(indent.native());
     cx.notify();
 }
+/// Actual owner-selected LSP language mode for this ordinary text tab.
+/// Known extensions have a typed default; ambiguous headers cannot acquire
+/// a language service until an explicit choice. Neither means a parser is
+/// installed, nor authorizes a process. Selection is tab-local, not a grant.
+struct NativeLanguageChoice{confirmed:Option<LanguageId>,revision:Uuid}
+impl NativeLanguageChoice{
+    fn new(path:&Path)->Self{
+        let confirmed=match language_for_path(path){FileLanguage::Known(language)=>Some(language),_=>None};
+        Self{confirmed,revision:Uuid::new_v4()}
+    }
+    fn choose(&mut self,path:&Path,revision:Uuid,language:LanguageId)->bool{
+        if revision!=self.revision||!matches!(language_for_path(path),FileLanguage::Ambiguous(choices) if choices.contains(&language)){return false;}
+        if self.confirmed!=Some(language){self.confirmed=Some(language);self.revision=Uuid::new_v4();}
+        true
+    }
+}
+#[derive(Clone)]
+struct LanguageStamp{id:Uuid,root:PathBuf,source:Arc<EditableTextSource>,encoding_revision:Uuid,revision:Uuid}
 #[derive(Clone)]
 struct IndentStamp{id:Uuid,root:PathBuf,source:Arc<EditableTextSource>,revision:Uuid}
 
@@ -203,11 +222,12 @@ impl TextDocument{
 /// file locator. Obtaining this is not process approval. A future native
 /// host separately obtains the reviewed server grant before starting stdio.
 pub(super) struct NativeEditorLspReview{
-    id:Uuid,root:PathBuf,source:Arc<EditableTextSource>,encoding_revision:Uuid,text:String,
+    id:Uuid,root:PathBuf,source:Arc<EditableTextSource>,encoding_revision:Uuid,language_revision:Uuid,language:LanguageId,text:String,
 }
 impl NativeEditorLspReview{
     pub(super) fn document_id(&self)->Uuid{self.id}
     pub(super) fn path(&self)->&Path{self.source.path()}
+    pub(super) fn language(&self)->LanguageId{self.language}
     pub(super) fn text(&self)->&str{&self.text}
 }
 
@@ -219,15 +239,17 @@ impl Workbench{
         anyhow::ensure!(self.mode==WorkbenchMode::Library&&self.editable_text.active()
             &&!self.profiles.transfer_active()&&!self.pending_native_review(),"Ordinary editor not available for language service review");
         let doc=self.editable_text.document.as_ref().filter(|d|!d.saving&&d.decoded.is_some()&&d.lsp.is_none()).context("No exact ordinary editor for language service")?;
+        let language=doc.language.confirmed.context("Select the exact file language before reviewing a language service")?;
         doc.source.check_current()?;
         Ok(NativeEditorLspReview{id:doc.id,root:self.root.clone(),source:doc.source.clone(),encoding_revision:doc.encoding_revision,
-            text:doc.input.read(cx).value().to_string()})
+            language_revision:doc.language.revision,language,text:doc.input.read(cx).value().to_string()})
     }
     pub(super) fn native_editor_lsp_review_current(&self,review:&NativeEditorLspReview,cx:&Context<Self>)->bool{
         self.mode==WorkbenchMode::Library&&self.editable_text.active()&&self.root==review.root
             &&!self.profiles.transfer_active()&&self.profiles.superseded_target().is_none()&&!self.pending_native_review()
             &&self.editable_text.document.as_ref().is_some_and(|d|d.id==review.id&&!d.saving&&d.decoded.is_some()&&d.lsp.is_none()
                 &&d.encoding_revision==review.encoding_revision&&Arc::ptr_eq(&d.source,&review.source)
+                &&d.language.revision==review.language_revision&&d.language.confirmed==Some(review.language)
                 &&d.input.read(cx).value().to_string()==review.text)
     }
     /// Actual owner-worker port is only available after reviewed service
@@ -236,7 +258,7 @@ impl Workbench{
     pub(super) fn attach_native_editor_lsp(&mut self,review:NativeEditorLspReview,port:litshop_lsp::editor_host::EditorPort,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.native_editor_lsp_review_current(&review,cx),"Ordinary editor changed after language service review");
         review.source.check_current()?;
-        let native=crate::lsp_editor_host::NativeEditorLsp::attach(port,review.id,review.path(),review.text())?;
+        let native=crate::lsp_editor_host::NativeEditorLsp::attach(port,review.id,review.path(),review.language(),review.text())?;
         let key=native.key();let id=review.id;
         self.editable_text.document.as_mut().context("Ordinary editor closed")?.lsp=Some(native);
         let executor=cx.background_executor().clone();
@@ -405,10 +427,11 @@ impl Workbench{
         // Cursor/selection movement notifies the InputState without a Change
         // event. Observe the actual editor so the footer follows its caret.
         cx.observe(&input,move|this,_,cx|{if this.editable_text.active()&&this.editable_text.stamp()==Some(id){cx.notify();}}).detach();
+        let language=NativeLanguageChoice::new(source.path());
         self.close_active_view();self.mode=WorkbenchMode::Library;
         self.editable_text=EditableTextTab{document:Some(TextDocument{id,source:Arc::new(source),decoded,input,encoding,
             encoding_revision:Uuid::new_v4(),remember_encoding,indentation,indent_revision:Uuid::new_v4(),
-            remember_indent:selected_indent.is_some(),indent_warning,editing:false,dirty:false,saving:false,error,lsp:None}),active:true,opening:None,close_review:false};
+            remember_indent:selected_indent.is_some(),indent_warning,editing:false,dirty:false,saving:false,error,language,lsp:None}),active:true,opening:None,close_review:false};
         self.tabs.reveal_editable_text();cx.notify();
     }
     pub(super) fn activate_editable_text(&mut self,cx:&mut Context<Self>)->Result<()>{
@@ -475,6 +498,24 @@ impl Workbench{
             }
             Err(_)=>{doc.error=Some(i18n::text("reader.text.decode-failed").into());}
         }
+        cx.notify();Ok(())
+    }
+    fn language_stamp(&self,doc:&TextDocument)->Option<LanguageStamp>{
+        if !self.editable_text.active()||self.mode!=WorkbenchMode::Library||self.profiles.superseded_target().is_some()
+            ||self.profiles.transfer_active()||self.pending_native_review()||doc.saving||doc.decoded.is_none()||doc.lsp.is_some()
+            ||!matches!(language_for_path(doc.source.path()),FileLanguage::Ambiguous(_)){return None;}
+        Some(LanguageStamp{id:doc.id,root:self.root.clone(),source:doc.source.clone(),encoding_revision:doc.encoding_revision,revision:doc.language.revision})
+    }
+    fn choose_native_language(&mut self,stamp:&LanguageStamp,language:LanguageId,cx:&mut Context<Self>)->Result<()>{
+        let exact=self.editable_text.document.as_ref().and_then(|doc|self.language_stamp(doc)).is_some_and(|now|
+            now.id==stamp.id&&now.root==stamp.root&&now.revision==stamp.revision&&now.encoding_revision==stamp.encoding_revision
+            &&Arc::ptr_eq(&now.source,&stamp.source));
+        anyhow::ensure!(exact,"{}",i18n::text("reader.text.finish-first"));
+        self.profiles.require_current()?;stamp.source.check_current()?;
+        let doc=self.editable_text.document.as_mut().context("Ordinary editor closed")?;
+        anyhow::ensure!(doc.language.choose(doc.source.path(),stamp.revision,language),"Language choice changed");
+        // Do not replace InputState, modify the buffer, turn on a grammar
+        // or launch language services. Future reviews compare this mode.
         cx.notify();Ok(())
     }
     fn indentation_stamp(&self,doc:&TextDocument)->Option<IndentStamp>{
@@ -607,6 +648,22 @@ impl Workbench{
                     }
                 }menu
             });
+        let language_control=match language_for_path(doc.source.path()){
+            FileLanguage::Ambiguous(options)=>{
+                let stamp=self.language_stamp(doc);let weak=weak.clone();let focus=doc.editing.then(||input.focus_handle(cx));
+                let label=doc.language.confirmed.map_or_else(||i18n::compact("reader.lsp.choose-language"),LanguageId::display);
+                Some(Button::new("editable-text-language").small().ghost().label(label).disabled(stamp.is_none())
+                    .dropdown_menu(move|mut menu,_,_|{
+                        if let Some(focus)=&focus{menu=menu.action_context(focus.clone());}
+                        if let Some(stamp)=&stamp{for &language in options{
+                            let stamp=stamp.clone();let weak=weak.clone();
+                            menu=menu.item(PopupMenuItem::new(language.display()).on_click(move|_,_,app|{
+                                let _=weak.update(app,|this,cx|{let result=this.choose_native_language(&stamp,language,cx);if let Err(e)=result{this.report(Err(e),"");}cx.notify();});
+                            }));
+                        }}menu
+                    }))
+            },_=>None,
+        };
         let encoding=Button::new("editable-text-encoding").small().ghost().label(editable_encoding(doc.decoded.as_ref())).disabled(choices.is_none())
             .dropdown_menu(move|mut menu,_,_|{
                 if let Some((stamp,choices))=&choices{
@@ -617,18 +674,33 @@ impl Workbench{
                     }
                 }menu
             });
-        let details=format!("{}    {}    {}    {}",endings_label(endings),editable_language(doc.source.path()),line_label,size);
+        let ambiguous=language_control.is_some();
+        let details=if ambiguous{format!("{}    {}",line_label,size)}else{format!("{}    {}    {}    {}",endings_label(endings),editable_language(doc.source.path()),line_label,size)};
         Some(div().id("editable-text-status").min_w_0().max_w(gpui::relative(0.60)).flex_shrink_0().overflow_hidden()
             .flex().items_center().gap_2().text_xs().text_color(rgb(design_system::MUTED))
             .child(div().flex_shrink_0().whitespace_nowrap().child(cursor))
             .child(indentation)
             .child(encoding)
+            .children(ambiguous.then(||div().flex_shrink_0().child(endings_label(endings))))
+            .children(language_control)
             .child(div().min_w_0().truncate().child(details)))
     }
 }
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn exact_native_language_choice_rejects_unknown_wrong_and_stale_header_selection(){
+        let path=Path::new("header.h");let mut mode=NativeLanguageChoice::new(path);let first=mode.revision;
+        assert_eq!(mode.confirmed,None);assert!(!mode.choose(path,first,LanguageId::Fortran));
+        assert!(mode.choose(path,first,LanguageId::C));assert_eq!(mode.confirmed,Some(LanguageId::C));assert_ne!(mode.revision,first);
+        assert!(!mode.choose(path,first,LanguageId::Cpp));let next=mode.revision;
+        assert!(mode.choose(path,next,LanguageId::C));assert_eq!(mode.revision,next);
+        assert!(mode.choose(path,next,LanguageId::Cpp));assert_eq!(mode.confirmed,Some(LanguageId::Cpp));assert_ne!(mode.revision,next);
+        let mut known=NativeLanguageChoice::new(Path::new("main.C"));let rev=known.revision;
+        assert_eq!(known.confirmed,Some(LanguageId::Cpp));assert!(!known.choose(Path::new("main.C"),rev,LanguageId::C));
+        assert_eq!(NativeLanguageChoice::new(Path::new("source.sv")).confirmed,Some(LanguageId::SystemVerilog));
+        assert_eq!(NativeLanguageChoice::new(Path::new("source.txt")).confirmed,None);
+    }
     #[test]fn editable_text_dirty_tracks_saved_text_not_edit_mode_or_encoding_label(){
         let old=TextEncoding::Utf8.decode_strict("old\r\n".as_bytes()).unwrap();
         assert!(!draft_is_dirty(Some(&old),"old\r\n"));

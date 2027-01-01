@@ -54,8 +54,8 @@ impl NativeProjection{
 }
 pub(super) struct NativeEditorLsp{port:EditorPort,projection:NativeProjection}
 impl NativeEditorLsp{
-    pub(super) fn attach(port:EditorPort,id:Uuid,path:&Path,text:&str)->anyhow::Result<Self>{
-        anyhow::ensure!(port.matches_owner(id,path,text),"Language service belongs to a different editor/source snapshot");
+    pub(super) fn attach(port:EditorPort,id:Uuid,path:&Path,language:litshop_lsp::language_registry::LanguageId,text:&str)->anyhow::Result<Self>{
+        anyhow::ensure!(port.matches_owner(id,path,language,text),"Language service belongs to a different editor/source snapshot");
         Ok(Self{port,projection:NativeProjection::default()})
     }
     pub(super) fn key(&self)->Uuid{self.port.key()}

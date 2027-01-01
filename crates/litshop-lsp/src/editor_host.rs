@@ -1,7 +1,7 @@
 //! Native owner-to-LSP worker channel. No process creation, browser or
 //! provider access. One actual already-open editor, bounded latest snapshot
 //! and frame slots; worker drives the reviewed service on actual readiness.
-use crate::{language_registry::LanguageServerRegistry,service::{DiagnosticStatus,SemanticStatus,EditorFrame,EditorStamp,LspService,OwnedLspStdio,ServiceEvent},LspPhase,TextSnapshot};
+use crate::{language_registry::{LanguageId,LanguageServerRegistry},service::{DiagnosticStatus,SemanticStatus,EditorFrame,EditorStamp,LspService,OwnedLspStdio,ServiceEvent},LspPhase,TextSnapshot};
 use anyhow::{ensure,Context,Result};
 use sha2::{Digest,Sha256};
 use std::{path::{Path,PathBuf},sync::{Arc,Mutex,mpsc::{self,Receiver,SyncSender}},time::Duration};
@@ -30,13 +30,16 @@ struct Mailbox{
 /// Native UI endpoint. A unique owner lease and exact local selected path
 /// are not serialized into any remote protocol.
 pub struct EditorPort{
-    key:Uuid,document:Uuid,epoch:Uuid,path:PathBuf,shared:Arc<Mutex<Mailbox>>,
+    key:Uuid,document:Uuid,epoch:Uuid,path:PathBuf,language:LanguageId,shared:Arc<Mutex<Mailbox>>,
     wake:SyncSender<()>,last_sequence:u64,last_semantic_sequence:u64,
 }
 impl EditorPort{
     pub fn key(&self)->Uuid{self.key}
-    pub fn matches_owner(&self,document:Uuid,path:&Path,text:&str)->bool{
-        document==self.document&&path==self.path&&text.len()<=MAX_BYTES
+    /// The actual reviewed didOpen language is part of the native lease,
+    /// not inferred from a server label or an ambiguous filename.
+    pub fn language(&self)->LanguageId{self.language}
+    pub fn matches_owner(&self,document:Uuid,path:&Path,language:LanguageId,text:&str)->bool{
+        document==self.document&&path==self.path&&language==self.language&&text.len()<=MAX_BYTES
             &&self.shared.lock().is_ok_and(|m|!m.closed&&m.status==WorkerStatus::Active&&m.hash==digest(text))
     }
     pub fn status(&self)->WorkerStatus{
@@ -130,7 +133,7 @@ impl<T:OwnedLspStdio> EditorWorker<T>{
         };
         let shared=Arc::new(Mutex::new(Mailbox{closed:false,status:WorkerStatus::Active,revision,hash,latest:None,delivery:None,semantic_delivery:None}));
         let (tx,rx)=mpsc::sync_channel(1);
-        let port=EditorPort{key:Uuid::new_v4(),document,epoch:stamp.server_epoch,path:path.to_owned(),shared:shared.clone(),wake:tx,last_sequence:0,last_semantic_sequence:0};
+        let port=EditorPort{key:Uuid::new_v4(),document,epoch:stamp.server_epoch,path:path.to_owned(),language:service.language(),shared:shared.clone(),wake:tx,last_sequence:0,last_semantic_sequence:0};
         Ok((Self{service,stamp,text,shared,wake:rx,closing:false,retired:false},port))
     }
     pub fn phase(&self)->LspPhase{self.service.phase()}
