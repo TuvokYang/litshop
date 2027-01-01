@@ -17,7 +17,12 @@ global/workspace/task policy selections. The loaded badge is actual
 `SessionCatalog` load state, not authorization. Subagents are the actual
 reviewed launch candidate directory, not every globally enabled Agent;
 independent chat only uses its own temporary text-helper provider.
-Manual historical dialogue is tool-free. Disconnected/pending and stale
+Ordinary research conversations with only a filing witness can still inspect
+their actual frozen directory, bound to the exact root, project generation,
+conversation ID and physical session epoch. This never adds a project data
+grant to Library or Off consent. A mismatch or locally observed stale or
+revoked lease hides the directory; existing physical authorization checks
+continue to invalidate that lease. Manual historical dialogue is tool-free. Disconnected/pending and stale
 contexts display unavailable, not a global fallback.
 
 An active directory does not imply current grant: revocation checks and

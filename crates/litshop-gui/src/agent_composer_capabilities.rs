@@ -68,14 +68,14 @@ impl AgentWindow{
             if conversation.owner_project!=owner||conversation.independent!=independent||conversation.catalog_readonly||conversation.local_history.is_some()
                 ||!conversation.chat_scope_current(this.project_ui.current_binding().as_ref()){return None}
             let status=this.manager.status(&id)?;
-            if epoch.as_ref()!=Some(&status.session_epoch)||!matches!(status.phase,SessionPhase::Ready|SessionPhase::Running){return None}
+            if status.local_id!=id||epoch.as_ref()!=Some(&status.session_epoch)||!matches!(status.phase,SessionPhase::Ready|SessionPhase::Running){return None}
             if independent{
                 let Some(children)=conversation.subagents.as_ref()else{return Some(vec![])};
                 if !children.is_locally_live()||children.chat_id().to_string()!=id||!conversation.independent_lease.as_ref().is_some_and(|l|l.is_locally_live()){return None}
                 return Some(composer_subagents(&children.directory()))
             }
             match (&conversation.lazy,&conversation.research_lease,&owner){
-                (Some(surface),Some(lease),Some(project)) if lease.is_live()&&lease.project_binding()==Some((project.id.as_str(),project.generation))=>
+                (Some(surface),Some(lease),Some(project)) if lease.composer_scope_matches(&project.root,&project.id,project.generation,&id)=>
                     surface.composer_capabilities(uuid::Uuid::parse_str(&project.id).ok()?,uuid::Uuid::parse_str(&id).ok()?),
                 (_,None,_) if conversation.research_mode==ResearchMode::None=>Some(vec![]),
                 _=>None,
