@@ -1,0 +1,305 @@
+//! Actual native split PDF view. All UI callbacks are explicitly scoped to
+//! a PaneToken; neither pane calls the primary Workbench reader's navigation,
+//! selection, annotation, assistant or export methods.
+use super::*;
+use crate::{design_system as ds,reader_comparison::{self as compare,Document,PaneId,PaneToken,OpenTicket,LoadedDocument,SelectionGeometry}};
+use gpui::{AnyElement,MouseButton,Point,Pixels,canvas,img,rgba,ClipboardItem};
+
+pub(super) struct ComparisonBatch{
+    initial:bool,results:Vec<(OpenTicket,Result<LoadedDocument>)>,
+}
+#[derive(Clone,Copy)]
+struct DividerDrag{left:PaneToken,right:PaneToken,total:f32,visible_left:f32}
+struct DividerGhost;
+impl Render for DividerGhost{
+    fn render(&mut self,_:&mut Window,_:&mut Context<Self>)->impl IntoElement{div()}
+}
+impl Workbench{
+    pub(super) fn comparison_open(&self)->bool{self.comparison.is_open()}
+    /// Explicit compare with the current actual PDF tab. Initial left/right
+    /// source verification runs in one existing owner-held library job.
+    /// Markdown/HTML use the same verified publication renderer with
+    /// explicit pane-target callbacks; EPUB/media stay ordinary-only.
+    pub(super) fn open_reader_comparison(&mut self,right:reader_tabs::Location,cx:&mut Context<Self>)->Result<()>{
+        if self.comparison_open(){return self.replace_comparison_pane(PaneId::Right,right,cx)}
+        anyhow::ensure!(self.guard_switch(cx),"Finish current reader draft or job before comparison");
+        let left=self.current_location().context("Current PDF reader unavailable")?;
+        anyhow::ensure!(compare::supports(&left)&&compare::supports(&right),
+            "Comparison supports PDF, Markdown and HTML documents");
+        self.profiles.require_current()?;
+        let lib=self.library.as_ref().context("Library unavailable")?;
+        let a=self.comparison.begin(PaneId::Left,lib,left)?;
+        let b=match self.comparison.begin(PaneId::Right,lib,right){Ok(b)=>b,Err(e)=>{self.comparison.clear();return Err(e)}};
+        self.comparison.focus(PaneId::Right);
+        if let Err(e)=self.start_comparison_batch(vec![a,b],true,cx){self.comparison.clear();return Err(e)}
+        Ok(())
+    }
+    pub(super) fn replace_focused_comparison(&mut self,location:reader_tabs::Location,cx:&mut Context<Self>)->Result<()>{
+        self.replace_comparison_pane(self.comparison.active(),location,cx)
+    }
+    fn replace_comparison_pane(&mut self,pane:PaneId,location:reader_tabs::Location,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.comparison_open()&&!self.job.is_some()&&compare::supports(&location),
+            "Comparison document or owner job unavailable");
+        self.profiles.require_current()?;
+        let lib=self.library.as_ref().context("Library unavailable")?;
+        let ticket=self.comparison.begin(pane,lib,location)?;
+        self.comparison.focus(pane);
+        if let Err(e)=self.start_comparison_batch(vec![ticket.clone()],false,cx){
+            if let Some(lib)=self.library.as_ref(){let _=self.comparison.finish(&ticket,Err(anyhow!("Comparison open refused")),lib);}
+            return Err(e)
+        }
+        Ok(())
+    }
+    fn start_comparison_batch(&mut self,tickets:Vec<OpenTicket>,initial:bool,cx:&mut Context<Self>)->Result<()>{
+        self.start_job(crate::i18n::text("reader.compare.loading"),true,move|lib,control|{
+            let results=tickets.into_iter().map(|ticket|{
+                let result=ticket.clone().load(lib,&||!control.cancelled());
+                (ticket,result)
+            }).collect();
+            let mut result=jobs::Outcome::message("");
+            result.skip_refresh=true;
+            result.reader_comparison=Some(ComparisonBatch{initial,results});
+            Ok(result)
+        },cx)
+    }
+    pub(super) fn finish_comparison_batch(&mut self,batch:ComparisonBatch,cx:&mut Context<Self>){
+        let mut opened=Vec::new();let mut failed=false;
+        for (ticket,result) in batch.results{
+            let Some(lib)=self.library.as_ref()else{self.comparison.clear();return};
+            match self.comparison.finish(&ticket,result,lib){
+                Ok(true)=>opened.push(ticket.token()),
+                Ok(false)=>{}, // canceled/replaced actual pane
+                Err(error)=>{failed=true;self.report(Err(error),"");}
+            }
+        }
+        if batch.initial&&failed{self.comparison.clear();return}
+        for token in opened{
+            let page=if let Some(view)=self.comparison.view_mut(token){
+                if let Document::Pdf(r)=view.document_mut(){
+                    let weak=cx.weak_entity();
+                    r.list.set_scroll_handler(move|_,_,app|{
+                        let weak=weak.clone();
+                        // GPUI ListState holds its scroll borrow during this
+                        // callback. Read committed top after dispatch.
+                        app.defer(move|app|{let _=weak.update(app,|this,cx|this.comparison_scrolled(token,cx));});
+                    });
+                    Some(r.page)
+                }else{None}
+            }else{None};
+            if let Some(page)=page{
+                if let Err(e)=self.comparison_request_page(token,page,true,cx){self.report(Err(e),"");}
+            }
+        }
+    }
+    fn comparison_request_page(&mut self,token:PaneToken,page:u32,jump:bool,cx:&mut Context<Self>)->Result<()>{
+        let job=self.comparison.request_pdf_viewport(token,page,jump)?;
+        self.wait_comparison_viewport(token,job,cx);
+        Ok(())
+    }
+    fn comparison_zoom(&mut self,token:PaneToken,zoom:u32,cx:&mut Context<Self>)->Result<()>{
+        let job=self.comparison.request_pdf_zoom(token,zoom)?;
+        self.wait_comparison_viewport(token,job,cx);
+        Ok(())
+    }
+    fn wait_comparison_viewport(&self,token:PaneToken,job:compare::PdfViewportJob,cx:&mut Context<Self>){
+        cx.spawn(async move|weak,cx|{
+            let result=job.receiver.await.map_err(|_|anyhow!("Comparison PDF worker closed")).and_then(|r|r);
+            let _=weak.update(cx,|this,cx|{
+                match this.comparison.finish_pdf_viewport(job.ticket,result){
+                    Ok(true)=>{
+                        let requested=this.comparison.view_mut(token).and_then(|view|match view.document_mut(){
+                            Document::Pdf(r)=>r.requested_visible.take().filter(|page|*page!=r.visible_page),_=>None,
+                        });
+                        if let Some(page)=requested{if let Err(e)=this.comparison_request_page(token,page,false,cx){this.report(Err(e),"");}}
+                    }
+                    Ok(false)=>{},Err(e)=>this.report(Err(e),""),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+    fn comparison_scrolled(&mut self,token:PaneToken,cx:&mut Context<Self>){
+        let request={
+            let Some(view)=self.comparison.view_mut(token)else{return};
+            let Document::Pdf(r)=view.document_mut()else{return};
+            if r.pages==0{return}
+            let page=(r.list.logical_scroll_top().item_ix as u32+1).min(r.pages);
+            if r.loading{r.requested_visible=Some(page);return}
+            if page==r.visible_page&&r.image_for(page).is_some()&&r.text_ready.contains(&(page,r.zoom_percent)){return}
+            r.visible_page=page;
+            if r.image_for(page).is_some()&&r.text_ready.contains(&(page,r.zoom_percent)){
+                r.clear_selection();r.show_cached(page);false
+            }else{true}
+        };
+        if request{
+            let page=self.comparison.view_mut(token).and_then(|v|match v.document(){
+                Document::Pdf(r)=>Some(r.visible_page),_=>None,
+            });
+            if let Some(page)=page{if let Err(e)=self.comparison_request_page(token,page,false,cx){self.report(Err(e),"");}}
+        }
+        cx.notify();
+    }
+    fn compare_begin_selection(&mut self,token:PaneToken,page:u32,point:Point<Pixels>,cx:&mut Context<Self>){
+        self.comparison.focus(token.pane());
+        let Some(view)=self.comparison.view_mut(token)else{return};
+        let Document::Pdf(r)=view.document_mut()else{return};
+        if r.loading||!r.show_cached(page){return}
+        let Some(bounds)=r.page_bounds_map.get(&page).and_then(|b|b.get())else{return};
+        if !bounds.contains(&point){return}
+        let Some(start)=reader::normalized_position(bounds,point)else{return};
+        r.clear_selection();r.drag_start=Some(start);r.markup_armed=false;
+        cx.notify();
+    }
+    fn compare_drag_selection(&mut self,token:PaneToken,point:Point<Pixels>,cx:&mut Context<Self>){
+        let Some(view)=self.comparison.view_mut(token)else{return};let Document::Pdf(r)=view.document_mut()else{return};
+        let Some(start)=r.drag_start else{return};
+        let Some(bounds)=r.page_bounds_map.get(&r.page).and_then(|b|b.get())else{return};
+        let Some(end)=reader::normalized_position(bounds,point)else{return};
+        r.selection=reader::drag_rect(start,end);r.selection_rects=r.selection.into_iter().collect();cx.notify();
+    }
+    fn compare_end_selection(&mut self,token:PaneToken,point:Point<Pixels>,cx:&mut Context<Self>){
+        let selection={
+            let Some(view)=self.comparison.view_mut(token)else{return};let Document::Pdf(r)=view.document_mut()else{return};
+            let Some(start)=r.drag_start.take()else{return};
+            let Some(bounds)=r.page_bounds_map.get(&r.page).and_then(|b|b.get())else{return};
+            let Some(end)=reader::normalized_position(bounds,point)else{return};
+            if start==end{r.clear_selection();cx.notify();return}
+            let geometry=if r.select_region{
+                let Some(rect)=reader::drag_rect(start,end)else{r.clear_selection();cx.notify();return};
+                SelectionGeometry::Region(rect)
+            }else{SelectionGeometry::Between{start,end}};
+            (r.page,geometry)
+        };
+        match self.comparison.request_pdf_selection(token,selection.0,selection.1){
+            Ok(job)=>{cx.spawn(async move|weak,cx|{
+                let result=job.receiver.await.map_err(|_|anyhow!("Comparison selection worker closed")).and_then(|r|r);
+                let _=weak.update(cx,|this,cx|{
+                    if let Err(e)=this.comparison.finish_pdf_selection(job.ticket,result){this.report(Err(e),"");}
+                    cx.notify();
+                });
+            }).detach();}
+            Err(e)=>self.report(Err(e),""),
+        }
+        cx.notify();
+    }
+    fn render_comparison_page(&mut self,token:PaneToken,ix:usize,cx:&mut Context<Self>)->AnyElement{
+        let page=ix as u32+1;
+        let Some(view)=self.comparison.view_mut(token)else{return div().into_any_element()};
+        let Document::Pdf(r)=view.document_mut()else{return div().into_any_element()};
+        let (w,h)=r.page_size(page);
+        let bounds=r.page_bounds_map.entry(page).or_insert_with(||std::rc::Rc::new(std::cell::Cell::new(None))).clone();
+        let mut paper=div().id((gpui::SharedString::from(format!("compare-paper-{:?}",token.pane())),ix)).relative().w(px(w)).h(px(h))
+            .flex_shrink_0().bg(rgb(crate::native_palette::PAPER)).shadow_sm();
+        if let Some(image)=r.image_for(page).cloned(){
+            paper=paper.child(img(image.image).w(px(w)).h(px(h)))
+                .children((r.page==page).then(||r.selection_rects.clone()).into_iter().flatten().map(|rect|
+                    div().absolute().left(px(rect[0]*w)).top(px(rect[1]*h)).w(px((rect[2]-rect[0])*w)).h(px((rect[3]-rect[1])*h))
+                        .bg(rgba(0x4488FF70))))
+                .child(div().id((gpui::SharedString::from(format!("compare-hit-{:?}",token.pane())),ix)).absolute().top_0().left_0().w(px(w)).h(px(h))
+                    .cursor(if r.select_region{gpui::CursorStyle::Crosshair}else{gpui::CursorStyle::IBeam}).block_mouse_except_scroll()
+                    .child(canvas(move|b,_,_|bounds.set(Some(b)),|_,_,_,_|{}).absolute().top_0().left_0().w(px(w)).h(px(h)))
+                    .on_mouse_down(MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|this.compare_begin_selection(token,page,event.position,cx)))
+                    .on_mouse_move(cx.listener(move|this,event:&gpui::MouseMoveEvent,_,cx|this.compare_drag_selection(token,event.position,cx)))
+                    .on_mouse_up(MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|this.compare_end_selection(token,event.position,cx)))
+                    .on_mouse_up_out(MouseButton::Left,cx.listener(move|this,event:&gpui::MouseUpEvent,_,cx|this.compare_end_selection(token,event.position,cx))));
+        }else{paper=paper.child(div().size_full().flex().items_center().justify_center().text_sm().child(page.to_string()));}
+        div().w_full().h(px(h+16.)).flex().justify_center().items_start().pt(px(8.)).child(paper).into_any_element()
+    }
+    fn render_comparison_pane(&self,pane:PaneId,width:f32,cx:&mut Context<Self>)->AnyElement{
+        let mut root=div().id(("compare-pane",pane.index())).flex_shrink_0().w(px(width)).h_full().min_h_0().min_w_0()
+            .overflow_hidden().flex().flex_col().bg(crate::native_theme::pdf_surround());
+        if self.comparison.loading(pane){
+            return root.child(div().p_2().flex().items_center().child(div().flex_1().child(muted(crate::i18n::text("reader.compare.loading"))))
+                .children((pane==PaneId::Right).then(||ds::action("comparison-loading-close","close",crate::i18n::action("reader.compare.close"),false)
+                    .on_click(cx.listener(|this,_,_,cx|{this.comparison.clear();cx.notify();}))))).into_any_element()
+        }
+        let Some(view)=self.comparison.view(pane)else{return root.into_any_element()};
+        let token=view.token();
+        if let Document::Publication{publication,viewport}=view.document(){
+            return root.child(self.render_comparison_publication(token,publication,viewport,cx)).into_any_element();
+        }
+        let Document::Pdf(r)=view.document()else{unreachable!()};
+        let idx=pane.index();let current=r.visible_page;let pages=r.pages;let zoom=r.zoom_percent;
+        let ready=!r.loading&&pages>0;
+        let title=div().id(("cmp-title",idx)).flex_1().min_w_0().truncate().text_sm().cursor_pointer()
+            .text_color(rgb(if self.comparison.active()==pane{ds::INK}else{ds::MUTED})).child(display_untrusted(view.title(),120))
+            .on_click(cx.listener(move|this,_,_,cx|{this.comparison.focus(pane);cx.notify();}));
+        let controls=div().id(("cmp-controls",idx)).h(px(33.)).min_w_0().px_1().flex().items_center().gap_1().overflow_x_scroll()
+            .child(ds::action(("cmp-prev",idx),"chevron-left",crate::i18n::action("reader-prev"),false)
+                .when(!ready||current<=1,|d|d.opacity(0.4))
+                .when(ready&&current>1,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    this.comparison.focus(pane);if let Err(e)=this.comparison_request_page(token,current-1,true,cx){this.report(Err(e),"");}cx.notify();
+                }))))
+            .child(div().flex_shrink_0().text_xs().child(if pages>0{format!("{current}/{pages}")}else{"—".into()}))
+            .child(ds::action(("cmp-next",idx),"chevron-right",crate::i18n::action("reader-next"),false)
+                .when(!ready||current>=pages,|d|d.opacity(0.4))
+                .when(ready&&current<pages,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    this.comparison.focus(pane);if let Err(e)=this.comparison_request_page(token,current+1,true,cx){this.report(Err(e),"");}cx.notify();
+                }))))
+            .child(ds::action(("cmp-zoom-out",idx),"zoom-out",crate::i18n::action("reader-zoom-out"),false)
+                .when(!ready||zoom<=25,|d|d.opacity(0.4))
+                .when(ready&&zoom>25,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    if let Err(e)=this.comparison_zoom(token,zoom.saturating_sub(10).max(25),cx){this.report(Err(e),"");}cx.notify();
+                }))))
+            .child(div().flex_shrink_0().text_xs().child(format!("{zoom}%")))
+            .child(ds::action(("cmp-zoom-in",idx),"zoom-in",crate::i18n::action("reader-zoom-in"),false)
+                .when(!ready||zoom>=400,|d|d.opacity(0.4))
+                .when(ready&&zoom<400,|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                    if let Err(e)=this.comparison_zoom(token,(zoom+10).min(400),cx){this.report(Err(e),"");}cx.notify();
+                }))))
+            .child(ds::action(("cmp-region",idx),"region",crate::i18n::action("reader.annotation.region"),false)
+                .bg(rgb(if r.select_region{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(move|this,_,_,cx|{
+                    if let Some(view)=this.comparison.view_mut(token){if let Document::Pdf(r)=view.document_mut(){
+                        let region=!r.select_region;r.clear_selection();r.select_region=region;
+                    }}cx.notify();
+                })))
+            .children((!r.selected_text.is_empty()).then(||ds::action(("cmp-copy",idx),"copy",crate::i18n::action("reader.compare.copy-selection"),false)
+                .on_click(cx.listener(move|this,_,_,cx|{
+                    if let Some(view)=this.comparison.view(token.pane()).filter(|view|view.token()==token){
+                        if let Document::Pdf(r)=view.document(){cx.write_to_clipboard(ClipboardItem::new_string(r.selected_text.clone()));}
+                    }
+                }))));
+        let close=(pane==PaneId::Right).then(||ds::action(("cmp-close",idx),"close",crate::i18n::action("reader.compare.close"),false)
+            .on_click(cx.listener(|this,_,_,cx|{this.comparison.clear();cx.notify();})));
+        // Narrow comparison panes must retain a readable title and a
+        // reachable close button, not crop the action row or overlap it.
+        let header=if width>=500.{
+            div().h(px(33.)).px_1().flex().items_center().gap_1().bg(rgb(ds::APP_BG)).child(title).child(controls).children(close)
+        }else{
+            div().flex().flex_col().bg(rgb(ds::APP_BG))
+                .child(div().h(px(29.)).px_1().flex().items_center().child(title).children(close))
+                .child(controls)
+        };
+        root=root.child(header.flex_shrink_0())
+            .children(r.error.as_ref().map(|e|div().p_2().text_xs().child(display_untrusted(e,180))))
+            .children((r.loading&&r.viewport_source.is_none()).then(||muted(crate::i18n::text("reader.compare.loading"))))
+            .child(div().id(("compare-horizontal",idx)).flex_1().min_h_0().min_w_0().overflow_x_scroll().flex()
+                .child(gpui::list(r.list.clone(),cx.processor(move|this:&mut Workbench,ix,_,cx|this.render_comparison_page(token,ix,cx)))
+                    .flex_1().min_h_0().min_w(px(r.logical_width()+24.))));
+        root.into_any_element()
+    }
+    pub(super) fn render_reader_comparison(&self,total_center:f32,cx:&mut Context<Self>)->AnyElement{
+        let layout=self.comparison.split_layout(total_center);
+        let left=self.comparison.view(PaneId::Left).map(|view|view.token());
+        let right=self.comparison.view(PaneId::Right).map(|view|view.token());
+        let mut divider=div().id("compare-divider").flex_shrink_0().w(px(layout.divider)).h_full().cursor(gpui::CursorStyle::ResizeLeftRight)
+            .flex().justify_center().child(div().w(px(1.)).h_full().bg(rgb(ds::LINE)));
+        if let (Some(left),Some(right))=(left,right){
+            divider=divider.on_mouse_down(MouseButton::Left,cx.listener(|this,event:&gpui::MouseDownEvent,_,_|this.comparison_drag_x=f32::from(event.position.x)))
+                .on_drag(DividerDrag{left,right,total:total_center,visible_left:layout.left},|_,_,_,cx|cx.new(|_|DividerGhost));
+        }
+        div().size_full().min_w_0().min_h_0().flex().overflow_hidden()
+            .on_drag_move(cx.listener(|this,event:&gpui::DragMoveEvent<DividerDrag>,_,cx|{
+                let drag=event.drag(cx);
+                if this.comparison.view(PaneId::Left).is_some_and(|v|v.token()==drag.left)
+                    &&this.comparison.view(PaneId::Right).is_some_and(|v|v.token()==drag.right){
+                    this.comparison.drag_divider(drag.total,drag.visible_left+f32::from(event.event.position.x)-this.comparison_drag_x);
+                    cx.notify();
+                }
+            }))
+            .child(self.render_comparison_pane(PaneId::Left,layout.left,cx))
+            .child(divider)
+            .child(self.render_comparison_pane(PaneId::Right,layout.right,cx))
+            .into_any_element()
+    }
+}

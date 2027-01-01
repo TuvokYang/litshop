@@ -11589,5 +11589,9 @@
   "reader.publication.source-loading": {"compact": "Verifying original and reading source range…", "full": "Verifying original and reading source range…"},
   "reader.publication.source-unavailable": {"compact": "Source range could not be verified. Select the source icon to retry.", "full": "Source range could not be verified. Select the source icon to retry."},
   "reader.publication.source-escaped": {"compact": "Not complete UTF-8 text; shown as reversible byte escapes, not rendered content.", "full": "Not complete UTF-8 text; shown as reversible byte escapes, not rendered content."},
-  "reader.publication.source-empty": {"compact": "Empty source", "full": "Empty source"}
+  "reader.publication.source-empty": {"compact": "Empty source", "full": "Empty source"},
+  "reader.compare.open": {"compact": "Read side by side", "full": "Read side by side"},
+  "reader.compare.close": {"compact": "Close comparison", "full": "Close comparison"},
+  "reader.compare.loading": {"compact": "Verifying and opening comparison…", "full": "Verifying and opening comparison…"},
+  "reader.compare.copy-selection": {"compact": "Copy selection", "full": "Copy selection"}
 }
