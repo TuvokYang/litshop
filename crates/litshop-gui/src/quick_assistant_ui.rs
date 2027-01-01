@@ -7,7 +7,7 @@ use crate::{design_system as ds,i18n};
 use gpui::{AnyElement,ScrollHandle};
 use gpui_component::{ActiveTheme,Disableable,Sizable};
 use gpui_component::button::{Button,ButtonVariants};
-use std::sync::{Arc,Weak,atomic::{AtomicBool,Ordering}};
+use std::{cell::Cell,rc::Rc,sync::{Arc,Weak,atomic::{AtomicBool,Ordering}}};
 use uuid::Uuid;
 
 const INSET:f32=16.;
@@ -24,6 +24,73 @@ impl PanelSize{
     fn fit(owner_width:f32,owner_height:f32)->Self{
         let fit=|v:f32,max:f32|if v.is_finite(){(v-2.*INSET).max(0.).min(max)}else{0.};
         Self{width:fit(owner_width,MAX_WIDTH),height:fit(owner_height,MAX_HEIGHT)}
+    }
+}
+
+// All geometry is owner-window logical pixels, never provider/session state.
+// Right/bottom anchor preserves the same visible corner when the panel is
+// folded into its avatar; it also remains useful on owner resize.
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct OwnerRect{left:f32,top:f32,right:f32,bottom:f32}
+impl OwnerRect{
+    fn actual(b:gpui::Bounds<gpui::Pixels>)->Option<Self>{
+        let r=Self{left:f32::from(b.left()),top:f32::from(b.top()),right:f32::from(b.right()),bottom:f32::from(b.bottom())};
+        (r.left.is_finite()&&r.top.is_finite()&&r.right.is_finite()&&r.bottom.is_finite()
+            &&r.right>=r.left&&r.bottom>=r.top).then_some(r)
+    }
+    fn width(self)->f32{self.right-self.left}
+    fn height(self)->f32{self.bottom-self.top}
+    fn contains(self,p:[f32;2])->bool{self.left<=p[0]&&p[0]<self.right&&self.top<=p[1]&&p[1]<self.bottom}
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct OwnerViewport{bounds:OwnerRect,clip:OwnerRect}
+impl OwnerViewport{
+    fn contains(self,p:[f32;2])->bool{self.bounds.contains(p)&&self.clip.contains(p)}
+    fn visible(self)->OwnerRect{
+        let left=self.bounds.left.max(self.clip.left).min(self.bounds.right);
+        let top=self.bounds.top.max(self.clip.top).min(self.bounds.bottom);
+        OwnerRect{left,top,right:self.bounds.right.min(self.clip.right).max(left),bottom:self.bounds.bottom.min(self.clip.bottom).max(top)}
+    }
+    fn panel_size(self)->PanelSize{let r=self.visible();PanelSize::fit(r.width(),r.height())}
+    fn avatar_size(self)->f32{let r=self.visible();54_f32.min((r.width()-2.*INSET).max(0.)).min((r.height()-2.*INSET).max(0.))}
+
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct OverlayAnchor{right:f32,bottom:f32}
+impl Default for OverlayAnchor{fn default()->Self{Self{right:INSET,bottom:INSET}}}
+impl OverlayAnchor{
+    fn clamp_axis(requested:f32,extent:f32,size:f32)->f32{
+        let available=(extent-size).max(0.);
+        let margin=INSET.min(available/2.);
+        let requested=if requested.is_finite(){requested}else{INSET};
+        requested.clamp(margin,available-margin)
+    }
+    fn clamp(self,viewport:OwnerViewport,size:PanelSize)->Self{
+        let visible=viewport.visible();
+        let right_inset=viewport.bounds.right-visible.right;let bottom_inset=viewport.bounds.bottom-visible.bottom;
+        Self{right:right_inset+Self::clamp_axis(self.right-right_inset,visible.width(),size.width),
+            bottom:bottom_inset+Self::clamp_axis(self.bottom-bottom_inset,visible.height(),size.height)}
+
+    }
+    fn panel(self,v:OwnerViewport)->Self{self.clamp(v,v.panel_size())}
+    fn avatar(self,v:OwnerViewport)->Self{
+        let side=v.avatar_size();
+        self.panel(v).clamp(v,PanelSize{width:side,height:side})
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct TitleHit{panel:Uuid,bounds:OwnerRect,clip:OwnerRect}
+impl TitleHit{fn contains(self,p:[f32;2])->bool{self.bounds.contains(p)&&self.clip.contains(p)}}
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct OverlayDrag{panel:Uuid,viewport:OwnerViewport,origin:[f32;2],anchor:OverlayAnchor}
+impl OverlayDrag{
+    fn begin(panel:Uuid,viewport:OwnerViewport,hit:TitleHit,point:[f32;2],anchor:OverlayAnchor)->Option<Self>{
+        (hit.panel==panel&&hit.contains(point)&&viewport.contains(point)).then_some(Self{panel,viewport,origin:point,anchor:anchor.panel(viewport)})
+    }
+    fn moved(self,panel:Uuid,viewport:OwnerViewport,p:[f32;2])->Option<OverlayAnchor>{
+        if self.panel!=panel||self.viewport!=viewport||!p.iter().all(|v|v.is_finite()){return None;}
+        Some(OverlayAnchor{right:self.anchor.right-(p[0]-self.origin[0]),
+            bottom:self.anchor.bottom-(p[1]-self.origin[1])}.panel(viewport))
     }
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -134,6 +201,7 @@ impl OwnerStamp{
 #[derive(Default)]
 pub(super) struct QuickAssistantUi{
     owner:Option<OwnerStamp>,panel:Option<Entity<QuickAssistantView>>,expanded:bool,retiring:Option<Arc<QuickWorkerRetirement>>,
+    anchor:OverlayAnchor,drag:Option<OverlayDrag>,viewport:Rc<Cell<Option<OwnerViewport>>>,title_hit:Rc<Cell<Option<TitleHit>>>,
 }
 impl QuickAssistantUi{
     fn current(&self,root:&std::path::Path,epoch:&Arc<()>)->bool{
@@ -149,7 +217,8 @@ impl QuickAssistantUi{
             let watch=panel.update(cx,|view,_|{let _=view.retire(QuickAssistantRetire::OwnerChanged);view.retirement_watch()});
             if let Some(watch)=watch{self.monitor(watch,cx);}
         }
-        self.owner=None;self.expanded=false;
+        self.owner=None;self.expanded=false;self.anchor=OverlayAnchor::default();self.drag=None;
+        self.viewport.set(None);self.title_hit.set(None);
     }
     fn monitor(&mut self,watch:Arc<QuickWorkerRetirement>,cx:&mut Context<Workbench>){
         self.retiring=Some(watch.clone());
@@ -172,7 +241,8 @@ impl QuickAssistantUi{
         if self.retiring.is_some(){return;}
         let id=Uuid::new_v4();let weak=cx.weak_entity();
         let guard=crate::agent_ui::shared_reader_result_guard(cx);
-        let panel=cx.new(|cx|QuickAssistantView::new(weak,id,window,cx));
+        let title_hit=self.title_hit.clone();
+        let panel=cx.new(|cx|QuickAssistantView::new(weak,id,title_hit,window,cx));
         // Initial avatar click starts only the local owner/registry worker.
         // It neither creates a chat nor contacts a provider.
         match crate::quick_assistant_bridge_ui::NativeQuickAssistantPort::spawn(id,guard){
@@ -185,24 +255,113 @@ impl QuickAssistantUi{
     }
     fn close_view(&mut self,id:Uuid,closed:bool,watch:Option<Arc<QuickWorkerRetirement>>,cx:&mut Context<Workbench>){
         if self.owner.as_ref().is_none_or(|s|s.panel!=id){return;}
-        self.expanded=false;
-        if closed{self.owner=None;self.panel=None;if let Some(watch)=watch{self.monitor(watch,cx);}}
+        self.expanded=false;self.drag=None;self.title_hit.set(None);
+        if closed{self.anchor=OverlayAnchor::default();self.owner=None;self.panel=None;if let Some(watch)=watch{self.monitor(watch,cx);}}
+    }
+    pub(super) fn cancel_drag(&mut self){self.drag=None;}
+    fn move_drag(&mut self,panel:Uuid,point:[f32;2])->bool{
+        let next=self.drag.and_then(|drag|self.viewport.get().and_then(|v|drag.moved(panel,v,point)));
+        match next{Some(anchor)=>{self.anchor=anchor;true},None=>{self.drag=None;false}}
+    }
+    /// Register before the underlying workbench panes. The passive canvas
+    /// measures the exact overlay parent and captures only a left press in
+    /// the actual title-area canvas. Collapse/close controls are siblings,
+    /// never members of the gesture hitbox.
+    pub(super) fn capture(&self,root:&std::path::Path,epoch:&Arc<()>,cx:&mut Context<Workbench>)->impl IntoElement{
+        let weak=cx.weak_entity();let root=root.to_owned();let epoch=Arc::downgrade(epoch);
+        let viewport=self.viewport.clone();let title_hit=self.title_hit.clone();let dragging=self.drag.is_some();
+        gpui::canvas(|_,_,_|(),move|bounds,(),window,app|{
+            let (Some(bounds),Some(clip))=(OwnerRect::actual(bounds),OwnerRect::actual(window.content_mask().bounds))else{return;};
+            let measured=OwnerViewport{bounds,clip};
+            if viewport.replace(Some(measured))!=Some(measured){
+                let weak=weak.clone();let root=root.clone();let epoch=epoch.clone();
+                app.defer(move|app|{let _=weak.update(app,|this,cx|{
+                    if this.root==root&&epoch.upgrade().is_some_and(|e|Arc::ptr_eq(&e,&this.library_open_epoch)){
+                        // Resize/owner-layout changes end a pressed gesture;
+                        // the anchor itself is preserved and re-clamped.
+                        if this.quick_assistant.drag.is_some_and(|d|d.viewport!=measured){this.quick_assistant.drag=None;}
+                        cx.notify();
+                    }
+                });});
+            }
+            if dragging{window.set_window_cursor_style(gpui::CursorStyle::ClosedHand);}
+            let down=weak.clone();let down_hit=title_hit.clone();let down_root=root.clone();let down_epoch=epoch.clone();
+            window.on_mouse_event(move|e:&gpui::MouseDownEvent,phase,window,app|{
+                if !phase.capture()||e.button!=gpui::MouseButton::Left{return;}
+                let point=[f32::from(e.position.x),f32::from(e.position.y)];
+                let hit=down_hit.get().filter(|hit|hit.contains(point)&&measured.contains(point));
+                if hit.is_none()&&!down.read_with(app,|this,_|this.quick_assistant.drag.is_some()).unwrap_or(false){return;}
+                let blocked=!window.is_window_active()||app.has_active_drag()||crate::owned_dialog::active(window,app);
+                let _=down.update(app,|this,cx|{
+                    let retired=this.quick_assistant.drag.take().is_some();
+                    let valid=!blocked&&!this.notifications.open&&this.profiles.superseded_target().is_none()
+                        &&this.root==down_root&&down_epoch.upgrade().is_some_and(|e|Arc::ptr_eq(&e,&this.library_open_epoch))
+                        &&this.quick_assistant.expanded&&this.quick_assistant.current(&this.root,&this.library_open_epoch)
+                        &&this.quick_assistant.viewport.get()==Some(measured);
+                    if valid{
+                        if let (Some(hit),Some(owner))=(hit,this.quick_assistant.owner.as_ref()){
+                            this.quick_assistant.drag=OverlayDrag::begin(owner.panel,measured,hit,point,this.quick_assistant.anchor);
+                        }
+                    }
+                    let armed=this.quick_assistant.drag.is_some();
+                    if armed{window.prevent_default();cx.stop_propagation();}
+                    if retired||armed{cx.notify();}
+                });
+            });
+            let motion=weak.clone();let move_root=root.clone();let move_epoch=epoch.clone();
+            window.on_mouse_event(move|e:&gpui::MouseMoveEvent,phase,window,app|{
+                if !phase.capture()||!motion.read_with(app,|this,_|this.quick_assistant.drag.is_some()).unwrap_or(false){return;}
+                let blocked=!window.is_window_active()||app.has_active_drag()||crate::owned_dialog::active(window,app);
+                let _=motion.update(app,|this,cx|{
+                    let valid=!blocked&&!this.notifications.open&&this.profiles.superseded_target().is_none()
+                        &&this.root==move_root&&move_epoch.upgrade().is_some_and(|e|Arc::ptr_eq(&e,&this.library_open_epoch))
+                        &&this.quick_assistant.expanded&&this.quick_assistant.current(&this.root,&this.library_open_epoch);
+                    if valid&&e.dragging(){
+                        if let Some(panel)=this.quick_assistant.owner.as_ref().map(|o|o.panel){
+                            let _=this.quick_assistant.move_drag(panel,[f32::from(e.position.x),f32::from(e.position.y)]);
+                        }else{this.quick_assistant.cancel_drag();}
+                    }else{this.quick_assistant.cancel_drag();}
+                    cx.stop_propagation();cx.notify();
+                });
+            });
+            let up=weak.clone();let up_root=root.clone();let up_epoch=epoch.clone();
+            window.on_mouse_event(move|e:&gpui::MouseUpEvent,phase,window,app|{
+                if !phase.capture()||e.button!=gpui::MouseButton::Left||!up.read_with(app,|this,_|this.quick_assistant.drag.is_some()).unwrap_or(false){return;}
+                let blocked=!window.is_window_active()||app.has_active_drag()||crate::owned_dialog::active(window,app);
+                let _=up.update(app,|this,cx|{
+                    let valid=!blocked&&!this.notifications.open&&this.profiles.superseded_target().is_none()
+                        &&this.root==up_root&&up_epoch.upgrade().is_some_and(|e|Arc::ptr_eq(&e,&this.library_open_epoch))
+                        &&this.quick_assistant.expanded&&this.quick_assistant.current(&this.root,&this.library_open_epoch);
+                    if valid{if let Some(panel)=this.quick_assistant.owner.as_ref().map(|o|o.panel){
+                        let _=this.quick_assistant.move_drag(panel,[f32::from(e.position.x),f32::from(e.position.y)]);
+                    }}
+                    this.quick_assistant.cancel_drag();window.prevent_default();cx.stop_propagation();cx.notify();
+                });
+            });
+        }).absolute().top_0().left_0().size_full()
     }
     pub(super) fn overlay(&self,root:&std::path::Path,epoch:&Arc<()>,window:&Window,cx:&mut Context<Workbench>)->AnyElement{
-        let viewport=window.viewport_size();
-        let size=PanelSize::fit((f32::from(viewport.width)-crate::library_split::NAV_RAIL).max(0.),
-            (f32::from(viewport.height)-f32::from(crate::window_chrome::header_height())-30.).max(0.));
+        let fallback=window.viewport_size();
+        let fw=(f32::from(fallback.width)-crate::library_split::NAV_RAIL).max(0.);
+        let fh=(f32::from(fallback.height)-f32::from(crate::window_chrome::header_height())-30.).max(0.);
+        let rect=OwnerRect{left:0.,top:0.,right:fw,bottom:fh};
+        let measured=self.viewport.get().unwrap_or(OwnerViewport{bounds:rect,clip:rect});
+        let size=measured.panel_size();let anchor=self.anchor.panel(measured);
+        // During the one layout frame before a measured resize notification
+        // the passive full-owner wrapper clips any old-size panel.
+        let layer=|child:AnyElement|div().absolute().top_0().left_0().size_full().overflow_hidden().child(child).into_any_element();
         if self.expanded&&self.current(root,epoch){
             if let Some(panel)=self.panel.as_ref(){
-                return div().id("quick-assistant-overlay").absolute().bottom(px(INSET)).right(px(INSET))
-                    .w(px(size.width)).h(px(size.height)).max_w(gpui::relative(0.96)).max_h(gpui::relative(0.96))
+                return layer(div().id("quick-assistant-overlay").absolute().bottom(px(anchor.bottom)).right(px(anchor.right))
+                    .w(px(size.width)).h(px(size.height)).max_w(gpui::relative(1.)).max_h(gpui::relative(1.))
                     .overflow_hidden().rounded(px(14.)).shadow_lg().occlude()
-                    .child(panel.clone()).into_any_element();
+                    .child(panel.clone()).into_any_element());
             }
         }
         let retiring=self.retiring.is_some();
-        div().id("quick-assistant-avatar").absolute().right(px(INSET)).bottom(px(INSET))
-            .size(px(54.)).rounded_full().shadow_lg().bg(rgb(ds::SURFACE)).border_1().border_color(rgb(ds::LINE))
+        let anchor=self.anchor.avatar(measured);
+        layer(div().id("quick-assistant-avatar").absolute().right(px(anchor.right)).bottom(px(anchor.bottom))
+            .size(px(measured.avatar_size())).rounded_full().shadow_lg().bg(rgb(ds::SURFACE)).border_1().border_color(rgb(ds::LINE))
             .occlude().tab_index(0).flex().items_center().justify_center().cursor_pointer()
             .hover(|d|d.bg(rgb(ds::HOVER))).focus(|d|d.border_color(rgb(ds::MUTED)))
             .child(ds::icon("quick-assistant",ds::INK,34.))
@@ -211,23 +370,23 @@ impl QuickAssistantUi{
             .on_click(cx.listener(|this,_,window,cx|{
                 if this.profiles.superseded_target().is_some(){return;}
                 this.quick_assistant.show(this.root.clone(),&this.library_open_epoch,window,cx);
-            })).into_any_element()
+            })).into_any_element())
     }
 }
 
 struct QuickAssistantView{
-    owner:gpui::WeakEntity<Workbench>,id:Uuid,draft:Entity<InputState>,
+    owner:gpui::WeakEntity<Workbench>,id:Uuid,draft:Entity<InputState>,title_hit:Rc<Cell<Option<TitleHit>>>,
     _draft_subscription:gpui::Subscription,scroll:ScrollHandle,
     port:Option<Box<dyn QuickAssistantUiPort>>,projection:Option<QuickAssistantSnapshot>,
     pending:Option<PendingAction>,clear_draft:Option<String>,notice:Option<&'static str>,retired:bool,read_fault:bool,last_archive:Option<QuickArchiveStamp>,expanded_review:Option<Uuid>,
 }
 impl QuickAssistantView{
-    fn new(owner:gpui::WeakEntity<Workbench>,id:Uuid,window:&mut Window,cx:&mut Context<Self>)->Self{
+    fn new(owner:gpui::WeakEntity<Workbench>,id:Uuid,title_hit:Rc<Cell<Option<TitleHit>>>,window:&mut Window,cx:&mut Context<Self>)->Self{
         let draft=cx.new(|cx|InputState::new(window,cx).multi_line(true).rows(2).placeholder(i18n::text("quick-assistant.placeholder")));
         let sub=cx.subscribe(&draft,|_:&mut Self,_,event:&gpui_component::input::InputEvent,cx|{
             if matches!(event,gpui_component::input::InputEvent::Change){cx.notify();}
         });
-        Self{owner,id,draft,_draft_subscription:sub,scroll:ScrollHandle::default(),port:None,projection:None,pending:None,clear_draft:None,notice:None,retired:false,read_fault:false,last_archive:None,expanded_review:None}
+        Self{owner,id,draft,title_hit,_draft_subscription:sub,scroll:ScrollHandle::default(),port:None,projection:None,pending:None,clear_draft:None,notice:None,retired:false,read_fault:false,last_archive:None,expanded_review:None}
     }
     fn attach(&mut self,port:Box<dyn QuickAssistantUiPort>,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.port.is_none()&&!self.retired,"Assistant view already bound");
@@ -379,12 +538,18 @@ impl Render for QuickAssistantView{
         let editable=idle&&s.is_some_and(|v|v.can_edit);
         let can_send=idle&&s.is_some_and(|v|v.can_send)&&!self.draft.read(cx).value().trim().is_empty();
         let responding=s.is_some_and(|v|matches!(v.phase,QuickAssistantPhase::Responding|QuickAssistantPhase::Closing));
+        let title_hit=self.title_hit.clone();let panel=self.id;
+        let title_measure=gpui::canvas(|_,_,_|(),move|bounds,(),window,_|{
+            let hit=OwnerRect::actual(bounds).zip(OwnerRect::actual(window.content_mask().bounds)).map(|(bounds,clip)|TitleHit{panel,bounds,clip});
+            title_hit.set(hit);
+        }).absolute().top_0().left_0().size_full();
         let header=div().h(px(36.)).flex_shrink_0().flex().items_center().gap_1().px_2()
             .child(div().id("quick-assistant-collapse").tab_index(0).cursor_pointer().rounded_full().p_1().hover(|d|d.bg(rgb(ds::HOVER)))
                 .tooltip(|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text("quick-assistant.collapse")).build(window,cx))
                 .child(ds::icon("quick-assistant",ds::INK,22.))
                 .on_click(cx.listener(|this,_,_,cx|this.hide(false,cx))))
-            .child(div().min_w_0().flex_1().truncate().text_sm().child(i18n::text("quick-assistant.title")))
+            .child(div().relative().min_w_0().h_full().flex_1().flex().items_center().cursor(gpui::CursorStyle::OpenHand)
+                .child(div().min_w_0().truncate().text_sm().child(i18n::text("quick-assistant.title"))).child(title_measure))
             .child(ds::action("quick-assistant-close","close",i18n::action("quick-assistant.close"),false)
                 .on_click(cx.listener(|this,_,_,cx|this.hide(true,cx))));
         let mut transcript=div().id("quick-assistant-transcript").flex_1().min_w_0().min_h_0().overflow_y_scroll().track_scroll(&self.scroll)
@@ -483,5 +648,53 @@ mod tests{
         assert!(s.valid(id));assert!(!s.valid(Uuid::new_v4()));s.phase=QuickAssistantPhase::Responding;assert!(!s.valid(id));
         s.can_edit=false;s.can_send=false;s.can_new=false;s.can_pause=true;assert!(s.valid(id));
         s.active_response="x".repeat(MAX_BYTES+1);assert!(!s.valid(id));
+    }
+}
+
+#[cfg(test)]
+mod overlay_drag_tests{
+    use super::*;
+    fn rect(left:f32,top:f32,width:f32,height:f32)->OwnerRect{OwnerRect{left,top,right:left+width,bottom:top+height}}
+    fn viewport(w:f32,h:f32)->OwnerViewport{let bounds=rect(60.,81.,w,h);OwnerViewport{bounds,clip:bounds}}
+    fn actual_panel_bounds(view:OwnerViewport,anchor:OverlayAnchor,size:PanelSize)->OwnerRect{
+        rect(view.bounds.right-anchor.right-size.width,view.bounds.bottom-anchor.bottom-size.height,size.width,size.height)
+    }
+    fn within(view:OwnerViewport,b:OwnerRect)->bool{b.left>=view.bounds.left&&b.top>=view.bounds.top&&b.right<=view.bounds.right&&b.bottom<=view.bounds.bottom}
+    #[test]
+    fn real_title_hit_only_owns_one_panel_drag_and_release_clamps() {
+        let v=viewport(900.,700.);let id=Uuid::new_v4();let p=actual_panel_bounds(v,OverlayAnchor::default().panel(v),v.panel_size());
+        // The measured central title region excludes both button siblings.
+        let hit=TitleHit{panel:id,bounds:rect(p.left+42.,p.top,280.,36.),clip:p};
+        assert!(OverlayDrag::begin(id,v,hit,[p.left+18.,p.top+17.],OverlayAnchor::default()).is_none());
+        assert!(OverlayDrag::begin(id,v,hit,[p.right-18.,p.top+17.],OverlayAnchor::default()).is_none());
+        assert!(OverlayDrag::begin(Uuid::new_v4(),v,hit,[p.left+60.,p.top+17.],OverlayAnchor::default()).is_none());
+        let start=[p.left+60.,p.top+17.];
+        let drag=OverlayDrag::begin(id,v,hit,start,OverlayAnchor::default()).unwrap();
+        let moved=drag.moved(id,v,[start[0]-123.,start[1]-58.]).unwrap();
+        assert_eq!(moved,OverlayAnchor{right:INSET+123.,bottom:INSET+58.});
+        for point in [[-5000.,-5000.],[5000.,5000.],[start[0]+20.,-9000.],[f32::NAN,0.]]{
+            if let Some(anchor)=drag.moved(id,v,point){assert!(within(v,actual_panel_bounds(v,anchor,v.panel_size())));}
+            else{assert!(point[0].is_nan());}
+        }
+        assert!(drag.moved(Uuid::new_v4(),v,start).is_none());
+        assert!(drag.moved(id,viewport(500.,420.),start).is_none());
+        let mut clipped=hit;clipped.clip=rect(p.left+100.,p.top,40.,36.);
+        assert!(OverlayDrag::begin(id,v,clipped,start,OverlayAnchor::default()).is_none());
+    }
+    #[test]
+    fn folded_avatar_keeps_panel_corner_and_resize_does_not_escape_owner(){
+        let v=viewport(900.,700.);let anchor=OverlayAnchor{right:168.,bottom:74.};
+        let panel=actual_panel_bounds(v,anchor.panel(v),v.panel_size());
+        let avatar=actual_panel_bounds(v,anchor.avatar(v),PanelSize{width:v.avatar_size(),height:v.avatar_size()});
+        assert_eq!((avatar.right,avatar.bottom),(panel.right,panel.bottom));
+        assert_eq!(anchor.avatar(v).panel(v),anchor.panel(v)); // same corner after fold/reopen
+        let clipped=OwnerViewport{bounds:v.bounds,clip:rect(v.bounds.left+35.,v.bounds.top+65.,800.,550.)};
+        let actual=actual_panel_bounds(clipped,anchor.panel(clipped),clipped.panel_size());
+        assert!(actual.left>=clipped.clip.left&&actual.top>=clipped.clip.top&&actual.right<=clipped.clip.right&&actual.bottom<=clipped.clip.bottom);
+        for (w,h) in [(500.,400.),(220.,260.),(80.,75.),(31.,25.),(1.,1.)]{
+            let v=viewport(w,h);let s=v.avatar_size();
+            assert!(within(v,actual_panel_bounds(v,anchor.panel(v),v.panel_size())));
+            assert!(within(v,actual_panel_bounds(v,anchor.avatar(v),PanelSize{width:s,height:s})));
+        }
     }
 }

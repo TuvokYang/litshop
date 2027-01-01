@@ -2549,7 +2549,10 @@ impl Workbench {
             .children(self.render_research_review_banner(cx))
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
-                .child(div().relative().flex_1().min_w_0().min_h_0().h_full().child(body)
+                .child(div().relative().flex_1().min_w_0().min_h_0().h_full()
+                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
+                        .then(||self.quick_assistant.capture(&self.root,&self.library_open_epoch,cx)))
+                    .child(body)
                     .children(self.notification_history(cx))
                     .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
                         .then(||self.quick_assistant.overlay(&self.root,&self.library_open_epoch,window,cx)))))
@@ -2564,6 +2567,7 @@ impl Render for Workbench {
         self.retire_reader_cascade_menu(window,cx);
         if self.profiles.superseded_target().is_some(){self.quick_assistant.release_owner(cx);}
         else{self.quick_assistant.reconcile(&self.root,&self.library_open_epoch,cx);}
+        if self.notifications.open||!window.is_window_active()||crate::owned_dialog::active(window,cx){self.quick_assistant.cancel_drag();}
         agent_ui::register_settings_workbench(window,&self.root,cx);
         if let Some(path) = self.profiles.superseded_target() {
             let message = crate::i18n::format_text(
