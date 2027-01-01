@@ -100,6 +100,7 @@ try{
  const model=await evaluate('document.querySelector(".agent-profile-row[open] [role=tabpanel]").textContent');
  for(const text of ['宿主预算（估算）','200.00k tokens','ACP 报告','180.00k tokens','32.00k tokens','目录参考','模型能力','ACP 输入通道','语音识别'])assert.ok(model.includes(text),text);
  assert.ok(!model.includes('价格参考')&&!model.includes('最大输入 200.00k'));
+ assert.ok(model.includes('提供方档位：此处仅显示参考/报告容量')&&model.includes('只有 ACP 实际报告支持的可编辑档位'));
  await capture('model-capabilities.png');
  await evaluate('document.querySelector(".agent-profile-row[open] [data-tab=prompt]").click()');
  assert.ok(await evaluate('document.querySelector(".agent-profile-row[open] [role=tabpanel]").textContent.includes("证据")'));
