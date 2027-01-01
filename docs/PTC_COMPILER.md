@@ -191,8 +191,8 @@ and decoded source metadata/source and the relative display against the
 existing guard, rejects ambiguous same-name legacy declarations, and uses an
 existing private outer `.agents/tools` directory. A bounded handle-relative
 name scan and exact existence checks classify vacant, case/recipe/unsafe
-collision or exact existing package. Safely readable existing manifest/entry
-hashes are included; unsafe/unreadable conflicting files are not inspected via
+collision or exact existing package. Any case-folded private copy intent or stage name in the bounded outer tools inventory blocks the read-only preview, including an otherwise vacant or identical destination. Safely readable existing manifest/entry
+hashes are included when no unresolved reserved transaction is present; unsafe/unreadable conflicting files are not inspected via
 fallback. An identical existing destination is **no-op**, never cleanup or
 proof that this application completed a transfer. Additional source entries
 (including tests/logs or skipped protected names) are counted and must be
