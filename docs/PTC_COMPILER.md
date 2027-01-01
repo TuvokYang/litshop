@@ -312,21 +312,51 @@ tools lock and rechecks source/guard before returning exact section bytes.
 Windows/macOS capture is not available. The cross-platform parser validates
 canonical V3 section bytes only, not provider validity or owner authority.
 
-There is deliberately **no V3 ZIP import/export entry point or stage writer
-wired yet**. Existing V1/V2 archive behavior and legacy omission fixture remain
-unchanged; their whole-research export does not include these outer resources.
-Future integration must hold the actual reviewed project snapshot and the
-approved outer capture's physical lock through final no-replace ZIP
-publication, release the exact section only within that transaction, and bind
-its exact SHA/length in a versioned archive manifest. The current standalone
-checked-section accessor is an observation, not a durable publication fence.
-Restore must validate the entire section and exact archive SHA before library
-mutation or target publication; write only fixed selected members inside the
-new private project stage, verify and flush both package and ancestors, then
-use the existing whole-project no-replace commit. A local restore or parse
-must never grant loader activation or recreate a device trust/approval state.
-Existing archive staging is not yet a typed outer writer admission token; no
-standalone filesystem restore is provided here. Explicit legacy export may
-retain documented omission, but a future whole-research default must require
-the approved V3 route or give a specific unavailable reason when real outer
-authored resources exist. No dual-root or WebDAV change is introduced.
+### V3 research ZIP private owner integration
+
+The private host-only `export_research_reviewed_outer_tools` path now consumes
+the exact prepared view and owner decision, retains the approved physical
+capture, and adds one fixed `control/outer-tools-v3.json` member to the
+original research ZIP transaction. Manifest version 3 requires that member;
+V1/V2 cannot claim it, and arbitrary outer ZIP prefixes remain invalid. The
+manifest binds its exact length and SHA-256. Export checks the complete source
+and both guards under the original project snapshot lock, then rechecks
+after ZIP self-inspection immediately before the original no-replace
+publication. The 120s review is a redemption deadline; after redemption the
+current owner/cancellation guard and physical lock persist through the actual
+archive operation. No retry or overwrite follows a failed review. A lost
+directory durability acknowledgement after an observed rename reports that
+publication occurred and requires inspecting the destination.
+
+The ordinary archive verifier validates the canonical section and scope
+without loading or executing a plugin. The restore route accepts a V3
+archive only with the original exact owner-reviewed whole archive SHA,
+validates and guards the bounded section before library mutation, and uses
+a private new-study stage token to create only fixed outer package members
+on verified Linux. It does not create a generic outer WorkspaceLease or
+write into an existing project. The stage writer uses handle-relative
+create-new files/directories, synchronizes files and their ancestors and
+re-reads the exact content. It retains the staged outer lock and verifies the
+section again immediately before the existing complete-project no-replace
+rename and parent flush. Failures before project publication only discard
+the private disposable restore staging; original user files and the
+existing target remain unchanged. As with the original whole-research
+restore, any already-admitted literature import is separately durable and
+is not blindly deleted if final research publication later fails. These
+cooperative verification and local filesystem boundaries are not an OS
+sandbox against another process running as the same user.
+
+This is a private Rust owner path, not a new public RPC/menu or automatic
+upgrade of legacy export. Native UI must supply an actual owner-approved
+destination and exact visible V3 review to enable it; no renderer-supplied
+approval bit is itself authority. The ordinary V1/V2 export path and old
+legacy archives are unchanged. V3 review is portable data-only, but V3
+physical outer restore/export is explicitly unavailable outside verified
+Linux until the platform-specific private writer/lock is accepted. No
+outer package is made loadable, no old package is migrated/removed, and
+no WebDAV authority is added. A future whole-research default must require
+the approved V3 route or give a specific unavailable reason when real
+outer authored resources exist. Explicit legacy export may retain its
+documented omission. Actual source fixtures exercise V3 ZIP roundtrip,
+decline/stale/changed source, retained private-state refusal, duplicate
+destination and tampered version/member locator. They await Rust acceptance.
