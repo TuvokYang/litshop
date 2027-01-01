@@ -182,4 +182,4 @@ tree `a7775a2938c1b7500375fb19f2150fb9abb31cc6` 在 GCC14.2 C++20
 字段，非零版本才 emplace，evidence 保持明确空值。相同 exact C++ 源在
 `-O2 -Wall -Wextra -Wpedantic -Werror -S -o -` optimized codegen 的原写法
 独立复现 exit1，修正后 exit0（汇编 stdout，不生成/运行 binary）。
-修正后旧 checkpoint 的真实 O2 binary 运行仍另行验收，不能代用该 codegen 结果。
+修正后精确源 `ba360a949f658c433301b8799bbb00e3125bd206`、tree `aea0acce386d07663336c4cc26f9bb6d5b3a7c7e` 的旧 checkpoint 在相同 GCC14.2 `-O2 -Wall -Wextra -Wpedantic -Werror` 下实际生成并执行 binary，**5/5 PASS**（日志 `wte-checkpoint-optimized.nVCv9P/wte_generation_checkpoint_test.log`）：真实原有私有派生缓存及 tail 重建 1,651→532 个 root 节点分配、16,566 bytes，损坏/外来/部分缓存与未知 pin/lease 拒绝仍通过。此后累计新 pack4、原 index8、修正 checkpoint5，共 **17/17 实际 O2**；packet 与 index 源自先前已测 `655f8eb`，本修复只触及 legacy checkpoint 初始化和文档，未改变两者源码或 authority 行为。未实施实际 workspace 不可变层或生产物理扫描削减。
