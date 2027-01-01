@@ -104,7 +104,8 @@ impl Workbench {
             window.on_mouse_event(move|e:&gpui::MouseDownEvent,phase,window,app|{
                 if !phase.capture()||e.button!=gpui::MouseButton::Left{return;}
                 let point=[f32::from(e.position.x),f32::from(e.position.y)];
-                let hit=|edge|panes.has_edge(edge)&&crate::reader_comparison::pointer_hits_horizontal_band(
+                let covered=down.read_with(app,|this,_|this.quick_assistant_blocks_divider(point)).unwrap_or(false);
+                let hit=|edge|!covered&&panes.has_edge(edge)&&crate::reader_comparison::pointer_hits_horizontal_band(
                     measured,clip,handle_offset(edge,visible,rail,width),HANDLE_WIDTH,point);
                 let edge=match(hit(Edge::Left),hit(Edge::Right)){
                     (true,false)=>Some(Edge::Left),(false,true)=>Some(Edge::Right),_=>None,
