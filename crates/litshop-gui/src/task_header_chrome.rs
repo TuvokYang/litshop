@@ -38,20 +38,22 @@ fn encode_reference(value:serde_json::Value)->Option<String>{
     let bytes=serde_json::to_vec(&value).ok()?;
     Some(format!("litshop-task-ref:v1:{}",base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)))
 }
+// The caller supplies the title already made visible for this exact header;
+// do not escape it a second time in the portable display-only reference.
 pub(super) fn task_reference(project:&str,generation:u64,task:&litshop_research::study_scheduler::StudyTask,title:&str,summary:Option<&str>)->Option<String>{
     if !reference_base(project,generation,&task.id,task.revision){return None}
     let status=match task.status{TaskStatus::Pending=>"pending",TaskStatus::Claimed=>"claimed",TaskStatus::Running=>"running",
         TaskStatus::Succeeded=>"completed",TaskStatus::Failed=>"failed",TaskStatus::Cancelled=>"cancelled",
         TaskStatus::Interrupted=>"interrupted",TaskStatus::Invalidated=>"invalidated"};
     let mut value=serde_json::json!({"version":1,"kind":"task","projectId":project,"projectGeneration":generation.to_string(),
-        "taskId":task.id,"taskRevision":task.revision.to_string(),"title":approval_visible(title),"status":status});
+        "taskId":task.id,"taskRevision":task.revision.to_string(),"title":title,"status":status});
     if let Some(s)=summary.filter(|s|s.chars().count()<=128&&!s.trim().is_empty()){value["summary"]=serde_json::json!(approval_visible(s));}
     encode_reference(value)
 }
 pub(super) fn coordinator_reference(project:&str,generation:u64,conversation:&str,revision:u64,title:&str,summary:Option<&str>)->Option<String>{
     if !reference_base(project,generation,conversation,revision){return None}
     let mut value=serde_json::json!({"version":1,"kind":"coordinator","projectId":project,"projectGeneration":generation.to_string(),
-        "conversationId":conversation,"mainRevision":revision.to_string(),"title":approval_visible(title),"role":"coordinator"});
+        "conversationId":conversation,"mainRevision":revision.to_string(),"title":title,"role":"coordinator"});
     if let Some(s)=summary.filter(|s|s.chars().count()<=128&&!s.trim().is_empty()){value["summary"]=serde_json::json!(approval_visible(s));}
     encode_reference(value)
 }
@@ -94,7 +96,7 @@ pub(super) fn statistics(id:&'static str,stats:Option<&TurnStatistics>,terminal:
     if !available{return trigger.into_any_element()}
     gpui_component::popover::Popover::new(SharedString::from(format!("{id}-observed"))).trigger(trigger)
         .anchor(gpui::Corner::TopRight).appearance(true).overlay_closable(true)
-        .content(move|_,_,_|div().w(px(370.)).max_h(px(360.)).overflow_y_scroll().flex().flex_col().gap_1()
+         .content(move|_,_,_|div().id(SharedString::from(format!("{id}-details"))).w(px(370.)).max_h(px(360.)).overflow_y_scroll().flex().flex_col().gap_1()
             .children(lines.iter().map(|line|div().text_xs().whitespace_normal().child(line.clone()))))
         .into_any_element()
 }
@@ -109,6 +111,10 @@ mod tests{
         let value:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["projectGeneration"],"7");assert_eq!(value["mainRevision"],"9");assert_eq!(value["conversationId"],id);assert_eq!(value["summary"],"Exact summary");
         assert!(value.get("path").is_none()&&value.get("profileId").is_none()&&value.get("operation").is_none());
+        let visible=approval_visible("Task\\text");
+        let encoded=coordinator_reference(project,7,id,9,&visible,None).unwrap();
+        let bytes=base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded.strip_prefix("litshop-task-ref:v1:").unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["title"],visible);
         assert!(coordinator_reference(project,0,id,9,"Coordinator",None).is_none());
         assert!(coordinator_reference(project,7,project,9,"Coordinator",None).is_none());
     }

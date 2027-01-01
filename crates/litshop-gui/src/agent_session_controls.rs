@@ -217,7 +217,7 @@ pub(super) fn study_composer_voice_slot(cx:&App)->gpui::Stateful<Div>{
 }
 pub(super) fn study_composer_toolbar(agent:impl IntoElement,scope:&'static str,compact:bool,cx:&App)->Div{
     canonical_composer_toolbar()
-        .child(div().flex_1().min_w_0().flex().items_center().gap_1().overflow_x_scroll()
+        .child(div().id(SharedString::from(format!("study-composer-choices-{scope}"))).flex_1().min_w_0().flex().items_center().gap_1().overflow_x_scroll()
             .child(agent).child(composer_unknown_model(compact,cx)).child(composer_unknown_effort(compact,cx)))
         .child(composer_unknown_tps(cx)).child(composer_unknown_account(compact,cx))
         .child(study_composer_unknown_context(scope,cx))

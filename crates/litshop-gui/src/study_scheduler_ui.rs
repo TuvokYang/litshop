@@ -1764,8 +1764,8 @@ impl AgentWindow {
                     .child(session_controls::study_composer_source_slots(cx))
                     .children(capability_binding.map(|b|self.task_capability_button(b,cx)))
                     .child(div().flex_1().min_w_0())
-                    .children(binding.filter(|_|save).map(|binding|button("task-retain-input",i18n::action("study.task.retain-input")).on_click(cx.listener(move|this,_,_,cx|{
-                        let r=this.retain_task_composer(&binding,cx);this.scheduler_ui.report(r);cx.notify();
+                    .children(binding.filter(|_|save).map(|binding|button("task-retain-input",i18n::action("study.task.retain-input")).on_click(cx.listener(move|this,_,window,cx|{
+                        let r=this.retain_task_composer(&binding,window,cx);this.scheduler_ui.report(r);cx.notify();
                     }))))
                     .child(session_controls::study_composer_voice_slot(cx))
                     .child(session_controls::composer_action_themed("task-stop","stop",i18n::action("study.task.stop"),true,true,cx).on_click(cx.listener(move|this,_,_,cx|{
