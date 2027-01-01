@@ -73,6 +73,7 @@ pub(crate) struct NativeResearchOwner{
     graph:crate::native_graph_control::GraphLane,
     resident:crate::native_resident_verification::ResidentLane,
     originals:crate::native_resident_original::OriginalLane,
+    replacement_enabled:bool,
 }
 impl NativeResearchOwner{
     pub(crate) fn open(root:&Path,config:&Path,library:&Path,expected_project:&str,expected_generation:u64)->Result<Self>{
@@ -82,13 +83,14 @@ impl NativeResearchOwner{
         litshop_research::study_project::validate_disjoint(root.path(),config.path())?;litshop_research::study_project::validate_disjoint(config.path(),library.path())?;
         config.verify_optional_plain_file("agent-profiles.json")?;let project=StudyProject::open(root.path(),library.path())?;library.verify()?;
         let reviewed_project=project.snapshot()?;ensure!(reviewed_project.id==expected_project&&reviewed_project.generation==expected_generation,"Selected research identity differs from reviewed root");
-        Ok(Self{root,config,library,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default(),resident:Default::default(),originals:Default::default()})
+        Ok(Self{root,config,library,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default(),resident:Default::default(),originals:Default::default(),replacement_enabled:false})
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>)->Result<()>{
         if host.is_some_and(|h|h.native_research_review){self.root.verify()?;self.config.verify()?;self.library.verify()?;self.project.revalidate()?;
             // Explicit local owner stdio admission obtains the sole writer;
             // ordinary read clients never open/recover a scheduler.
             self.runner=Some(StudyRunner::new_with_result_guard(self.project.open_reviewed_native_schedule(&self.reviewed_project)?,8,self.guard.clone())?);
+            self.replacement_enabled=host.is_some_and(|h|h.native_task_replacement_review);
             self.graph.enable(host.is_some_and(|h|h.native_graph_review));
             self.resident.enable(host.is_some_and(|h|h.native_resident_review));
             self.originals.enable(host.is_some_and(|h|h.native_resident_review&&h.native_resident_original_editor));
@@ -150,6 +152,12 @@ impl NativeResearchOwner{
                 status.revision=v.header.chat.revision;status.history_revision=Some(v.header.chat.revision);status.history_message_count=v.header.chat.message_count.try_into().map_err(|_|stale())?;status.conversation_id=Some(v.header.chat.id.clone());status.phase=phase(v.phase);status.session_epoch=Some(v.epoch.clone());status.active_turn=v.active_turn;status.preview_text=(v.phase==SessionPhase::Running&&!v.preview.is_empty()).then(||v.preview.clone());status.preview_truncated=v.phase==SessionPhase::Running&&v.preview_truncated;status.archive_failed=v.archive_failed||faulted;status.connection_failure=connection_failure(v.connection_failure);status.worker_reaped=v.worker_reaped;status.can_start=exact&&v.worker_reaped&&!status.archive_failed;status.can_send=exact&&!faulted&&v.can_send();status.can_stop=!faulted&&v.can_cancel();status.can_close=!faulted&&v.can_close();status.can_reclaim=status.can_send&&self.runner()?.native_reclaim_available();LiveView::Manual(v)
             }else{if let Some(h)=self.history_header(&scope,None)?{status.conversation_id=Some(h.chat.id.clone());status.history_revision=Some(h.chat.revision);status.history_message_count=h.chat.message_count.try_into().map_err(|_|stale())?;}status.archive_failed=faulted;status.can_start=exact&&!manual_live&&!faulted;status.worker_reaped=!manual_live;LiveView::None}
         };
+        if self.replacement_enabled()&&kind==NativeResearchTarget::Manual {
+            // This is a capability observation, never an actual replacement
+            // review. A busy or uncertain owner must reload after reaping.
+            status.can_replace=Some(status.worker_reaped&&!status.archive_failed&&status.active_turn.is_none()&&!status.can_send&&!status.can_stop&&!status.can_close
+                &&self.replacement_available(&scope));
+        }
         self.view=Some(View{status:status.clone(),live});Ok(status)
     }
     pub(crate) fn history(&self,req:NativeResearchHistoryRequest)->Wire<NativeResearchHistory>{
@@ -191,6 +199,44 @@ impl NativeResearchOwner{
             Effect::Manual(v,a)=>{let receipt=self.runner_mut()?.native_manual_control(v,a,true).map_err(|_|stale())?;out.admitted_turn=receipt.admitted_turn;out.history_persisted=receipt.history_persisted;},
             Effect::Reclaim(v,reason)=>{let r=self.runner_mut()?.native_manual_request_reclaim(v,reason,true).map_err(|_|stale())?;out.reclaim_id=Some(r.request.request_id);}
         }Ok(out)
+    }
+    pub(crate) fn replacement_enabled(&self)->bool{self.active()&&self.replacement_enabled}
+    fn replacement_available(&self,scope:&NativeResearchScope)->bool{
+        self.runner.as_ref().is_some_and(|r|!r.faulted()&&!r.native_manual_live()&&
+            scope.task_id.as_ref().zip(scope.task_revision).is_some_and(|(id,rev)|r.native_task_replacement_available_at(&self.project,id,rev,&self.config.path().join("agent-profiles.json")).unwrap_or(false)))
+    }
+    pub(crate) fn replacement_prepare(&mut self,req:NativeTaskReplacementRequest)->Wire<crate::native_task_replacement::PreparedReplacement>{
+        use crate::native_task_replacement as replacement;
+        if !self.replacement_enabled(){return Err(replacement::unavailable())}
+        let scope=req.scope.as_ref().ok_or_else(invalid)?;
+        if target(scope)?!=NativeResearchTarget::Manual{return Err(invalid())}
+        self.authorize(scope).map_err(|_|replacement::stale())?;
+        let view=self.view.take().ok_or_else(replacement::stale)?;
+        if view.status.scope.as_ref()!=Some(scope)||view.status.view_id!=req.view_id||view.status.revision!=req.expected_revision
+            ||view.status.session_epoch!=req.session_epoch||view.status.active_turn!=req.active_turn||view.status.can_replace!=Some(true)
+            ||!view.status.worker_reaped||view.status.archive_failed||req.active_turn.is_some(){return Err(replacement::stale())}
+        let draft=replacement::draft(&req,&self.guard)?;
+        self.poll().map_err(|_|replacement::stale())?;
+        if !self.replacement_available(scope){return Err(replacement::stale())}
+        let review=self.runner()?.review_native_task_replacement_at(&self.project,scope.task_id.as_deref().ok_or_else(invalid)?,scope.task_revision.ok_or_else(invalid)?,draft,&self.config.path().join("agent-profiles.json")).map_err(|_|replacement::stale())?;
+        replacement::prepare(req,review,&self.guard)
+    }
+    pub(crate) fn replacement_finish(&mut self,prepared:crate::native_task_replacement::PreparedReplacement,decision:NativeTaskReplacementDecision)->Wire<NativeTaskReplacementResult>{
+        use crate::native_task_replacement as replacement;
+        if !self.replacement_enabled(){return Err(replacement::unavailable())}
+        if !replacement::approved(&prepared,&decision,&self.guard){return Err(replacement::denied())}
+        let scope=prepared.challenge.request.as_ref().and_then(|r|r.scope.as_ref()).ok_or_else(invalid)?;
+        self.authorize(scope).map_err(|_|replacement::stale())?;
+        self.poll().map_err(|_|replacement::stale())?;
+        if !self.replacement_available(scope){return Err(replacement::stale())}
+        // Recheck the reviewed scheduler head before attempting the exact
+        // atomic mutation. Any unexpected error during apply is not a retry
+        // invitation: the client must reload durable history.
+        let head=prepared.challenge.preview.as_ref().ok_or_else(invalid)?.schedule_revision;
+        if self.runner()?.snapshot().map_err(|_|replacement::stale())?.revision!=head{return Err(replacement::stale())}
+        let project=self.project.clone();let registry=self.config.path().join("agent-profiles.json");
+        let result=self.runner_mut()?.apply_native_task_replacement_at(&project,prepared.review,true,&registry).map_err(|_|replacement::uncertain())?;
+        replacement::result(&prepared.challenge,result)
     }
     pub(crate) fn graph_enabled(&self)->bool{self.active()&&self.graph.enabled()}
     pub(crate) fn graph_view(&mut self,request:NativeGraphViewRequest)->Wire<NativeGraphView>{
@@ -243,6 +289,6 @@ impl NativeResearchOwner{
         self.authorize_current(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
         self.resident.finish(&self.project,runner,prepared,decision,&self.guard)
     }
-    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.originals.enable(false);self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
+    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.originals.enable(false);self.replacement_enabled=false;self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
 }
 impl Drop for NativeResearchOwner{fn drop(&mut self){let _=self.shutdown();}}

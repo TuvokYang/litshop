@@ -58,7 +58,7 @@ fn native_research_owner_one_writer_review_main_and_manual_actual_actors()->Resu
 #[test]
 fn research_owner_startup_or_claim_alone_does_not_open_writer()->Result<()>{
     let f=fixture()?;for (startup,claim) in [(false,true),(true,false)]{let mut command=Command::new(daemon());command.arg("--library").arg(&f.library);if startup{command.arg("--native-research-root").arg(&f.root).arg("--native-research-config-root").arg(&f.config).arg("--native-research-project-id").arg(&f.project_id).arg("--native-research-project-generation").arg(f.generation.to_string());}let mut child=command.env_clear().env("XDG_CONFIG_HOME",f.config.parent().unwrap()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();let mut exchange=|id,method|->Result<Reply>{write_frame(&mut input,&Frame{direction:Some(Direction::ApplicationRequest(ApplicationRequest{request_id:id,method:Some(method)}))})?;let frame=read_frame(&mut output)?.context("missing response")?;let Some(Direction::ApplicationResponse(r))=frame.direction else{panic!("Unexpected reverse review")};assert_eq!(r.request_id,id);r.result.context("Missing RPC result")};
-        let Reply::Capabilities(v)=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged native research claim".into(),host:Some(HostCapabilities{native_research_review:claim,native_graph_review:true,native_resident_review:true,native_resident_original_editor:true,..Default::default()})}))? else{panic!("Capabilities missing")};assert!(!v.native_research_owner&&!v.native_graph_control&&!v.native_resident_verification&&!v.native_resident_original_selection&&v.native_research_session.is_empty());assert!(StudyStore::open(&f.root.join("schedule")).is_ok());for (id,method) in [(2,Method::NativeResearchProfiles(NativeResearchProfilesRequest{scope:None})),(3,Method::NativeResearchStatus(NativeResearchStatusRequest{scope:None})),(4,Method::NativeResearchHistory(NativeResearchHistoryRequest::default())),(5,Method::NativeResearchControl(NativeResearchControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32150),"Native capability gate must deny before parsing or reverse review");}for (id,method) in [(6,Method::NativeGraphView(NativeGraphViewRequest::default())),(7,Method::NativeGraphControl(NativeGraphControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32160));}for (id,method) in [(8,Method::NativeResidentView(NativeResidentViewRequest::default())),(9,Method::NativeResidentControl(NativeResidentControlRequest::default())),(10,Method::NativeResidentOriginalList(NativeResidentOriginalListRequest::default())),(11,Method::NativeResidentOriginalOpen(NativeResidentOriginalOpenRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32164));}drop(exchange);drop(input);assert!(child.wait()?.success());}
+        let Reply::Capabilities(v)=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged native research claim".into(),host:Some(HostCapabilities{native_research_review:claim,native_graph_review:true,native_resident_review:true,native_resident_original_editor:true,native_task_replacement_review:true,..Default::default()})}))? else{panic!("Capabilities missing")};assert!(!v.native_research_owner&&!v.native_graph_control&&!v.native_resident_verification&&!v.native_resident_original_selection&&!v.native_task_replacement&&v.native_research_session.is_empty());assert!(StudyStore::open(&f.root.join("schedule")).is_ok());for (id,method) in [(2,Method::NativeResearchProfiles(NativeResearchProfilesRequest{scope:None})),(3,Method::NativeResearchStatus(NativeResearchStatusRequest{scope:None})),(4,Method::NativeResearchHistory(NativeResearchHistoryRequest::default())),(5,Method::NativeResearchControl(NativeResearchControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32150),"Native capability gate must deny before parsing or reverse review");}for (id,method) in [(6,Method::NativeGraphView(NativeGraphViewRequest::default())),(7,Method::NativeGraphControl(NativeGraphControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32160));}for (id,method) in [(8,Method::NativeResidentView(NativeResidentViewRequest::default())),(9,Method::NativeResidentControl(NativeResidentControlRequest::default())),(10,Method::NativeResidentOriginalList(NativeResidentOriginalListRequest::default())),(11,Method::NativeResidentOriginalOpen(NativeResidentOriginalOpenRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32164));}assert!(matches!(exchange(12,Method::NativeTaskReplacement(NativeTaskReplacementRequest::default()))?,Reply::Error(e) if e.code==-32168));drop(exchange);drop(input);assert!(child.wait()?.success());}
     Ok(())
 }
 
@@ -911,4 +911,136 @@ fn actual_native_resident_original_display_is_exact_one_use_and_revoked_on_stop_
     c.stop();let m=litshop_core::LibraryReader::open(&f.library)?.load(&source.unit_id)?;let original=m.attachments.iter().find(|a|a.id==source.attachment_id).unwrap();assert_eq!(std::fs::read(f.library.join("units").join(&source.unit_id).join(&original.relative_path))?,quote.as_bytes());
     }
     Ok(())
+}
+
+/// Exact terminal scheduler fixture: a historical ordinary leaf with the
+/// matching retained attempt and project binding. Core's separate live peer
+/// test verifies the original actual ACP execution and reviewed delivery.
+fn task_replacement_fixture()->Result<Fixture>{
+    use litshop_research::study_scheduler::{TaskAgentChoice,AttemptAgentReceipt,AttemptRoleReceipt};
+    let mut f=fixture()?;let project=StudyProject::open(&f.root,&f.library)?;
+    let registry=AgentRegistry::load(&f.config.join("agent-profiles.json"))?;
+    let profile=registry.profiles.first().context("Fixture profile missing")?;
+    let ps=project.declare_agent(project.snapshot()?.generation,StudyAgentRole::Executor,"Executor",&profile.id,&profile.name)?;
+    let binding=ps.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Executor).context("Fixture binding missing")?;
+    f.generation=ps.generation;
+    let mut store=StudyStore::open(&f.root.join("schedule"))?;
+    let task=store.add_task(TaskSpec{title:"Historical authored routine".into(),prompt:"Archived ordinary work".into(),dependencies:vec![],parent_id:None,prompt_config:None})?;
+    let revision=|s:&StudyStore|->Result<u64>{Ok(s.snapshot()?.tasks.into_iter().find(|t|t.id==task).context("Fixture task missing")?.revision)};
+    store.assign_agent(&task,revision(&store)?,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,binding:Some((binding.id.clone(),binding.revision))})?;
+    let claim=store.claim_ready(1,&BTreeMap::from([(task.clone(),revision(&store)?)]))?.remove(0);
+    let role=AttemptRoleReceipt{project_id:ps.id.clone(),project_generation:ps.generation,binding_id:binding.id.clone(),binding_revision:binding.revision,role:binding.role,name:binding.name.clone()};
+    store.mark_running_with_agent(&task,&claim.run_id,Some(AttemptAgentReceipt{prompt_graph:None,profile_id:profile.id.clone(),profile_revision:profile.revision,profile_name:profile.name.clone(),executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:Some(role)}))?;
+    store.finish(&task,&claim.run_id,TaskStatus::Succeeded,"Historical fixture result preserved")?;
+    f.task_revision=revision(&store)?;f.task_id=task;drop(store);Ok(f)
+}
+fn replacement_request(v:&NativeResearchStatus)->NativeTaskReplacementRequest{
+    NativeTaskReplacementRequest{scope:v.scope.clone(),view_id:v.view_id.clone(),expected_revision:v.revision,session_epoch:v.session_epoch.clone(),active_turn:v.active_turn,
+        draft:Some(NativeTaskReplacementDraft{title:"Continue proof".into(),prompt:"Continue the independent owner-reviewed work".into(),reason:"Explicit owner review".into(),summary:"Retain the completed historical evidence".into(),references:vec![],artifacts:vec![]})}
+}
+struct ReplacementHost{approve:Arc<AtomicBool>,reviews:Arc<AtomicUsize>}
+impl HostBridge for ReplacementHost{
+    fn capabilities(&self)->HostCapabilities{HostCapabilities{native_research_review:true,native_task_replacement_review:true,..Default::default()}}
+    fn preview_capability(&mut self,_:DocumentKind)->PreviewAvailability{PreviewAvailability::Unsupported}
+    fn review_native_research_action(&mut self,_:&ReviewNativeResearchAction)->bool{true} // explicit controlled test owner
+    fn review_native_task_replacement(&mut self,review:&ReviewNativeTaskReplacement)->bool{
+        self.reviews.fetch_add(1,Ordering::AcqRel);
+        let p=review.preview.as_ref().unwrap();assert_eq!(p.old_task.as_ref().unwrap().authored_title,"Historical authored routine");
+        assert_eq!(p.profile_name,"Native synthetic ACP");assert_ne!(p.new_task_id,p.old_task.as_ref().unwrap().task_id);
+        assert_ne!(p.new_task_id,p.handoff_id);self.approve.load(Ordering::Acquire)
+    }
+}
+#[test]
+fn native_task_replacement_one_review_exact_durable_receipt_rejects_replay()->Result<()>{
+    let f=task_replacement_fixture()?;
+    let approve=Arc::new(AtomicBool::new(false));let reviews=Arc::new(AtomicUsize::new(0));
+    let mut c=Client::connect_with_native_research_owner(SpawnOptions::new(daemon(),f.library.clone(),"native-task-replacement"),Box::new(ReplacementHost{approve:approve.clone(),reviews:reviews.clone()}),f.root.clone(),f.config.clone(),f.project_id.clone(),f.generation)?;
+    assert!(c.capabilities().native_task_replacement);assert!(StudyStore::open(&f.root.join("schedule")).is_err());
+    let manual=scope(&f,&c,true);let main=scope(&f,&c,false);
+    let v=c.native_research_status(main)?;assert_ne!(v.can_replace,Some(true));assert!(c.native_task_replacement(replacement_request(&v)).is_err());assert_eq!(reviews.load(Ordering::Acquire),0);
+    let v=c.native_research_status(manual.clone())?;assert_eq!(v.can_replace,Some(true));assert!(v.worker_reaped);
+    let req=replacement_request(&v);
+    let mut stale_req=req.clone();stale_req.expected_revision+=1;
+    assert!(c.native_task_replacement(stale_req).is_err());assert!(c.native_task_replacement(req).is_err());assert_eq!(reviews.load(Ordering::Acquire),0);
+    let v=c.native_research_status(manual.clone())?;let req=replacement_request(&v);
+    assert!(c.native_task_replacement(req.clone()).is_err());assert!(c.native_task_replacement(req).is_err());assert_eq!(reviews.load(Ordering::Acquire),1);
+    // A real historical manual actor keeps replacement unavailable until
+    // its exact worker is reaped. Its archived transcript remains readable
+    // from the original historical source after the replacement.
+    let profiles=c.native_research_profiles(manual.clone())?;
+    let v=c.native_research_status(manual.clone())?;
+    c.native_research_control(ctl(&v,NativeResearchOperation::Start,None,Some(selected(&profiles)),None))?;
+    let active=wait(&mut c,&manual,|v|v.can_send)?;assert_eq!(active.can_replace,Some(false));
+    assert!(c.native_task_replacement(replacement_request(&active)).is_err());assert_eq!(reviews.load(Ordering::Acquire),1);
+    let active=c.native_research_status(manual.clone())?;
+    c.native_research_control(ctl(&active,NativeResearchOperation::Send,Some("Retained manual owner evidence".into()),None,None))?;
+    let completed=wait(&mut c,&manual,|v|v.can_send&&v.history_message_count>=2)?;
+    c.native_research_control(ctl(&completed,NativeResearchOperation::Close,None,None,None))?;
+    let ended=wait(&mut c,&manual,|v|v.worker_reaped)?;
+    let history_request=NativeResearchHistoryRequest{scope:Some(manual.clone()),conversation_id:ended.conversation_id.clone().context("Missing stored manual conversation")?,expected_revision:ended.history_revision.context("Missing stored manual history revision")?,cursor:None,limit:16};
+    let before_history=c.native_research_history(history_request.clone())?;
+    assert!(before_history.history.as_ref().unwrap().chunks.iter().any(|c|c.text.contains("Retained manual owner evidence")));
+    approve.store(true,Ordering::Release);
+    let v=c.native_research_status(manual.clone())?;assert_eq!(v.can_replace,Some(true));let req=replacement_request(&v);
+    let result=c.native_task_replacement(req.clone())?;assert!(result.applied&&result.old_revision==f.task_revision);assert_eq!(result.old_task_id,f.task_id);
+    assert!(c.native_task_replacement(req).is_err());assert_eq!(reviews.load(Ordering::Acquire),2);
+    let old=c.native_research_status(manual.clone())?;assert_ne!(old.can_replace,Some(true));assert!(!old.can_start&&!old.can_send);
+    assert_eq!(c.native_research_history(history_request)?,before_history);
+    let mut successor=manual;successor.task_id=Some(result.new_task_id.clone());successor.task_revision=Some(result.new_revision);
+    let fresh=c.native_research_status(successor)?;assert!(fresh.worker_reaped&&!fresh.can_start&&!fresh.can_send&&fresh.can_replace!=Some(true));c.stop();
+    let store=StudyStore::open(&f.root.join("schedule"))?;let snap=store.snapshot()?;
+    let old=snap.tasks.iter().find(|t|t.id==f.task_id).unwrap();let new=snap.tasks.iter().find(|t|t.id==result.new_task_id).unwrap();
+    assert_eq!(old.status,TaskStatus::Invalidated);assert_eq!(old.title,"Historical authored routine");assert_eq!(old.last_output.as_deref(),Some("Historical fixture result preserved"));
+    assert_eq!(new.status,TaskStatus::Pending);assert!(new.active_run.is_none());assert_eq!(old.assigned_agent,new.assigned_agent);
+    let receipts=store.task_replacement_history(&f.task_id)?;assert_eq!(receipts.len(),1);assert_eq!(receipts[0].old_attempt_id,result.old_attempt_id);assert_eq!(receipts[0].handoff_id,result.handoff_id);assert_eq!(receipts[0].old_status,TaskStatus::Succeeded);drop(store);
+    // Ordinary read-only progress sees the same durable enqueue identity and
+    // explicit owner attribution in both directions, not a new Agent signal.
+    let mut opts=SpawnOptions::new(daemon(),f.library.clone(),"read-only replacement attribution");opts.research_base=Some(f.root.parent().unwrap().to_owned());
+    let mut reader=Client::connect(opts)?;assert!(!reader.capabilities().native_task_replacement);
+    let held=reader.open_research_progress(f.project_id.clone(),f.generation)?.scope.context("Missing exact progress scope")?;
+    for (participant,direction) in [(&f.task_id,ResearchHandoffDirection::Outgoing),(&result.new_task_id,ResearchHandoffDirection::Incoming)]{
+        let history=reader.read_handoff_history(held.clone(),participant.clone(),0,16,None)?;
+        assert_eq!(history.rows.len(),1);let row=&history.rows[0];assert_eq!(row.direction,direction as i32);
+        assert_eq!(row.event_id,result.handoff_id);assert_eq!(row.sequence,result.sequence);assert!(row.route.is_none());
+        let origin=row.owner_replacement.as_ref().context("Missing actual owner replacement attribution")?;
+        assert!(origin.owner_reviewed);assert_eq!(origin.archived_source_status,result.old_status);
+        assert_eq!(row.source.as_ref().unwrap().attempt_id.as_deref(),Some(result.old_attempt_id.as_str()));
+        assert_eq!(row.target.as_ref().unwrap().participant_id,result.new_task_id);assert!(row.target.as_ref().unwrap().attempt_id.is_none());
+        let detail=reader.read_handoff_history(held.clone(),participant.clone(),0,1,Some(result.handoff_id.clone()))?;
+        assert_eq!(detail.rows[0].owner_replacement,row.owner_replacement);
+    }
+    reader.release_research_progress(held)?;reader.stop();Ok(())
+}
+#[test]
+fn native_task_replacement_wrong_reverse_digest_never_mutates()->Result<()>{
+    let f=task_replacement_fixture()?;
+    let mut child=Command::new(daemon()).arg("--library").arg(&f.library).arg("--native-research-root").arg(&f.root).arg("--native-research-config-root").arg(&f.config).arg("--native-research-project-id").arg(&f.project_id).arg("--native-research-project-generation").arg(f.generation.to_string()).env_clear().env("XDG_CONFIG_HOME",f.config.parent().unwrap()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();
+    fn send(w:&mut impl std::io::Write,id:u64,m:Method)->Result<()>{write_frame(w,&Frame{direction:Some(Direction::ApplicationRequest(ApplicationRequest{request_id:id,method:Some(m)}))})}
+    fn response(r:&mut impl std::io::Read,id:u64)->Result<Reply>{let frame=read_frame(r)?.context("Missing reply")?;let Some(Direction::ApplicationResponse(v))=frame.direction else{panic!("Unexpected reverse review")};assert_eq!(v.request_id,id);v.result.context("Missing result")}
+    send(&mut input,1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged task replacement review".into(),host:Some(HostCapabilities{native_research_review:true,native_task_replacement_review:true,..Default::default()})}))?;
+    let Reply::Capabilities(c)=response(&mut output,1)? else{panic!("Missing capabilities")};assert!(c.native_task_replacement);
+    let scope=NativeResearchScope{owner_session:c.native_research_session,project_id:f.project_id.clone(),project_generation:f.generation,target:NativeResearchTarget::Manual as i32,task_id:Some(f.task_id.clone()),task_revision:Some(f.task_revision)};
+    send(&mut input,2,Method::NativeResearchStatus(NativeResearchStatusRequest{scope:Some(scope)}))?;
+    let Reply::NativeResearchStatus(v)=response(&mut output,2)? else{panic!("Missing status")};assert_eq!(v.can_replace,Some(true));
+    let req=replacement_request(&v);send(&mut input,3,Method::NativeTaskReplacement(req.clone()))?;
+    let frame=read_frame(&mut output)?.context("Missing reverse review")?;let Some(Direction::HostRequest(h))=frame.direction else{panic!("Missing host request")};
+    let Some(host_request::Method::ReviewNativeTaskReplacement(v))=h.method else{panic!("Missing exact replacement review")};
+    write_frame(&mut input,&Frame{direction:Some(Direction::HostResponse(HostResponse{request_id:h.request_id,result:Some(host_response::Result::NativeTaskReplacementDecision(NativeTaskReplacementDecision{review_id:v.review_id,request_sha256:v.request_sha256,review_sha256:"0".repeat(64),approved:true}))}))})?;
+    assert!(matches!(response(&mut output,3)?,Reply::Error(e) if e.code==-32170));
+    send(&mut input,4,Method::NativeTaskReplacement(req))?;assert!(matches!(response(&mut output,4)?,Reply::Error(e) if e.code==-32169));drop(input);assert!(child.wait()?.success());
+    let store=StudyStore::open(&f.root.join("schedule"))?;assert!(store.task_replacement_history(&f.task_id)?.is_empty());assert_eq!(store.snapshot()?.tasks.iter().find(|t|t.id==f.task_id).unwrap().revision,f.task_revision);Ok(())
+}
+#[test]
+#[ignore="requires frozen Node test runner and isolated real daemon fixture"]
+fn native_task_replacement_vscode_cross_language()->Result<()>{
+    let f=task_replacement_fixture()?;
+    let entry=std::env::var_os("LITSHOP_TEST_VSCODE_NATIVE_REPLACEMENT_ENTRY").context("Set exact compiled TypeScript test runner")?;
+    let status=Command::new("node").arg("--test").arg("--test-name-pattern").arg("actual native task replacement").arg(entry)
+        .env("LITSHOP_TEST_NATIVE_REPLACEMENT_DAEMON",daemon()).env("LITSHOP_TEST_NATIVE_REPLACEMENT_LIBRARY",&f.library).env("LITSHOP_TEST_NATIVE_REPLACEMENT_BASE",f.root.parent().unwrap())
+        .env("LITSHOP_TEST_NATIVE_REPLACEMENT_ROOT",&f.root).env("LITSHOP_TEST_NATIVE_REPLACEMENT_CONFIG",&f.config)
+        .env("LITSHOP_TEST_NATIVE_REPLACEMENT_PROJECT",&f.project_id).env("LITSHOP_TEST_NATIVE_REPLACEMENT_GENERATION",f.generation.to_string()).env("LITSHOP_TEST_NATIVE_REPLACEMENT_TASK",&f.task_id)
+        .status()?;
+    anyhow::ensure!(status.success(),"Native task replacement TypeScript proof failed");
+    let store=StudyStore::open(&f.root.join("schedule"))?;assert_eq!(store.task_replacement_history(&f.task_id)?.len(),1);Ok(())
 }

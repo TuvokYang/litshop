@@ -232,6 +232,7 @@ impl ReadScope {
             native_graph_control:self.native_research_owner.as_ref().is_some_and(|r|r.graph_enabled()),
             native_resident_verification:self.native_research_owner.as_ref().is_some_and(|r|r.resident_enabled()),
             native_resident_original_selection:self.native_research_owner.as_ref().is_some_and(|r|r.resident_original_enabled()),
+            native_task_replacement:self.native_research_owner.as_ref().is_some_and(|r|r.replacement_enabled()),
             desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
@@ -295,6 +296,7 @@ impl ReadScope {
             Method::NativeResidentOriginalList(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_original_enabled()).ok_or_else(||RpcError::new(-32164,"Native original source unavailable"))?.resident_original_list(req).map(Reply::NativeResidentOriginalList),
             Method::NativeResidentOriginalOpen(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_original_enabled()).ok_or_else(||RpcError::new(-32164,"Native original source unavailable"))?.resident_original_open(req).map(Reply::NativeResidentOriginalDisplay),
             Method::NativeResidentView(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_enabled()).ok_or_else(||RpcError::new(-32164,"Native resident verification unavailable"))?.resident_view(req).map(Reply::NativeResidentView),
+            Method::NativeTaskReplacement(_)=>Err(crate::native_task_replacement::unavailable()),
             Method::NativeResidentControl(_)=>Err(RpcError::new(-32164,"Exact native resident owner review unavailable")),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
@@ -676,6 +678,19 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         -32002,
                         "Initialize application protocol first",
                     )),
+                }
+            } else if let Method::NativeTaskReplacement(request)=method {
+                match scope.native_research_owner.as_mut().filter(|o|o.replacement_enabled()){
+                    None=>Err(crate::native_task_replacement::unavailable()),
+                    Some(owner)=>match owner.replacement_prepare(request){
+                        Err(e)=>Err(e),Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewNativeTaskReplacement(prepared.challenge.clone()))}))})?;
+                            let frame=read_frame(&mut input)?.context("Host disconnected during native task replacement review")?;
+                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};ensure!(answer.request_id==host_id,"Mismatched reverse Host task replacement review ID");
+                            match answer.result{Some(HostReply::NativeTaskReplacementDecision(decision))=>owner.replacement_finish(prepared,decision).map(Reply::NativeTaskReplacementResult),_=>Err(crate::native_task_replacement::denied())}
+                        }
+                    }
                 }
             } else if let Method::NativeResidentControl(request)=method {
                 match scope.native_research_owner.as_mut().filter(|o|o.resident_enabled()){

@@ -83,6 +83,7 @@ message Capabilities {
   bool native_graph_control = 160; // exact native Research owner + separate review capability
   bool native_resident_verification = 162; // exact private Research owner + separate host review
   bool native_resident_original_selection = 164; // private native owner only, checked display copies
+  bool native_task_replacement = 166; // reviewed native owner only; no launch or provider grant
   // Exact bounded metadata enrichment for native virtual literature rows.
   uint32 desktop_cell_max_batch = 130; // 0 means unavailable
 }
@@ -105,6 +106,7 @@ message HostCapabilities {
   bool native_graph_review = 160;
   bool native_resident_review = 162;
   bool native_resident_original_editor = 164; // actual native editor HostBridge
+  bool native_task_replacement_review = 166; // trusted native owner review dialog
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -253,6 +255,7 @@ message ApplicationRequest {
     NativeResidentControlRequest native_resident_control = 163;
     NativeResidentOriginalListRequest native_resident_original_list = 164;
     NativeResidentOriginalOpenRequest native_resident_original_open = 165;
+    NativeTaskReplacementRequest native_task_replacement = 166;
     ReadDesktopCells read_desktop_cells = 130;
   }
 }
@@ -306,6 +309,7 @@ message ApplicationResponse {
     NativeResidentControlResult native_resident_control_result = 163;
     NativeResidentOriginalList native_resident_original_list = 164;
     NativeResidentOriginalDisplay native_resident_original_display = 165;
+    NativeTaskReplacementResult native_task_replacement_result = 166;
     DesktopCells desktop_cells = 130;
   }
 }
@@ -839,6 +843,7 @@ message HostRequest {
     ReviewNativeResearchAction review_native_research_action = 150;
     ReviewNativeGraphAction review_native_graph_action = 160;
     ReviewNativeResidentAction review_native_resident_action = 162;
+    ReviewNativeTaskReplacement review_native_task_replacement = 166;
   }
 }
 message HostResponse {
@@ -857,6 +862,7 @@ message HostResponse {
     NativeResearchActionDecision native_research_action_decision = 150;
     NativeGraphActionDecision native_graph_action_decision = 160;
     NativeResidentActionDecision native_resident_action_decision = 162;
+    NativeTaskReplacementDecision native_task_replacement_decision = 166;
   }
 }
 message ApplicationEvent {
@@ -1172,6 +1178,11 @@ message ResearchHandoffRow {
   optional uint64 admitted_turn = 19; // actual admission, not provider delivery/completion
   ResearchHandoffDetail detail = 20;
   ResearchHandoffRoute route = 21; // only actual typed frozen-graph signals
+  ResearchHandoffOwnerReplacement owner_replacement = 22; // canonical replayed owner replacement only
+}
+message ResearchHandoffOwnerReplacement {
+  bool owner_reviewed = 1;
+  ResearchTaskStatus archived_source_status = 2; // pre-invalidation terminal status
 }
 enum ResearchSignalKind {
   RESEARCH_SIGNAL_KIND_UNSPECIFIED = 0;
@@ -1968,6 +1979,7 @@ message NativeResearchStatus {
   optional string reclaim_id = 20;
   NativeResearchReclaimState reclaim_state = 21;
   NativeResearchConnectionFailure connection_failure = 22;
+  optional bool can_replace = 23; // true only exact eligible reaped terminal task, native lane
 }
 message NativeResearchWorkflow {
   bool metadata = 1;
@@ -2666,4 +2678,90 @@ message NativeResidentOriginalDisplay {
   string display_receipt_id = 7;
   string display_file = 8; // owner-only exact canonical local disposable COPY, never original
   uint32 utf8_bom_bytes = 9; // 0 or 3, verified against bytes
+}
+
+
+// Native /newtask. An explicit recipient review archives one terminal task,
+// creates exactly one Pending successor and queues owner-reviewed archived
+// context. Never dispatches, retries, reassigns or extends a tool grant.
+message NativeTaskReplacementDraft {
+  string title = 1; // valid permanent descriptor, 1..16 Unicode scalar values
+  string prompt = 2; // new authored instruction, <=16 KiB
+  string reason = 3; // plain text, <=1024 bytes
+  string summary = 4; // owner-reviewed archived context, 1..128 Unicode scalar values
+  repeated ResearchHandoffReference references = 5; // explicit approved exact selections only
+  repeated ResearchHandoffArtifact artifacts = 6;
+}
+message NativeTaskReplacementRequest {
+  NativeResearchScope scope = 1; // MANUAL exact old task revision; never browser
+  string view_id = 2; // currently issued native research status
+  uint64 expected_revision = 3;
+  optional string session_epoch = 4;
+  optional uint64 active_turn = 5; // must be absent for reaped old actor
+  NativeTaskReplacementDraft draft = 6;
+}
+message NativeReplacementTaskView {
+  string task_id = 1;
+  uint64 revision = 2;
+  string authored_title = 3;
+  optional string permanent_title = 4;
+  ResearchTaskStatus status = 5;
+  bool result_usable = 6;
+}
+message NativeReplacementTodoView {
+  string todo_id = 1;
+  uint64 revision = 2;
+  string title = 3;
+  ResearchTodoStatus status = 4;
+}
+message NativeTaskReplacementPreview {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  uint64 schedule_revision = 3;
+  uint64 graph_revision = 4; // zero means no prior graph
+  NativeReplacementTaskView old_task = 5;
+  string old_attempt_id = 6;
+  string new_task_id = 7;
+  string new_title = 8;
+  string new_prompt = 9;
+  string reason = 10;
+  ResearchRoleReceipt role = 11;
+  string profile_name = 12; // reviewed owner display name; no profile ID
+  repeated NativeReplacementTaskView dependencies = 13;
+  NativeReplacementTaskView parent = 14;
+  string summary = 15;
+  repeated ResearchHandoffReference references = 16;
+  repeated ResearchHandoffArtifact artifacts = 17;
+  repeated NativeReplacementTodoView remaining_todos = 18;
+  string handoff_id = 19; // exact pending handoff identity, not displayed raw
+}
+// Same digest convention as graph/resident: request_sha256 hashes the exact
+// protobuf request; review_sha256 hashes this reverse frame with itself empty.
+message ReviewNativeTaskReplacement {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  NativeTaskReplacementRequest request = 4;
+  NativeTaskReplacementPreview preview = 5;
+}
+message NativeTaskReplacementDecision {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  bool approved = 4;
+}
+message NativeTaskReplacementResult {
+  bool applied = 1; // actual durable receipt only; deny/stale is an RPC error
+  string review_sha256 = 2;
+  string project_id = 3;
+  uint64 project_generation = 4;
+  string old_task_id = 5;
+  uint64 old_revision = 6; // reviewed pre-archive task revision
+  ResearchTaskStatus old_status = 7; // terminal status retained, not Invalidated
+  string old_attempt_id = 8;
+  string new_task_id = 9;
+  uint64 new_revision = 10; // Pending successor, equals sequence
+  string handoff_id = 11;
+  uint64 sequence = 12; // old archived revision as well
+  uint64 created_ms = 13;
 }

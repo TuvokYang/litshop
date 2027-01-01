@@ -11,16 +11,18 @@ import {NativeResidentOriginalOpenRequestSchema,type NativeResidentOriginalList,
 import {validateResidentView,residentRequest,validateResidentReview,validateResidentOutcome,type ResidentAction} from './native_resident_model';
 import {NativeResidentControlRequestSchema,ReviewNativeResidentActionSchema,type NativeResidentView,type NativeResidentControlRequest,type ReviewNativeResidentAction,type NativeResidentControlResult,type NativeResidentReference,type NativeIndependentLaunchDetails} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {validateGraphView,graphRequest,validateGraphReview,validateGraphOutcome,type GraphAction} from './native_graph_model';
+import {validReplacementDraft,validReplacementWitness,validateReplacementReview,validateReplacementResult,type ReplacementWitness} from './native_task_replacement_model';
+import {NativeTaskReplacementRequestSchema,type NativeTaskReplacementDraft,type NativeTaskReplacementRequest,type ReviewNativeTaskReplacement,type NativeTaskReplacementResult} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {canonicalScope,FrameDecoder,encode,MAX_FRAME,RpcProblem,type Scope} from './rpc';
 import {ApplicationRequestSchema,FrameSchema,NativeResearchScopeSchema,NativeResearchControlRequestSchema,NativeGraphControlRequestSchema,ReviewNativeGraphActionSchema,NativeResearchWorkflowSchema,ReviewNativeResearchActionSchema,NativeResearchTarget as Target,NativeResearchOperation as Operation,IndependentAgentPhase as Phase,NativeResearchConnectionFailure as ConnectionFailure,ResearchRole,type ApplicationResponse,type Frame,type NativeResearchScope,type NativeResearchProfiles,type NativeResearchProfileChoice,type NativeResearchStatus as Status,type NativeResearchControlRequest,type ReviewNativeResearchAction,type NativeResearchWorkflow,type NativeResearchControlResult,type NativeGraphView,type NativeGraphControlRequest,type ReviewNativeGraphAction,type NativeGraphControlResult} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
-import {validNativeResearchInput} from '../../../ui/webview/src/native-research-contract';
+import {validNativeResearchInput,isReservedNewTaskCommand} from '../../../ui/webview/src/native-research-contract';
 import type {NativeResearchStatus,NativeResearchOperation,NativeResearchMessage} from '../../../ui/webview/src/native-research-contract';
 import type {Role} from '../../../ui/webview/src/contracts';
 import type {NativeResearchPort} from './native_research_bridge';
 import {decodeIndependentHistory,type IndependentChatHistory,type IndependentChatCursor} from '../../../ui/webview/src/browser-host';
 import {appendStandaloneHistory,type StandaloneHistory} from '../../../ui/webview/src/chat-history-assembly';
 export type NativeResearchLaunch={executable:string;library:string;projectRoot:string;configRoot:string};
-export type NativeResearchSelection={kind:'coordinator';title:string;role:'coordinator'}|{kind:'manual';title:string;role:Exclude<Role,'coordinator'>;taskId:string;taskRevision:bigint};
+export type NativeResearchSelection={kind:'coordinator';title:string;role:'coordinator'}|{kind:'manual';title:string;role:Exclude<Role,'coordinator'>;taskId:string;taskRevision:bigint;replacementWitness?:ReplacementWitness};
 export type ResearchProject={id:string;generation:bigint};
 export type MainHistoryRead={title?:string;summary?:string;todos?:NativeResearchStatus['todos'];messages:NativeResearchMessage[];historyIssue?:NativeResearchStatus['historyIssue']};
 export interface NativeResearchHost{
@@ -28,11 +30,12 @@ export interface NativeResearchHost{
  readonly nativeOriginalEditor?:boolean;
  confirmResident?(review:Readonly<ReviewNativeResidentAction>,view:Readonly<NativeResidentView>):Promise<boolean>;
  confirmGraph?(review:Readonly<ReviewNativeGraphAction>,view:Readonly<NativeGraphView>):Promise<boolean>;
+ confirmReplacement?(review:Readonly<ReviewNativeTaskReplacement>):Promise<boolean>;
  chooseWorkflow():Promise<NativeResearchWorkflow|undefined>;
  readMainHistory(status:Readonly<Status>):Promise<MainHistoryRead>;
 }
 type Method=NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;type Reply=ApplicationResponse['result'];
-interface Pending{id:bigint;method:Method;timer:NodeJS.Timeout;resolve:(r:Reply)=>void;reject:(e:Error)=>void;request?:NativeResearchControlRequest;profile?:NativeResearchProfileChoice;graphRequest?:NativeGraphControlRequest;graphView?:NativeGraphView;graphReview?:ReviewNativeGraphAction;residentRequest?:NativeResidentControlRequest;residentView?:NativeResidentView;residentReview?:ReviewNativeResidentAction;residentKnown?:NativeResidentReference[];reviewSeen:boolean;approved?:boolean}
+interface Pending{id:bigint;method:Method;timer:NodeJS.Timeout;resolve:(r:Reply)=>void;reject:(e:Error)=>void;request?:NativeResearchControlRequest;profile?:NativeResearchProfileChoice;graphRequest?:NativeGraphControlRequest;graphView?:NativeGraphView;graphReview?:ReviewNativeGraphAction;residentRequest?:NativeResidentControlRequest;residentView?:NativeResidentView;residentReview?:ReviewNativeResidentAction;residentKnown?:NativeResidentReference[];replacementRequest?:NativeTaskReplacementRequest;replacementWitness?:ReplacementWitness;replacementReview?:ReviewNativeTaskReplacement;reviewSeen:boolean;approved?:boolean}
 const demand:(v:unknown)=>asserts v=v=>{if(!v)throw new RpcProblem('Native research scope or receipt changed')};
 const uuid=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const canonicalId=(v:unknown):v is string=>typeof v==='string'&&v!=='00000000-0000-0000-0000-000000000000'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v);
@@ -59,7 +62,7 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
  private static readonly actors=new Map<string,ChildProcessWithoutNullStreams>();
  private didExit=false;
  private pending?:Pending;private nextId=1n;private lastHost=0n;private closed=false;private closing?:Promise<void>;private readonly exited:Promise<void>;private callback?:()=>void;
- private originalEnabled=false;private originalIssued?:NativeResidentOriginalList;private residentEnabled=false;private residentIssued?:NativeResidentView;private residentKnown:NativeResidentReference[]=[];private graphEnabled=false;private graphIssued?:NativeGraphView;private owner?:string;private selection?:NativeResearchSelection;private scope?:NativeResearchScope;private profileList?:NativeResearchProfiles;private issued?:Status;private views=new Map<string,Status>();private epochs=new Map<string,string>();private reviews=new Set<string>();
+ private originalEnabled=false;private originalIssued?:NativeResidentOriginalList;private residentEnabled=false;private residentIssued?:NativeResidentView;private residentKnown:NativeResidentReference[]=[];private replacementEnabled=false;private graphEnabled=false;private graphIssued?:NativeGraphView;private owner?:string;private selection?:NativeResearchSelection;private scope?:NativeResearchScope;private profileList?:NativeResearchProfiles;private issued?:Status;private views=new Map<string,Status>();private epochs=new Map<string,string>();private reviews=new Set<string>();
  private mainHistory?:{key:string;result:MainHistoryRead;sampledAt:number};private manualHistory?:{id:string;revision:bigint;history:StandaloneHistory};
  private constructor(private readonly child:ChildProcessWithoutNullStreams,private readonly host:NativeResearchHost,private readonly project:ResearchProject,private readonly projectRoot:string,private readonly configRoot:string,private readonly timeout:number){
   this.exited=new Promise(resolve=>child.once('close',()=>{this.didExit=true;if(NativeResearchAgentClient.actors.get(this.projectRoot)===child)NativeResearchAgentClient.actors.delete(this.projectRoot);resolve();this.callback?.()}));const decoder=new FrameDecoder(f=>this.receive(f));
@@ -75,15 +78,16 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
   NativeResearchAgentClient.actors.set(exact.projectRoot,child);
   const c=new NativeResearchAgentClient(child,host,Object.freeze({...project}),exact.projectRoot,exact.configRoot,timeout),abort=()=>void c.dispose();signal?.addEventListener('abort',abort,{once:true});
   try{
-   const r=await c.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode-native-research',host:{nativeResearchReview:true,nativeGraphReview:!!host.confirmGraph,nativeResidentReview:!!host.confirmResident,nativeResidentOriginalEditor:!!host.confirmResident&&host.nativeOriginalEditor===true}}});demand(r.case==='capabilities');const v=r.value;
+   const r=await c.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode-native-research',host:{nativeResearchReview:true,nativeTaskReplacementReview:!!host.confirmReplacement,nativeGraphReview:!!host.confirmGraph,nativeResidentReview:!!host.confirmResident,nativeResidentOriginalEditor:!!host.confirmResident&&host.nativeOriginalEditor===true}}});demand(r.case==='capabilities');const v=r.value;
    demand(v.protocolVersion===1&&v.maxFrameBytes===MAX_FRAME&&v.maxPage===64&&v.libraryRead&&v.nativeResearchOwner&&uuid(v.nativeResearchSession)&&!v.researchRead&&!v.researchProgress&&!v.researchProgressSession&&!v.researchCoordinatorProgress&&!v.researchCoordinatorHistory&&!v.researchTaskHistory&&!v.researchHandoffHistory&&!v.researchEvidence&&!v.researchBoardSignals&&!v.researchArchiveOwner&&!v.researchArchiveSession&&!v.researchProgressEvents&&!v.agentSettingsOwner&&!v.agentSettingsSession&&!v.inboundMcpOwner&&!v.inboundMcpSession&&!v.independentChatRead&&!v.independentChatCreate&&!v.independentChatSession&&!v.independentAgentRuntime&&!v.independentAgentSession&&!v.nativeIndependentAgentOwner&&!v.nativeIndependentAgentSession&&!v.nativeIndependentAgentAuth&&!v.syntheticAgentRuntime&&!v.syntheticAgentSession&&!v.mutation&&!v.ownerSession&&!v.eventSubscription&&!v.committedEventPoll&&!v.metadataRecovery&&!v.workspaceBridge&&!v.agentRuntimeBridge&&!signal?.aborted);
-   demand((!v.nativeGraphControl||!!host.confirmGraph)&&(!v.nativeResidentVerification||!!host.confirmResident)&&(!v.nativeResidentOriginalSelection||v.nativeResidentVerification&&!!host.confirmResident&&host.nativeOriginalEditor===true));c.originalEnabled=v.nativeResidentOriginalSelection;c.residentEnabled=v.nativeResidentVerification;c.graphEnabled=v.nativeGraphControl;c.owner=v.nativeResearchSession;return c;
+   demand((!v.nativeTaskReplacement||!!host.confirmReplacement)&&(!v.nativeGraphControl||!!host.confirmGraph)&&(!v.nativeResidentVerification||!!host.confirmResident)&&(!v.nativeResidentOriginalSelection||v.nativeResidentVerification&&!!host.confirmResident&&host.nativeOriginalEditor===true));c.replacementEnabled=v.nativeTaskReplacement;c.originalEnabled=v.nativeResidentOriginalSelection;c.residentEnabled=v.nativeResidentVerification;c.graphEnabled=v.nativeGraphControl;c.owner=v.nativeResearchSession;return c;
   }catch(error){await c.dispose();throw error}finally{signal?.removeEventListener('abort',abort)}
  }
  get isClosed(){return this.closed}
  get canOpenOriginalSource(){return this.originalEnabled&&this.canControlResident}
  get canControlResident(){return this.residentEnabled&&this.scope?.target===Target.MAIN&&!this.closed}
  get canControlGraph(){return this.graphEnabled&&this.scope?.target===Target.MAIN&&!this.closed}
+ get canReplaceTask(){return this.replacementEnabled&&this.scope?.target===Target.MANUAL&&this.selection?.kind==='manual'&&!!this.selection.replacementWitness&&!this.closed&&this.issued?.canReplace===true}
  get workerExited(){return this.didExit}
  whenExited(){return this.exited}
  onClose(callback:()=>void){this.callback=callback;if(this.didExit)callback()}
@@ -91,7 +95,7 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
  select(selection:NativeResearchSelection){
   this.graphIssued=undefined;this.originalIssued=undefined;this.residentIssued=undefined;this.residentKnown=[];
   demand(this.owner&&!this.closed&&!this.pending&&safe(selection.title,512)&&!!selection.title.trim()&&(selection.kind==='coordinator'?selection.role==='coordinator':canonicalId(selection.taskId)&&positive(selection.taskRevision)&&selection.role in roles));
-  this.selection=Object.freeze({...selection});this.scope=create(NativeResearchScopeSchema,{ownerSession:this.owner,projectId:this.project.id,projectGeneration:this.project.generation,target:selection.kind==='coordinator'?Target.MAIN:Target.MANUAL,...(selection.kind==='manual'?{taskId:selection.taskId,taskRevision:selection.taskRevision}:{})});
+  this.selection=Object.freeze(structuredClone(selection));this.scope=create(NativeResearchScopeSchema,{ownerSession:this.owner,projectId:this.project.id,projectGeneration:this.project.generation,target:selection.kind==='coordinator'?Target.MAIN:Target.MANUAL,...(selection.kind==='manual'?{taskId:selection.taskId,taskRevision:selection.taskRevision}:{})});
   this.issued=undefined;this.profileList=undefined;this.manualHistory=undefined;
  }
  private key(){demand(this.scope);return this.scope.target===Target.MAIN?'main':this.scope.taskId!+':'+this.scope.taskRevision!}
@@ -105,6 +109,8 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
   demand(this.scope&&sameScope(s.scope,this.scope)&&uuid(s.viewId)&&positive(s.revision)&&Object.values(Phase).filter(x=>typeof x==='number').includes(s.phase)&&s.phase!==Phase.UNSPECIFIED);
   demand(s.conversationId===undefined||canonicalId(s.conversationId));demand(s.sessionEpoch===undefined||uuid(s.sessionEpoch));demand(s.activeTurn===undefined||positive(s.activeTurn));demand(s.completedTurn===undefined||positive(s.completedTurn));
   demand(s.previewText===undefined||s.phase===Phase.RUNNING&&safe(s.previewText,64*1024,true));demand(!s.previewTruncated||s.phase===Phase.RUNNING);
+  demand(s.canReplace===undefined||this.replacementEnabled&&this.scope.target===Target.MANUAL);
+  demand(!s.canReplace||this.replacementEnabled&&this.scope.target===Target.MANUAL&&this.selection?.kind==='manual'&&!!this.selection.replacementWitness&&validReplacementWitness(this.selection.replacementWitness)&&this.selection.replacementWitness.taskId===this.scope.taskId&&this.selection.replacementWitness.revision===this.scope.taskRevision&&this.selection.replacementWitness.role.role===roles[this.selection.role]&&s.workerReaped&&!s.archiveFailed&&!s.activeTurn&&!s.canSend&&!s.canStop&&!s.canClose);
   demand(!s.canStart||s.workerReaped&&!s.archiveFailed);demand(!s.canSend||s.phase===Phase.READY&&!!s.sessionEpoch&&!s.workerReaped&&!s.activeTurn&&!s.archiveFailed);demand(!s.canStop||s.phase===Phase.RUNNING&&!!s.sessionEpoch&&positive(s.activeTurn)&&!s.workerReaped);demand(!s.canClose||!!s.sessionEpoch&&!s.workerReaped&&[Phase.OPENING,Phase.READY,Phase.RUNNING].includes(s.phase));demand(!s.canReclaim||this.scope.target===Target.MANUAL&&!s.archiveFailed);demand(!s.workerReaped||!s.canSend&&!s.canStop&&!s.canClose&&!s.activeTurn);
   demand((s.connectionFailure===ConnectionFailure.UNSPECIFIED||s.phase===Phase.FAILED&&[ConnectionFailure.LAUNCH,ConnectionFailure.HANDSHAKE,ConnectionFailure.NATIVE_TOOLS_UNAVAILABLE,ConnectionFailure.AUTHENTICATION_REQUIRED,ConnectionFailure.AUTHENTICATION_UNAVAILABLE,ConnectionFailure.AUTHENTICATION_DECLINED,ConnectionFailure.AUTHENTICATION_FAILED,ConnectionFailure.LOAD_UNSUPPORTED,ConnectionFailure.RESUME_UNSUPPORTED,ConnectionFailure.CONFIG_REJECTED,ConnectionFailure.ATTACH].includes(s.connectionFailure))&&s.historyMessageCount<=8192&&(s.historyRevision===undefined?s.historyMessageCount===0:this.scope.target===Target.MANUAL&&positive(s.historyRevision)&&canonicalId(s.conversationId))&&[0,1,2,3,4].includes(s.reclaimState)&&(s.reclaimState===0?s.reclaimId===undefined:this.scope.target===Target.MANUAL&&uuid(s.reclaimId)));
   demand(!s.sessionEpoch||s.sessionEpoch===this.epochs.get(this.key())||s.workerReaped&&!s.canSend&&!s.canStop&&!s.canClose);demand(!(s.canSend||s.canStop||s.canClose)&&!s.sessionEpoch||s.conversationId!==undefined||s.phase===Phase.OPENING);
@@ -139,11 +145,11 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
   demand(this.selection===selected&&!this.closed);this.issued=structuredClone(s);
   const failure=s.connectionFailure===ConnectionFailure.UNSPECIFIED?undefined:ConnectionFailure[s.connectionFailure].toLowerCase() as NativeResearchStatus['state']['connectionFailure'];
   const reclaim=({1:'requested',2:'approved',3:'rejected',4:'consumed'} as const)[s.reclaimState as 1|2|3|4];
-  return {...h,kind:selected.kind,role:selected.role,...(selected.kind==='coordinator'&&this.canControlResident?{canControlResident:true}:{}),...(selected.kind==='coordinator'&&this.canControlGraph?{canControlGraph:true}:{}),title:h.title??selected.title,state:{phase:Phase[s.phase].toLowerCase() as NativeResearchStatus['state']['phase'],canStart:s.canStart,canSend:s.canSend,canStop:s.canStop,canClose:s.canClose,canReclaim:s.canReclaim,archiveFailed:s.archiveFailed,workerReaped:s.workerReaped,activeText:s.previewText,previewTruncated:s.previewTruncated,...(reclaim?{reclaim}:{}),...(failure?{connectionFailure:failure}:{})}};
+  return {...h,kind:selected.kind,role:selected.role,...(selected.kind==='coordinator'&&this.canControlResident?{canControlResident:true}:{}),...(selected.kind==='coordinator'&&this.canControlGraph?{canControlGraph:true}:{}),...(selected.kind==='manual'&&this.canReplaceTask?{canReplaceTask:true}:{}),title:h.title??selected.title,state:{phase:Phase[s.phase].toLowerCase() as NativeResearchStatus['state']['phase'],canStart:s.canStart,canSend:s.canSend,canStop:s.canStop,canClose:s.canClose,canReclaim:s.canReclaim,archiveFailed:s.archiveFailed,workerReaped:s.workerReaped,activeText:s.previewText,previewTruncated:s.previewTruncated,...(reclaim?{reclaim}:{}),...(failure?{connectionFailure:failure}:{})}};
  }
- async control(operation:Exclude<NativeResearchOperation,'refresh'|'more'|'graph'|'resident'>,text?:string,choice?:NativeResearchProfileChoice):Promise<NativeResearchControlResult>{
+ async control(operation:Exclude<NativeResearchOperation,'refresh'|'more'|'graph'|'resident'|'newtask'>,text?:string,choice?:NativeResearchProfileChoice):Promise<NativeResearchControlResult>{
   const s=this.issued,p=this.profileList;demand(s&&this.scope&&!this.closed&&!this.pending&&sameScope(s.scope,this.scope));
-  demand(operation==='start'?s.canStart&&text===undefined&&p&&choice&&p.profiles.includes(choice):operation==='send'?s.canSend&&validNativeResearchInput(text)&&choice===undefined:operation==='reclaim'?s.canReclaim&&safe(text,1024)&&Array.from(text).length<=128&&!!text.trim()&&choice===undefined:operation==='stop'?s.canStop&&text===undefined&&choice===undefined:s.canClose&&text===undefined&&choice===undefined);
+  demand(operation==='start'?s.canStart&&text===undefined&&p&&choice&&p.profiles.includes(choice):operation==='send'?s.canSend&&validNativeResearchInput(text)&&!isReservedNewTaskCommand(text)&&choice===undefined:operation==='reclaim'?s.canReclaim&&safe(text,1024)&&Array.from(text).length<=128&&!!text.trim()&&choice===undefined:operation==='stop'?s.canStop&&text===undefined&&choice===undefined:s.canClose&&text===undefined&&choice===undefined);
   let workflow:NativeResearchWorkflow|undefined;
   if(operation==='start'&&this.scope.target===Target.MAIN){workflow=await this.host.chooseWorkflow();if(!workflow)throw new RpcProblem('Native research start cancelled',-32152);demand(this.issued===s&&!this.closed);workflow=create(NativeResearchWorkflowSchema,workflow)}
   const req=create(NativeResearchControlRequestSchema,{scope:this.scope,viewId:s.viewId,expectedRevision:s.revision,sessionEpoch:s.sessionEpoch,activeTurn:s.activeTurn,operation:{start:Operation.START,send:Operation.SEND,stop:Operation.STOP,close:Operation.CLOSE,reclaim:Operation.RECLAIM}[operation],...((operation==='send'||operation==='reclaim')?{text}:{}),...(operation==='start'?{profile:{listId:p!.listId,selectionId:choice!.selectionId,expectedProfileRevision:choice!.profileRevision},...(workflow?{workflow}:{})}:{})});
@@ -186,15 +192,32 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
   const request=graphRequest(issued,action);this.graphIssued=undefined;
   const reply=await this.exchange({case:'nativeGraphControl',value:request},undefined,undefined,{request,view:issued});demand(reply.case==='nativeGraphControlResult');return reply.value;
  }
- private exchange(method:Method,request?:NativeResearchControlRequest,profile?:NativeResearchProfileChoice,graph?:{request:NativeGraphControlRequest;view:NativeGraphView},resident?:{request:NativeResidentControlRequest;view:NativeResidentView;known:NativeResidentReference[]}):Promise<Reply>{
+ /** A held exact terminal-task view is consumed before the reverse
+  * review. The caller must not refresh/rebind after the user enters a draft.
+  * Receipt is never a new launch or an ordinary ACP prompt. */
+ async replaceTask(draft:NativeTaskReplacementDraft):Promise<NativeTaskReplacementResult>{
+  const s=this.issued,selected=this.selection;demand(this.canReplaceTask&&s&&this.scope&&selected?.kind==='manual'&&selected.replacementWitness&&!this.pending&&validReplacementDraft(draft));
+  const witness=structuredClone(selected.replacementWitness);demand(validReplacementWitness(witness)&&witness.taskId===this.scope.taskId&&witness.revision===this.scope.taskRevision&&witness.role.role===roles[selected.role]);
+  const request=create(NativeTaskReplacementRequestSchema,{scope:this.scope,viewId:s.viewId,expectedRevision:s.revision,sessionEpoch:s.sessionEpoch,activeTurn:s.activeTurn,draft:structuredClone(draft)});
+  this.issued=undefined;this.profileList=undefined;
+  const reply=await this.exchange({case:'nativeTaskReplacement',value:request},undefined,undefined,undefined,undefined,{request,witness});demand(reply.case==='nativeTaskReplacementResult');return reply.value;
+ }
+ private exchange(method:Method,request?:NativeResearchControlRequest,profile?:NativeResearchProfileChoice,graph?:{request:NativeGraphControlRequest;view:NativeGraphView},resident?:{request:NativeResidentControlRequest;view:NativeResidentView;known:NativeResidentReference[]},replacement?:{request:NativeTaskReplacementRequest;witness:ReplacementWitness}):Promise<Reply>{
   demand(!this.closed&&!this.pending&&this.nextId<=BigInt(Number.MAX_SAFE_INTEGER));const id=this.nextId++;
-  return new Promise<Reply>((resolve,reject)=>{this.pending={id,method,resolve,reject,request,profile,graphRequest:graph?.request,graphView:graph?.view,residentRequest:resident?.request,residentView:resident?.view,residentKnown:resident?.known,reviewSeen:false,timer:setTimeout(()=>this.fail(),this.timeout)};try{this.write({direction:{case:'applicationRequest',value:{requestId:id,method}}})}catch{this.fail()}}).then(r=>{if(r.case==='error')throw new RpcProblem('Native research request rejected',r.value.code);return r});
+  return new Promise<Reply>((resolve,reject)=>{this.pending={id,method,resolve,reject,request,profile,graphRequest:graph?.request,graphView:graph?.view,residentRequest:resident?.request,residentView:resident?.view,residentKnown:resident?.known,replacementRequest:replacement?.request,replacementWitness:replacement?.witness,reviewSeen:false,timer:setTimeout(()=>this.fail(),this.timeout)};try{this.write({direction:{case:'applicationRequest',value:{requestId:id,method}}})}catch{this.fail()}}).then(r=>{if(r.case==='error')throw new RpcProblem('Native research request rejected',r.value.code);return r});
  }
  private write(f:MessageInitShape<typeof FrameSchema>){demand(!this.closed&&this.child.stdin.writable);this.child.stdin.write(encode(f),e=>{if(e)this.fail()})}
  private receive(f:Frame){
   const p=this.pending;demand(p&&!this.closed);
   if(f.direction.case==='hostRequest'){
    const h=f.direction.value;
+   if(h.method.case==='reviewNativeTaskReplacement'){
+    demand(this.replacementEnabled&&this.host.confirmReplacement&&h.requestId===this.lastHost+1n&&p.method.case==='nativeTaskReplacement'&&p.replacementRequest&&p.replacementWitness&&!p.reviewSeen);
+    const v=h.method.value;this.lastHost=h.requestId;p.reviewSeen=true;
+    demand(uuid(v.reviewId)&&!this.reviews.has(v.reviewId)&&this.reviews.size<8192);
+    validateReplacementReview(p.replacementRequest,p.replacementWitness,v);this.reviews.add(v.reviewId);
+    p.replacementReview=structuredClone(v);void this.reviewReplacement(p,h.requestId,v);return;
+   }
    if(h.method.case==='reviewNativeResidentAction'){
     demand(this.residentEnabled&&this.host.confirmResident&&h.requestId===this.lastHost+1n&&p.method.case==='nativeResidentControl'&&p.residentRequest&&p.residentView&&p.residentKnown&&!p.reviewSeen);
     const v=h.method.value;this.lastHost=h.requestId;p.reviewSeen=true;
@@ -216,8 +239,13 @@ export class NativeResearchAgentClient implements NativeResearchPort<NativeResea
    demand(start?!!v.launch&&v.launch.profileRevision===req.profile?.expectedProfileRevision&&v.launch.profileName===p.profile?.name&&v.projectedText===undefined&&sameWorkflow(v.workflow,req.workflow)&&(main?safe(v.systemPrompt,32*1024,true)&&!!v.systemPrompt.trim()&&v.sourceAttemptId===undefined&&v.priorManualId===undefined&&v.priorManualRevision===undefined:v.systemPrompt===undefined&&canonicalId(v.sourceAttemptId)&&((v.priorManualId===undefined)===(v.priorManualRevision===undefined))&&(v.priorManualId===undefined||canonicalId(v.priorManualId)&&positive(v.priorManualRevision))):!v.launch&&!v.workflow&&v.systemPrompt===undefined&&v.sourceAttemptId===undefined&&v.priorManualId===undefined&&v.priorManualRevision===undefined&&((req.operation===Operation.SEND||req.operation===Operation.RECLAIM)?safe(v.projectedText,req.operation===Operation.SEND?128*1024:1024,true):v.projectedText===undefined));
    void this.review(p,h.requestId,v);return;
   }
-  demand(f.direction.case==='applicationResponse');const r=f.direction.value;demand(r.requestId===p.id&&r.result.case!==undefined);if(r.result.case==='nativeResidentControlResult'){demand(p.residentRequest&&p.residentReview&&p.reviewSeen&&p.approved===true);validateResidentOutcome(p.residentRequest,p.residentReview,r.result.value);}if(r.result.case==='nativeGraphControlResult'){demand(p.graphRequest&&p.graphReview&&p.reviewSeen&&p.approved===true);validateGraphOutcome(p.graphRequest,p.graphReview,r.result.value);}if(r.result.case==='nativeResearchControlResult')demand(p.request&&p.reviewSeen&&p.approved===true&&r.result.value.applied);
+  demand(f.direction.case==='applicationResponse');const r=f.direction.value;demand(r.requestId===p.id&&r.result.case!==undefined);if(r.result.case==='nativeResidentControlResult'){demand(p.residentRequest&&p.residentReview&&p.reviewSeen&&p.approved===true);validateResidentOutcome(p.residentRequest,p.residentReview,r.result.value);}if(r.result.case==='nativeGraphControlResult'){demand(p.graphRequest&&p.graphReview&&p.reviewSeen&&p.approved===true);validateGraphOutcome(p.graphRequest,p.graphReview,r.result.value);}if(r.result.case==='nativeTaskReplacementResult'){demand(p.replacementRequest&&p.replacementReview&&p.reviewSeen&&p.approved===true);validateReplacementResult(p.replacementReview,r.result.value);}if(r.result.case==='nativeResearchControlResult')demand(p.request&&p.reviewSeen&&p.approved===true&&r.result.value.applied);
   this.pending=undefined;clearTimeout(p.timer);p.resolve(r.result);
+ }
+ private async reviewReplacement(p:Pending,id:bigint,v:ReviewNativeTaskReplacement){
+  let approved=false;try{approved=await this.host.confirmReplacement?.(Object.freeze(structuredClone(v)))===true}catch{}
+  if(this.closed||this.pending!==p)return;p.approved=approved;
+  try{this.write({direction:{case:'hostResponse',value:{requestId:id,result:{case:'nativeTaskReplacementDecision',value:{reviewId:v.reviewId,requestSha256:v.requestSha256,reviewSha256:v.reviewSha256,approved}}}}})}catch{this.fail()}
  }
  private async reviewResident(p:Pending,id:bigint,v:ReviewNativeResidentAction){
   let approved=false;try{approved=!!(p.residentView&&await this.host.confirmResident?.(Object.freeze(structuredClone(v)),Object.freeze(structuredClone(p.residentView))))}catch{}

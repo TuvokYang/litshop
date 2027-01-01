@@ -2,10 +2,10 @@
 // endpoint attempt/session epoch, hash, UUID labels or authority is rendered.
 import {createHash} from 'node:crypto';
 import {toBinary} from '@bufbuild/protobuf';
-import {ResearchHandoffEndpointSchema,ResearchHandoffRouteSchema,ResearchArchiveAvailability,ResearchHandoffEndpointKind,ResearchHandoffDirection,ResearchHandoffState,ResearchTaskStatus,type ResearchHandoffRow,type ResearchHandoffEndpoint,type ResearchProgressHeader,type ResearchProgressCursor} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ResearchHandoffEndpointSchema,ResearchHandoffOwnerReplacementSchema,ResearchHandoffRouteSchema,ResearchHandoffKind,ResearchArchiveAvailability,ResearchHandoffEndpointKind,ResearchHandoffDirection,ResearchHandoffState,ResearchTaskStatus,type ResearchHandoffRow,type ResearchHandoffEndpoint,type ResearchProgressHeader,type ResearchProgressCursor} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {taskDisplayTitle,type ProgressTaskRow} from '../../../ui/webview/src/contracts';
 import type {CoordinatorSnapshot} from '../../../ui/webview/src/coordinator-presentation';
-import {decodeHandoffHistory,decodeHandoffDetail,decodeHandoffRoute,type HandoffHistory,type HandoffQuery,type HandoffRow,type HandoffEndpoint,type HandoffDetailQuery,type HandoffDetail} from '../../../ui/webview/src/handoff-presentation';
+import {decodeHandoffHistory,decodeHandoffDetail,decodeHandoffRoute,type HandoffHistory,type HandoffQuery,type HandoffRow,type HandoffOwnerReplacement,type HandoffEndpoint,type HandoffDetailQuery,type HandoffDetail} from '../../../ui/webview/src/handoff-presentation';
 import type {ApplicationClient} from './rpc';
 type Reader=Pick<ApplicationClient,'canReadHandoffHistory'|'readHandoffHistory'>&Partial<Pick<ApplicationClient,'canReadTaskHistory'|'readTaskHistory'|'readResearchProgress'>>;
 const kinds=['','evidence','experiment_plan','result','verification','review_request','review_feedback','phase_report'] as const;
@@ -16,8 +16,19 @@ const verificationOutcomes=['','supported','not_supported','inconclusive'] as co
 const number=(v:bigint)=>{const n=Number(v);if(!Number.isSafeInteger(n)||n<0)throw Error('Handoff time unavailable');return n};
 /** Raw attempt/session identities stay in the native host. The digest binds
  * lazy details to both immutable endpoints without exposing their epochs. */
-const witness=(row:ResearchHandoffRow)=>{if(!row.source||!row.target)throw Error('Missing handoff endpoint');const a=toBinary(ResearchHandoffEndpointSchema,row.source),b=toBinary(ResearchHandoffEndpointSchema,row.target);return createHash('sha256').update(String(a.length)+':').update(a).update(String(b.length)+':').update(b).update(JSON.stringify([row.receiveAttemptId??null,row.receiveSessionEpoch??null,row.admittedTurn?.toString()??null])).update(row.route?toBinary(ResearchHandoffRouteSchema,row.route):new Uint8Array()).digest('hex')};
+const witness=(row:ResearchHandoffRow)=>{if(!row.source||!row.target)throw Error('Missing handoff endpoint');const a=toBinary(ResearchHandoffEndpointSchema,row.source),b=toBinary(ResearchHandoffEndpointSchema,row.target);return createHash('sha256').update(String(a.length)+':').update(a).update(String(b.length)+':').update(b).update(JSON.stringify([row.receiveAttemptId??null,row.receiveSessionEpoch??null,row.admittedTurn?.toString()??null])).update(row.route?toBinary(ResearchHandoffRouteSchema,row.route):new Uint8Array()).update(row.ownerReplacement?toBinary(ResearchHandoffOwnerReplacementSchema,row.ownerReplacement):new Uint8Array()).digest('hex')};
 export function projectSignalRoute(row:ResearchHandoffRow){const r=row.route;if(!r)return;const result=decodeHandoffRoute({outputPort:r.outputPort,inputSlot:r.inputSlot,graphRevision:r.graphRevision.toString(),schemaKind:r.schemaKind,schemaVersion:r.schemaVersion,sourceTurn:r.sourceTurn.toString(),protocol:r.originProtocol===1?'native':r.originProtocol===2?'xml':undefined});if(!result)throw Error('Invalid frozen route projection');return result}
+/** Canonical replayed replacement origin is a marker, not a new Agent
+ * message or a graph signal. It is bound to both exact immutable endpoints. */
+export function projectOwnerReplacement(row:ResearchHandoffRow):HandoffOwnerReplacement|undefined{
+ const r=row.ownerReplacement;if(!r)return;
+ const statuses:Partial<Record<ResearchTaskStatus,HandoffOwnerReplacement['archivedSourceStatus']>>={
+  [ResearchTaskStatus.SUCCEEDED]:'completed',[ResearchTaskStatus.FAILED]:'failed',[ResearchTaskStatus.CANCELLED]:'cancelled',[ResearchTaskStatus.INTERRUPTED]:'interrupted'
+ };
+ const status=statuses[r.archivedSourceStatus];
+ if(!r.ownerReviewed||!status||row.route||row.kind!==ResearchHandoffKind.PHASE_REPORT||row.source?.kind!==ResearchHandoffEndpointKind.TASK||row.target?.kind!==ResearchHandoffEndpointKind.TASK||!row.source.attemptId||row.target.attemptId!==undefined||row.source.revision>=row.sequence||row.target.revision!==row.sequence)throw Error('Invalid replayed replacement handoff origin');
+ return {ownerReviewed:true,archivedSourceStatus:status};
+}
 /** The journal's pending destination only acquires a physical identity through
  * its own recorded API claim. A task's current/latest run is never a fallback. */
 const received=(row:ResearchHandoffRow,e:ResearchHandoffEndpoint)=>e===row.target&&e.kind===ResearchHandoffEndpointKind.TASK&&[ResearchHandoffState.API_CLAIMED,ResearchHandoffState.API_ADMITTED,ResearchHandoffState.API_UNCERTAIN].includes(row.state)&&!!row.receiveAttemptId&&!!row.receiveSessionEpoch;
@@ -60,7 +71,7 @@ export function handoffRow(row:ResearchHandoffRow,tasks:readonly ProgressTaskRow
   return {kind:'coordinator',id:e.participantId,role:'coordinator',location:exact?'exact':same?'historical':'unavailable',...(same?{title:exact?(main.title??main.name):main.name}:{})};
  };
  if(!row.source||!row.target||!kinds[row.kind]||!states[row.state])throw Error('Handoff row missing');
- return {eventId:row.eventId,sequence:row.sequence.toString(),generation:row.projectGeneration.toString(),revision:row.revision.toString(),endpointWitness:witness(row),...(row.route?{route:projectSignalRoute(row)}:{}),source:endpoint(row.source),target:endpoint(row.target),direction:row.direction===ResearchHandoffDirection.INCOMING?'incoming':'outgoing',kind:kinds[row.kind] as HandoffRow['kind'],state:states[row.state] as HandoffRow['state'],summary:row.summary,createdMs:number(row.createdMs),updatedMs:number(row.updatedMs),attempts:row.attempts,referenceCount:row.referenceCount,artifactCount:row.artifactCount,todoCount:row.todoCount};
+ return {eventId:row.eventId,sequence:row.sequence.toString(),generation:row.projectGeneration.toString(),revision:row.revision.toString(),endpointWitness:witness(row),...(row.route?{route:projectSignalRoute(row)}:{}),...(row.ownerReplacement?{ownerReplacement:projectOwnerReplacement(row)}:{}),source:endpoint(row.source),target:endpoint(row.target),direction:row.direction===ResearchHandoffDirection.INCOMING?'incoming':'outgoing',kind:kinds[row.kind] as HandoffRow['kind'],state:states[row.state] as HandoffRow['state'],summary:row.summary,createdMs:number(row.createdMs),updatedMs:number(row.updatedMs),attempts:row.attempts,referenceCount:row.referenceCount,artifactCount:row.artifactCount,todoCount:row.todoCount};
 }
 export async function readHandoffSnapshot(client:Reader,header:ResearchProgressHeader,q:HandoffQuery,tasks:readonly ProgressTaskRow[],coordinator?:CoordinatorSnapshot):Promise<HandoffHistory>{
  const scope=header.scope;if(!scope||!client.canReadHandoffHistory||scope.projectId!==q.projectId||scope.projectGeneration.toString()!==q.generation||scope.scheduleRevision?.toString()!==String(q.viewRevision))throw Error('Handoff view changed');

@@ -39,3 +39,15 @@ test('routed signal card preserves only precise port, schema, graph revision and
  assert.equal(decodeHandoffHistory({...outgoing,rows:[{...row,route:{...route,sourceSessionEpoch:source.id}}]}),undefined);
  assert.equal(decodeHandoffHistory({...outgoing,rows:[{...row,route:{...route,schemaKind:2}}]}),undefined);
 });
+
+test('owner-reviewed archived handoff provenance is exact on both sides and cannot be a graph signal',()=>{
+ const provenance={ownerReviewed:true,archivedSourceStatus:'cancelled'};
+ const historical={...row,kind:'phase_report',ownerReplacement:provenance,source:{...source,location:'historical',role:undefined}};
+ const a=decodeHandoffHistory({...outgoing,rows:[historical]});
+ const b=decodeHandoffHistory({...incoming,rows:[{...historical,direction:'incoming'}]});
+ assert(a&&b);assert.deepEqual(a.rows[0].ownerReplacement,b.rows[0].ownerReplacement);
+ for(const bad of [{...provenance,ownerReviewed:false},{...provenance,archivedSourceStatus:'invalidated'},{...provenance,archivedSourceStatus:'running'},{...provenance,actorId:source.id}])assert.equal(decodeHandoffHistory({...outgoing,rows:[{...historical,ownerReplacement:bad}]}),undefined);
+ assert.equal(decodeHandoffHistory({...outgoing,rows:[{...historical,kind:'result'}]}),undefined);
+ assert.equal(decodeHandoffHistory({...outgoing,rows:[{...historical,route:{outputPort:'result',inputSlot:'input',graphRevision:'3',schemaKind:2,schemaVersion:1,sourceTurn:'8',protocol:'native'}}]}),undefined);
+ assert.equal(decodeHandoffHistory({...outgoing,rows:[{...historical,ownerReplacement:undefined}]}).rows[0].ownerReplacement,undefined);
+});

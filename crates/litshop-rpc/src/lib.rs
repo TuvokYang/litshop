@@ -24,6 +24,7 @@ mod native_research_owner;
 mod native_graph_control;
 mod native_resident_verification;
 mod native_resident_original;
+mod native_task_replacement;
 #[doc(hidden)] pub use independent_agent_runtime::serve_independent_agent_fixture;
 mod roots;
 mod server;
@@ -73,6 +74,8 @@ pub trait HostBridge: Send + 'static {
     fn review_native_graph_action(&mut self,_review:&ReviewNativeGraphAction)->bool{false}
     /// Explicit owner consent for resident launch, source disclosure and claim; default deny.
     fn review_native_resident_action(&mut self,_review:&ReviewNativeResidentAction)->bool{false}
+    /// Native owner-only archive/new-task review. Default deny.
+    fn review_native_task_replacement(&mut self,_review:&ReviewNativeTaskReplacement)->bool{false}
 }
 pub struct NoHost;
 impl HostBridge for NoHost {

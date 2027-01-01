@@ -195,7 +195,10 @@ class Workbench implements vscode.Disposable {
     this.sharedResearch=new SharedResearchViewProvider(context.extensionUri,()=>this.client);
     this.nativeAgentSettings=new NativeAgentSettingsPanel(context.extensionUri);
     this.nativeIndependent=new NativeIndependentPanel(context.extensionUri);
-    this.nativeResearch=new NativeResearchPanel(context.extensionUri);
+    this.nativeResearch=new NativeResearchPanel(context.extensionUri,async(project,receipt)=>{
+      if(!await this.sharedResearch.openArchivedReplacement(project,receipt))return false;
+      await vscode.commands.executeCommand(SharedResearchViewProvider.viewId+'.focus');return true;
+    });
     const sharedView=vscode.window.registerWebviewViewProvider(SharedResearchViewProvider.viewId,this.sharedResearch,{webviewOptions:{retainContextWhenHidden:false}});
     this.libraryInspector=new SharedLibraryInspectorProvider(context.extensionUri,()=>this.client,()=>this.mayReviewMetadata(),(command,revision)=>this.inspectFieldReview(command,revision));
     const inspector=vscode.window.registerWebviewViewProvider(SharedLibraryInspectorProvider.viewId,this.libraryInspector,{webviewOptions:{retainContextWhenHidden:false}});

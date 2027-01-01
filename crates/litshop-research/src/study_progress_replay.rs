@@ -184,10 +184,14 @@ impl StudyScheduleBinding {
             params![row.sequence,MAX_EVENT as u64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         ensure!(time==row.created_ms&&body.len()<=MAX_EVENT&&digest==hash(row.sequence,time,&previous,&body),"Handoff journal row changed");
         let action:Action=serde_json::from_str(&body)?;
-        let Action::Handoff{operation:handoff::HandoffEvent::Enqueue{id,project_id,project_generation,submission,route}}=action else{
-            anyhow::bail!("Verified handoff source event unavailable")
+        let submission=match action{
+            Action::Handoff{operation:handoff::HandoffEvent::Enqueue{id,project_id,project_generation,submission,route}}=>{
+                ensure!(row.owner_replacement.is_none()&&id==row.event_id&&project_id==row.project_id&&project_generation==row.project_generation&&row.matches_payload(&submission,&route)?,"Handoff source differs from captured record");
+                submission
+            },
+            Action::TaskReplacement{operation}=>operation.into_verified_handoff(row)?,
+            _=>anyhow::bail!("Verified handoff source event unavailable"),
         };
-        ensure!(id==row.event_id&&project_id==row.project_id&&project_generation==row.project_generation&&row.matches_payload(&submission,&route)?,"Handoff source differs from captured record");
         tx.commit()?;self.current()?;Ok(submission)
     }
     /// Lightweight publication fence against a newer committed journal head.

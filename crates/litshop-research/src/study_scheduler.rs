@@ -38,6 +38,8 @@ pub use claim_settlement::{ClaimSettlementItem,QuiescentClaimSettlementReview};
 pub use result_completion::ResidentResultWitness;
 pub(crate) use result_completion::{read_result_completion,ResultCompletion};
 #[path="study_handoff.rs"] mod handoff;
+#[path="study_task_replacement.rs"] pub(crate) mod task_replacement;
+pub use task_replacement::{TaskReplacementDraft,TaskReplacementReceipt,ReplacementHandoffOrigin,TaskReplacementPreview,ReplacementTaskView,ReplacementTodoView};
 pub use handoff::*;
 #[path="study_prompt_graph_controls.rs"] mod graph_controls;
 pub use graph_controls::*;
@@ -461,6 +463,7 @@ enum Action {
     ClaimAssessment { operation: claim_journal::ClaimEvent },
     Coordinator { operation: coordinator::CoordinatorEvent },
     Handoff { operation: handoff::HandoffEvent },
+    TaskReplacement{operation:task_replacement::TaskReplacementEvent},
     PromptGraphPin{id:String,expected:u64,pin:SavedTaskGraphPin},
     GraphProposal{operation:graph_controls::GraphProposalEvent},
     Create {
@@ -562,6 +565,7 @@ impl Action {
             Self::Coordinator { .. } => (None, "coordinator"),
             Self::ClaimAssessment {..}=>(None,"claim_assessment"),
             Self::Handoff { .. } => (None, "handoff"),
+            Self::TaskReplacement{operation}=>(Some(operation.old()),"task_replacement"),
             Self::PromptGraphPin{id,..}=>(Some(id),"prompt_graph_pin"),
             Self::GraphProposal{..}=>(None,"graph_proposal"),
             Self::Create { .. } => (None, "create"),
@@ -632,6 +636,7 @@ struct Projection {
     /// the same dedicated-task restrictions as new reservations.
     typed_resident_task:Option<String>,
     handoffs: handoff::HandoffProjection,
+    replacements:task_replacement::TaskReplacementProjection,
     claims:BTreeMap<String,crate::claim_assessment::ClaimAssessmentRecord>,
     graph_proposals:BTreeMap<String,GraphProposalRecord>,
     graph_control_scope:Option<GraphControlScopeRecord>,
@@ -874,6 +879,7 @@ impl Projection {
         match action{
             Action::Coordinator { operation } => { self.observe_coordinator(operation,time); return; },
             Action::Handoff { operation } => { self.observe_handoff(operation,time); return; },
+            Action::TaskReplacement{operation}=>{self.observe_task_replacement(operation,time);return;},
             Action::PromptGraphPin{..}|Action::SummaryDispatch{..}=>return, // configuration/derived work, not task execution time
             Action::GraphProposal{operation}=>{self.observe_graph_proposal(operation,time);return;}
             Action::OwnerTaskInput{message_id,..}=>{
@@ -955,6 +961,7 @@ impl Projection {
         match action {
             Action::Coordinator { operation } => self.apply_coordinator(seq, operation, current)?,
             Action::Handoff { operation } => self.apply_handoff(seq, operation,current)?,
+            Action::TaskReplacement{operation}=>self.apply_task_replacement(seq,operation)?,
             Action::ClaimAssessment {operation}=>self.apply_claim(seq,operation)?,
             Action::PromptGraphPin{id,expected,pin}=>{ensure!(!self.resident_task(id,current),"Dedicated resident cannot have a prompt graph pin");self.apply_graph_pin(seq,id,*expected,pin)?;},
             Action::GraphProposal{operation}=>self.apply_graph_proposal(seq,operation,current)?,
@@ -1022,6 +1029,7 @@ impl Projection {
             }
             Action::Edit { id, expected, spec } => {
                 ensure!(!self.resident_task(id,current),"Dedicated resident cannot be repurposed through ordinary task editing");
+                ensure!(self.replacement_target_unedited(id,*expected),"Replacement has an exact pending owner handoff; edit would strand it");
                 ensure!(
                     self.current(id, *expected)?.task.status == TaskStatus::Pending,
                     "Only pending research tasks can be edited; retry or create a new task"
@@ -1037,6 +1045,7 @@ impl Projection {
             }
             Action::OwnerPrompt{id,expected,prompt}=>{
                 ensure!(!self.resident_task(id,current),"Dedicated resident prompt requires its owner launch review");
+                ensure!(self.replacement_target_unedited(id,*expected),"Replacement has an exact pending owner handoff; edit would strand it");
                 let task=&self.current(id,*expected)?.task;
                 ensure!(task.status==TaskStatus::Pending&&task.active_run.is_none(),"Only an exact pending task can accept a saved owner prompt");
                 bounded(prompt,MAX_TEXT,false,"owner task prompt")?;
@@ -1062,6 +1071,7 @@ impl Projection {
             }
             Action::Assign { id, expected, agent } => {
                 ensure!(!self.resident_task(id,current),"Dedicated resident cannot be reassigned through ordinary task editing");
+                ensure!(self.replacement_target_unedited(id,*expected),"Replacement has an exact pending owner handoff; edit would strand it");
                 agent.validate()?;
                 let task = &self.current(id, *expected)?.task;
                 ensure!(task.status == TaskStatus::Pending, "Only a pending task can be assigned");

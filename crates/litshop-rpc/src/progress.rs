@@ -84,7 +84,7 @@ fn header(p:domain::ProgressHeader)->WireResult<ResearchProgressHeader>{
             task_rules:g.task_rules,role_template:g.role_template,max_pins:g.max_pins.map(u32::from),
             child_roles:g.child_roles.into_iter().map(role).collect(),pending_proposals:g.pending_proposals.into_iter().map(|p|ResearchGraphProposalSummary{sequence:p.sequence,source_turn:p.source_turn,base_revision:p.base_revision,edit_count:p.edit_count as u32,pin_count:p.pin_count as u32}).collect()})})
 }
-fn task_status(p:TaskStatus)->i32{
+pub(crate) fn task_status(p:TaskStatus)->i32{
     (match p{
         TaskStatus::Pending=>ResearchTaskStatus::Pending,TaskStatus::Claimed=>ResearchTaskStatus::Claimed,
         TaskStatus::Running=>ResearchTaskStatus::Running,TaskStatus::Succeeded=>ResearchTaskStatus::Succeeded,
@@ -92,7 +92,7 @@ fn task_status(p:TaskStatus)->i32{
         TaskStatus::Interrupted=>ResearchTaskStatus::Interrupted,TaskStatus::Invalidated=>ResearchTaskStatus::Invalidated,
     }) as i32
 }
-fn todo_status(p:TodoStatus)->i32{
+pub(crate) fn todo_status(p:TodoStatus)->i32{
     (match p{
         TodoStatus::Pending=>ResearchTodoStatus::Pending,TodoStatus::Running=>ResearchTodoStatus::Running,
         TodoStatus::Done=>ResearchTodoStatus::Done,TodoStatus::Invalidated=>ResearchTodoStatus::Invalidated,
@@ -274,7 +274,7 @@ fn progress_event(row:litshop_research::study_scheduler::ProgressEvent)->Researc
         task_id:row.task_id,attempt_id:row.attempt_id,parent_task_id:row.parent_task_id,parent_attempt_id:row.parent_attempt_id,
         todo_id:row.todo_id,task_status:row.task_status.map(task_status),todo_status:row.todo_status.map(todo_status),coordinator_conversation_id:row.coordinator_conversation_id,child_task_id:row.child_task_id,coordinator_owner:row.coordinator_owner}
 }
-fn coordinator_role(r:&litshop_research::study_scheduler::AttemptRoleReceipt)->ResearchRoleReceipt{
+pub(crate) fn coordinator_role(r:&litshop_research::study_scheduler::AttemptRoleReceipt)->ResearchRoleReceipt{
     ResearchRoleReceipt{project_id:r.project_id.clone(),project_generation:r.project_generation,binding_id:r.binding_id.clone(),
         binding_revision:r.binding_revision,role:role(r.role),name:r.name.clone()}
 }
@@ -291,7 +291,7 @@ fn handoff_endpoint(value:litshop_research::study_scheduler::HandoffEndpoint)->R
         E::Coordinator{conversation_id,revision,session_epoch}=>ResearchHandoffEndpoint{kind:K::Coordinator as i32,participant_id:conversation_id,revision,attempt_id:None,session_epoch:Some(session_epoch)},
     }
 }
-fn handoff_detail(value:litshop_research::study_scheduler::HandoffSubmission)->ResearchHandoffDetail{
+pub(crate) fn handoff_detail(value:litshop_research::study_scheduler::HandoffSubmission)->ResearchHandoffDetail{
     use litshop_research::{study_scheduler::{EvidenceLocator as L,VerificationCategory as C,VerificationFindingOutcome as O},study_project::ReferenceStatus as S};
     use ResearchHandoffReferenceStatus as W;
     ResearchHandoffDetail{
@@ -331,7 +331,7 @@ fn handoff_row(value:domain::ResearchHandoffRow)->ResearchHandoffRow{
         kind:kind as i32,summary:r.summary,state:state as i32,created_ms:r.created_ms,updated_ms:r.updated_ms,attempts:u32::from(r.attempts),
         reference_count:r.reference_count,artifact_count:r.artifact_count,todo_count:r.todo_count,
         receive_attempt_id:recipient.as_ref().map(|a|a.attempt_id.clone()),receive_session_epoch:recipient.map(|a|a.session_epoch),admitted_turn:turn,
-        detail:value.payload.map(handoff_detail),route:r.route.map(|r|{
+        detail:value.payload.map(handoff_detail),owner_replacement:r.owner_replacement.map(|v|ResearchHandoffOwnerReplacement{owner_reviewed:v.owner_reviewed,archived_source_status:task_status(v.archived_source_status)}),route:r.route.map(|r|{
             use litshop_research::{prompt_framework::SignalKind as K,study_scheduler::SignalProtocol as P};
             ResearchHandoffRoute{output_port:r.route.output_port,input_slot:r.route.input_slot,graph_revision:r.route.graph_revision,
                 schema_kind:match r.route.schema.kind{K::ExperimentPlan=>ResearchSignalKind::ExperimentPlan,K::Result=>ResearchSignalKind::Result,
