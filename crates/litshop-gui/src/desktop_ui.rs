@@ -1159,7 +1159,7 @@ impl Workbench {
             });
         }).absolute().top_0().left_0().size_full()
     }
-    fn render_library_sections(&self,compact:bool,width:f32,cx:&mut Context<Self>)->Div{
+    fn render_library_sections(&self,compact:bool,width:f32,cx:&mut Context<Self>)->gpui::Stateful<Div>{
         let open=self.library_section_open(compact);
         let layout=sections::Layout::new(compact,open,self.desktop.library_sections.weights(compact),0.);
         // Flex basis is the exact header plus minimum usable body; grow

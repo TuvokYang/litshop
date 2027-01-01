@@ -1073,6 +1073,7 @@ impl Workbench {
                         }
                         if outcome.clear_record_review { self.records.clear(); }
                         if let Some(completion)=outcome.reader_markup.take(){self.finish_reader_markup(completion,cx);}
+                        if let Some(completion)=outcome.reader_annotation_clear.take(){self.finish_reader_annotation_clear(completion,cx);}
                         if let Some(serial)=outcome.clear_annotation_note_selection {if let Some(r)=self.reader.as_mut().filter(|r|r.open_serial==serial){r.sidebar_ann_selected.clear();}}
                         if outcome.clear_annotation_review {
                             self.annotation_review = None;

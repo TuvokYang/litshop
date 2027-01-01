@@ -1,4 +1,32 @@
 {
+  "reader.annotation.clear-saved": {
+    "compact": "Clear annotations",
+    "full": "Clear saved annotations for this PDF version"
+  },
+  "reader.annotation.clear-busy": {
+    "compact": "Annotation operation busy",
+    "full": "Finish the annotation draft or current annotation operation before clearing."
+  },
+  "reader.annotation.clear-changed": {
+    "compact": "PDF changed",
+    "full": "The PDF source or annotation review changed. Reopen and review again."
+  },
+  "reader.annotation.clear-empty": {
+    "compact": "No saved annotations",
+    "full": "This PDF version has no saved annotations."
+  },
+  "reader.annotation.clear-review": {
+    "compact": "Review clear",
+    "full": "Remove all {count} saved annotations for {source}, including those hidden by filters? This preserves the original PDF, embedded PDF annotations, other attachments and versions, and historical records."
+  },
+  "reader.annotation.clear-result": {
+    "compact": "Annotations cleared",
+    "full": "Removed {count} saved annotations from the current PDF version."
+  },
+  "reader.annotation.clear-index-warning": {
+    "compact": "Index pending",
+    "full": "Saved annotations were cleared. The derived search index needs rebuilding. Reopen the library before another annotation edit."
+  },
   "library.collection.add": {
     "compact": "Add collection",
     "full": "Add collection"
@@ -4401,8 +4429,8 @@
     "full": "Save selection snapshot as structured note"
   },
   "reader-clear": {
-    "compact": "Clear",
-    "full": "Clear selection or draft"
+    "compact": "Clear draft",
+    "full": "Clear temporary selection or draft without removing saved annotations"
   },
   "reader-close": {
     "compact": "Back",
@@ -4837,8 +4865,8 @@
     "full": "Next page with matching annotations"
   },
   "reader-ann-clear": {
-    "compact": "Clear",
-    "full": "Clear annotation search"
+    "compact": "Clear search",
+    "full": "Clear annotation search without removing saved annotations"
   },
   "reader-ann-page-only": {
     "compact": "Page",
@@ -10777,8 +10805,8 @@
     "full": "Selected annotation count"
   },
   "reader.annotation-note.clear": {
-    "compact": "Clear",
-    "full": "Clear selected annotations"
+    "compact": "Deselect",
+    "full": "Deselect annotation multiselection without removing saved annotations"
   },
   "reader.annotation-note.select": {
     "compact": "Select",

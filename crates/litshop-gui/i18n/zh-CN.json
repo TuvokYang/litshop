@@ -1,4 +1,32 @@
 {
+  "reader.annotation.clear-saved": {
+    "compact": "清空批注",
+    "full": "清空当前 PDF 版本的已保存批注"
+  },
+  "reader.annotation.clear-busy": {
+    "compact": "批注操作尚未完成",
+    "full": "请先保存或清除当前批注草稿，并等待批注操作结束。"
+  },
+  "reader.annotation.clear-changed": {
+    "compact": "PDF 来源已变化",
+    "full": "PDF 来源或批注审阅已变化，请重新打开并审阅。"
+  },
+  "reader.annotation.clear-empty": {
+    "compact": "没有已保存批注",
+    "full": "当前 PDF 版本没有已保存批注。"
+  },
+  "reader.annotation.clear-review": {
+    "compact": "确认清空",
+    "full": "清空 {source} 当前版本的全部 {count} 条已保存批注（包括筛选隐藏的批注）？原 PDF 文件、PDF 内嵌批注、其它附件和版本及历史记录均保留。"
+  },
+  "reader.annotation.clear-result": {
+    "compact": "批注已清空",
+    "full": "已从当前 PDF 版本移除 {count} 条已保存批注。"
+  },
+  "reader.annotation.clear-index-warning": {
+    "compact": "索引待重建",
+    "full": "已保存批注已清空，派生检索索引待重建。下次修改批注前请重新打开文献库。"
+  },
   "library.collection.add": {
     "compact": "添加分类",
     "full": "添加分类"
@@ -4401,8 +4429,8 @@
     "full": "将选区截图保存为新结构化笔记"
   },
   "reader-clear": {
-    "compact": "清空",
-    "full": "清空选区或草稿"
+    "compact": "清除草稿",
+    "full": "清除临时选区或草稿（不删除已保存批注）"
   },
   "reader-close": {
     "compact": "返回",
@@ -4837,8 +4865,8 @@
     "full": "下一处匹配批注所在页"
   },
   "reader-ann-clear": {
-    "compact": "清空",
-    "full": "清空批注搜索"
+    "compact": "清除搜索",
+    "full": "清除批注搜索（不删除已保存批注）"
   },
   "reader-ann-page-only": {
     "compact": "本页",
@@ -10777,8 +10805,8 @@
     "full": "选中的批注数量"
   },
   "reader.annotation-note.clear": {
-    "compact": "清空",
-    "full": "清空批注选择"
+    "compact": "取消选择",
+    "full": "取消批注多选（不删除已保存批注）"
   },
   "reader.annotation-note.select": {
     "compact": "选择",

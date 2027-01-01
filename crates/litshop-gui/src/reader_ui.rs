@@ -53,6 +53,10 @@ pub(super) struct MarkupCompletion {
     ticket: MarkupTicket,
     result: Result<litshop_core::ReaderMarkupReceipt>,
 }
+pub(super) struct AnnotationClearCompletion{
+    source:reader::Source,serial:u64,
+    result:Result<litshop_core::ReaderAnnotationClearReceipt>,
+}
 impl Workbench {
     pub(super) fn open_pdf(
         &mut self,
@@ -816,6 +820,69 @@ impl Workbench {
         }
         cx.notify();
     }
+    /// Review all saved sidecars for this exact displayed PDF, deliberately
+    /// independent of the current search, page filter and temporary selection.
+    fn review_clear_reader_annotations(&mut self,serial:u64,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.pdf_reader_in_center()&&self.job.is_none()&&!self.records.active()&&!self.ocr_editing
+            &&self.reader_comment_input.read(cx).value().trim().is_empty(),crate::i18n::text("reader.annotation.clear-busy"));
+        let r=self.reader.as_ref().filter(|r|r.open_serial==serial&&!r.markup_pending&&!r.markup_reopen_required&&!r.region_loading)
+            .context(crate::i18n::text("reader.annotation.clear-busy"))?;
+        let source=r.source.clone();
+        anyhow::ensure!(self.selected.as_deref()==Some(source.unit_id.as_str()),crate::i18n::text("reader.annotation.clear-changed"));
+        // Read the current authoritative manifest, not a float-roundtripped
+        // paint snapshot. The exact set and revision travel to the sole writer.
+        let item=self.lib()?.load(&source.unit_id)?;
+        anyhow::ensure!(reader::current_annotation_source(&source,&item),crate::i18n::text("reader.annotation.clear-changed"));
+        let reviewed_annotations=item.annotations.iter().filter(|a|reader::annotation_matches_source(&source,&item.id,a)).cloned().collect::<Vec<_>>();
+        if reviewed_annotations.is_empty(){self.report(Ok(()),crate::i18n::text("reader.annotation.clear-empty"));return Ok(());}
+        let count=reviewed_annotations.len();
+        let request=litshop_core::ReaderAnnotationClearRequest{unit_id:source.unit_id.clone(),revision:item.revision,
+            attachment_id:source.attachment_id.clone(),attachment_version:source.attachment_version,delta_id:source.delta_id.clone(),
+            source_path:source.path.clone(),source_sha256:source.sha256.clone(),source_bytes:source.bytes,reviewed_annotations};
+        let label=display_untrusted(&source.display_name,160);
+        if MessageDialog::new().set_title(crate::i18n::text("reader.annotation.clear-saved"))
+            .set_description(crate::i18n::format_text("reader.annotation.clear-review",&[("count",count.to_string()),("source",label)]))
+            .set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(());}
+        anyhow::ensure!(self.pdf_reader_in_center()&&self.job.is_none()&&self.selected.as_deref()==Some(source.unit_id.as_str())
+            &&self.reader.as_ref().is_some_and(|r|r.open_serial==serial&&r.source_matches(&source)&&!r.markup_pending&&!r.region_loading)
+            &&self.reader_comment_input.read(cx).value().trim().is_empty(),crate::i18n::text("reader.annotation.clear-changed"));
+        self.start_job(crate::i18n::text("reader.annotation.clear-saved"),false,move|lib,_|{
+            let result=lib.clear_verified_reader_annotations(&request);
+            let changed=result.as_ref().is_ok_and(|receipt|!receipt.removed_ids.is_empty());
+            Ok(jobs::Outcome{skip_refresh:true,index_changed:changed,
+                reader_annotation_clear:Some(AnnotationClearCompletion{source,serial,result}),..Default::default()})
+        },cx)?;
+        if let Some(r)=self.reader.as_mut(){r.markup_pending=true;}
+        cx.notify();Ok(())
+    }
+    pub(super) fn finish_reader_annotation_clear(&mut self,completion:AnnotationClearCompletion,cx:&mut Context<Self>){
+        let AnnotationClearCompletion{source,serial,result}=completion;
+        match result{
+            Ok(receipt)=>{
+                let warning=receipt.projection_warning.is_some();
+                let count=receipt.removed_ids.len();
+                if count>0{self.plaintext_index.invalidate();}
+                if let Some(r)=self.reader.as_mut().filter(|r|r.open_serial==serial&&r.source_matches(&source)){
+                    r.markup_pending=false;r.markup_reopen_required=warning;
+                    r.retire_cleared_annotations(&receipt.removed_ids);
+                }
+                if self.selected.as_deref()==Some(source.unit_id.as_str())
+                    &&self.item.as_ref().is_none_or(|m|m.id!=receipt.manifest.id||m.revision<=receipt.manifest.revision){
+                    self.item=Some(receipt.manifest);
+                }
+                self.report(Ok(()),crate::i18n::format_text("reader.annotation.clear-result",&[("count",count.to_string())]));
+                if warning{self.notifications.warn_from(crate::notify::Source::Index,
+                    crate::i18n::text("reader.annotation.clear-index-warning"),std::time::Instant::now());}
+            }
+            Err(error)=>{
+                if let Some(r)=self.reader.as_mut().filter(|r|r.open_serial==serial&&r.source_matches(&source)){
+                    r.markup_pending=false;r.markup_reopen_required=true;
+                }
+                self.report(Err(error.context(crate::i18n::text("reader.annotation.reopen-required"))),"");
+            }
+        }
+        cx.notify();
+    }
     fn note_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let r = self.reader.as_ref().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
         if r.selected_text.trim().is_empty() {
@@ -1131,9 +1198,9 @@ impl Workbench {
         }
         Ok(())
     }
-    pub(super) fn render_reader_sidebar(&self,width:f32,cx:&mut Context<Self>)->Div{
+    pub(super) fn render_reader_sidebar(&self,width:f32,cx:&mut Context<Self>)->gpui::Stateful<Div>{
         use crate::design_system as ds;
-        let Some(r)=self.reader.as_ref()else{return div();};
+        let Some(r)=self.reader.as_ref()else{return div().id("pdf-page-navigation-empty");};
         let mut panel=div().id("pdf-page-navigation").w(px(width)).h_full().min_w_0().min_h_0().flex_shrink_0().overflow_hidden().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
             .child(div().flex().items_center().gap_1().h(px(40.)).px_1()
                 .child(ds::action("pdf-thumbs","grid",crate::i18n::action("pdf-thumbs"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Thumbnails{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Thumbnails,cx))))
@@ -1148,15 +1215,21 @@ impl Workbench {
             let page=r.sidebar_ann_page_only.then_some(r.visible_page);
             let annotations=self.item.as_ref().map(|m|reader::sidebar_annotations(&r.source,&m.id,&m.annotations,query.as_ref(),page,r.sidebar_ann_filter)).unwrap_or_default();
             let count=annotations.len();
+            let saved_total=self.item.as_ref().map_or(0,|m|m.annotations.iter().filter(|a|reader::annotation_matches_source(&r.source,&m.id,a)).count());
             let (previous, next) = reader::sidebar_neighbor_pages(&annotations, r.pages, r.visible_page);
             let can_step = !r.sidebar_ann_page_only && !r.loading && !self.ocr_editing
                 && self.reader_comment_input.read(cx).value().trim().is_empty();
             let serial = r.open_serial;
             panel=panel.child(div().flex().items_center().gap_1().px_1()
                 .child(div().flex_1().min_w_0().child(Input::new(&self.reader_annotation_search_input)))
-                .child(button("reader-ann-clear",crate::i18n::action("reader-ann-clear")).on_click(cx.listener(|this,_,window,cx|{
+                .child(ds::action("reader-ann-clear","close",crate::i18n::action("reader-ann-clear"),false).on_click(cx.listener(|this,_,window,cx|{
                     this.reader_annotation_search_input.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
                 }))))
+                .child(div().min_w_0().px_1().child(ds::action("reader-clear-saved-annotations","trash",crate::i18n::action("reader.annotation.clear-saved"),true)
+                    .w_full().when(saved_total==0||r.markup_pending||r.markup_reopen_required||self.job.is_some(),|d|d.opacity(0.45))
+                    .when(saved_total>0&&!r.markup_pending&&!r.markup_reopen_required&&self.job.is_none(),|d|d.on_click(cx.listener(move|this,_,_,cx|{
+                        if let Err(e)=this.review_clear_reader_annotations(serial,cx){this.report(Err(e),"");}cx.notify();
+                    })))))
                 .child(div().flex().items_center().gap_1().px_1()
                     .child(ds::action("reader-ann-page-only","filter",crate::i18n::action("reader-ann-page-only"),false)
                         .bg(rgb(if r.sidebar_ann_page_only{ds::SELECTED}else{ds::SIDEBAR}))
