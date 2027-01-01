@@ -34,6 +34,8 @@ int main(){try{
     DurableStep two_pre{Position::Before,before,true},two_gap{Position::GapRetained,gap,true},two_done{Position::After,two_after,true};
     require(decide(two,two_pre,before,active)==Next::MoveToRetentionExclusive&&decide(two,two_pre,gap,fresh)==Next::RecordObservedStepOnly&&decide(two,two_gap,gap,active)==Next::InstallExclusive,"two-step gap receipt must precede installation");
     require(decide(two,two_pre,two_after,fresh)==Next::Hold&&decide(two,two_gap,two_after,fresh)==Next::RecordObservedStepOnly&&decide(two,two_done,two_after,active)==Next::PathReadyForTerminal,"two-step protocol accepted receipt skip");
+    Layout untouched_drift=two_after;untouched_drift.retained=present(relocated(original_moved,3));
+    require(classify(two,untouched_drift)==Position::After&&decide(two,two_gap,untouched_drift,fresh)==Next::Hold,"untouched durable gap retention stamp drift accepted");
     require(classify(two,{present(foreign_new),present(stage),present(original_moved)})==Position::ConflictHeld&&decide(two,two_gap,{present(foreign_new),present(stage),present(original_moved)},fresh)==Next::Hold,"occupied gap overwrite accepted");
     std::cout<<"PASS two-move replacement requires durable gap receipt; fresh review reobserves immediate step only; competing new target freezes gap\n";
     const Plan del{Primitive::RetainDelete,original,{}};const Layout del_before{present(original),{},{}},deleted{{},{},present(original_moved)};DurableStep del_pre{Position::Before,del_before,true},del_done{Position::After,deleted,true};

@@ -283,16 +283,14 @@ inline void reduce_draft(State& s,const Frame& f){
             // replay the syscall at the old phase or mutate its stamp.
             if(p.recovery_observed&&p.recovery_observed->at(i).layout!=last.last.exact_layout)
                 require(current.layout==p.recovery_observed->at(i).layout,"prior recovery observation drifted; retain and freeze");
-            auto next=classify(plan,current.layout);
-            require(current.layout==last.last.exact_layout||
-                (successor(plan.method,last.last.phase)==next&&(next==Position::GapRetained||next==Position::After)),"recovery observed unexpected/jumped phase; hold, no automatic repair");
+            require(current.layout==last.last.exact_layout||immediate_observation(plan,last.last,current.layout),"recovery observed unexpected/jumped phase; hold, no automatic repair");
         }
         p.recorded={r->actor,r->review,r->review_digest};p.review_ids.insert(r->review);p.recovery_observed=r->current;
     }else if(auto* t=std::get_if<Step>(&f.body)){
         auto& p=at_pending(s,t->request,t->operation,t->plan_digest);verify_attempt(p,t->actor,t->review);
         require(t->path_index<p.paths.size()&&hash_shape(t->sync_digest)&&good_layout(t->observed),"invalid step proof");
         auto& last=p.paths.at(static_cast<std::size_t>(t->path_index));const auto& plan=p.plan.paths.at(static_cast<std::size_t>(t->path_index)).physical;
-        require(last.sequence==t->prior_step&&successor(plan.method,last.last.phase)==t->phase&&classify(plan,t->observed)==t->phase&&
+        require(last.sequence==t->prior_step&&immediate_observation(plan,last.last,t->observed)&&classify(plan,t->observed)==t->phase&&
             (t->phase==Position::GapRetained||t->phase==Position::After),"step skipped, repeated or invalid");
         const bool recovered=p.recovery_observed&&p.recovery_observed->at(static_cast<std::size_t>(t->path_index)).layout!=last.last.exact_layout;
         if(recovered)require(t->kind==StepKind::RecoveredObservation&&p.recovery_observed->at(static_cast<std::size_t>(t->path_index)).layout==t->observed,

@@ -80,6 +80,17 @@ inline std::optional<Position> successor(Primitive method,Position p){
     if(p==Position::GapRetained&&method==Primitive::RetainThenInstall)return Position::After;
     return {};
 }
+inline bool immediate_observation(const Plan& p,const DurableStep& durable,const Layout& current){
+    if(!durable.durable_sync_receipt||classify(p,durable.exact_layout)!=durable.phase)return false;
+    const auto now=classify(p,current);
+    if(successor(p.method,durable.phase)!=now)return false;
+    // The second no-replace move never touches the retained original.
+    // Its exact durable gap stamp/hash (including ctime) must survive;
+    // same relocated object is not sufficient for an untouched slot.
+    if(p.method==Primitive::RetainThenInstall&&durable.phase==Position::GapRetained)
+        return current.retained==durable.exact_layout.retained;
+    return true;
+}
 inline Next decide(const Plan& p,const DurableStep& durable,const Layout& current,const HostFacts& host){
     if(!host.scope_and_namespace_verified||!host.current_attempt_authorized||!durable.durable_sync_receipt||classify(p,durable.exact_layout)!=durable.phase)return Next::Hold;
     const auto now=classify(p,current);
@@ -96,7 +107,7 @@ inline Next decide(const Plan& p,const DurableStep& durable,const Layout& curren
     // exact next phase can receive a re-observed step receipt after syncing.
     // No receipt for a skipped RetainThenInstall gap, no ctime drift on an
     // already recorded phase, and no backwards transition.
-    if(successor(p.method,durable.phase)==now&&(host.exact_owned_syscall_witness||host.fresh_recovery_bound))return Next::RecordObservedStepOnly;
+    if(immediate_observation(p,durable,current)&&(host.exact_owned_syscall_witness||host.fresh_recovery_bound))return Next::RecordObservedStepOnly;
     return Next::Hold;
 }
 struct CleanupFacts {bool original_terminal_verified,exact_retention_slot_bound,namespace_and_current_guard;};

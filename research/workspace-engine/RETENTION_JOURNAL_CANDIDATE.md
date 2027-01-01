@@ -40,7 +40,9 @@ sequence and previous-frame SHA-256. Known tagged bodies only:
 - **RecoveryAdmission**: immutable original operation, separately reviewed
   fresh owner Binding/epoch/review, exact current prefix and all path-step
   witnesses; only exact current durable layout or its immediate next phase
-  may be observed. A newer owner cannot erase an earlier durably observed
+  may be observed. For Gap→After the second move leaves the retained
+  slot untouched, so its full exact durable Gap stamp/hash (including
+  ctime) must remain unchanged. A newer owner cannot erase an earlier durably observed
   unacknowledged move. An already-observed next step may only record its
   exact receipt, not execute the simulated syscall again. The fixture's
   active-attempt token exists only in its current live connection; replay
@@ -109,5 +111,10 @@ transition code, original Engine protocol integration, physical fsync,
 host admission, power loss and uncooperative writers remain separate
 unfinished gates.
 
-Actual build/result will be recorded after the root isolated test; do not
-advertise candidate as production support.
+Exact initial source `215899530d6154e92850fc15b0f7719c9b9be7fb` strict GCC
+C++20 `-O0 -g0 -Wall -Wextra -Wpedantic -Werror`, existing SQLite 3.46.0:
+**8/8 actual PASS** (3 isolated SQLite candidate checks and 5 shared layout
+classification checks). The exact retained-gap slot stamp follow-up adds
+an explicit same-object/ctime-drift denial on owned and fresh recovery
+paths; its independent rerun is required before claiming acceptance of
+that refinement. Do not advertise either as production support.

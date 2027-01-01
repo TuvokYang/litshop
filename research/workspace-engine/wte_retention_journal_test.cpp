@@ -220,6 +220,10 @@ void reviewed_forward_recovery_undo_redo(){
     s=append(db,s,step(s,1,r::Position::GapRetained,gap_layout,j::StepKind::RecoveredObservation));
     auto forged=step(s,1,r::Position::After,final_layout,j::StepKind::RecoveredObservation);
     reject([&]{static_cast<void>(append(db,s,forged));},"fresh-review receipt reused for new syscall");
+    auto retained_drift=final_layout;retained_drift.retained.object->stamp.changed={3,0};
+    reject([&]{static_cast<void>(append(db,s,step(s,1,r::Position::After,retained_drift)));},"untouched retained gap object ctime drift admitted");
+    auto drift_observed=observations(s);drift_observed[1].layout=retained_drift;
+    reject([&]{static_cast<void>(append(db,s,review_recovery(s,c,104,drift_observed)));},"fresh recovery admitted untouched retained gap drift");
     s=append(db,s,step(s,1,r::Position::After,final_layout));
     auto drift=terminal(s);drift.current[1].layout.retained.object->stamp.changed={3,0};reject([&]{static_cast<void>(append(db,s,drift));},"stale recorded retained object's ctime accepted");
     auto tf=frame(s,terminal(s));bool lost=false;
