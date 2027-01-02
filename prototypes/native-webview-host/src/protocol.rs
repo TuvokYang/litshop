@@ -11,7 +11,7 @@ use asset_catalog::{role_media_icon,angular_chunk_name};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ReadRoute {
-    Capabilities, AgentSettings, Library, LibraryPage, SealedResults, SealedResultsPage, LibrarySelect,
+    Capabilities, AgentSettings, Library, LibraryPage, LibraryTree, LibraryTreePage, LibraryCollection, LibraryCollectionPage, SealedResults, SealedResultsPage, LibrarySelect,
     Research, ResearchPage, ResearchSelect, Task, TaskDetails, Evidence, Events,
     Coordinator, CoordinatorHistory, TaskHistory, Handoffs, HandoffDetail,
     Chats, ChatsPage, ChatHistory, ClearSelection,
@@ -36,6 +36,10 @@ pub fn classify<'a>(method: &str, path: &'a str, query: Option<&str>,
             ("capabilities", true, _) => Some(RequestKind::Read(Capabilities)),
             ("agent/settings", true, _) => Some(RequestKind::Read(AgentSettings)),
             ("library", true, _) => Some(RequestKind::Read(Library)),
+            ("library/tree", true, _) => Some(RequestKind::Read(LibraryTree)),
+            ("library/tree/page", _, true) => Some(RequestKind::Read(LibraryTreePage)),
+            ("library/collection", _, true) => Some(RequestKind::Read(LibraryCollection)),
+            ("library/collection/page", _, true) => Some(RequestKind::Read(LibraryCollectionPage)),
             ("library/results", true, _) => Some(RequestKind::Read(SealedResults)),
             ("research", true, _) => Some(RequestKind::Read(Research)),
             ("chats", true, _) => Some(RequestKind::Read(Chats)),
@@ -100,6 +104,17 @@ pub fn measure(rect: [f64; 4], scale: f64, client: [u32; 2]) -> Option<PhysicalB
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_library_tree_routes_are_closed_and_request_scoped(){
+        assert_eq!(classify("GET","/api/preview/library/tree",None,true,false,0),Some(RequestKind::Read(ReadRoute::LibraryTree)));
+        for (uri,route) in [("/api/preview/library/tree/page",ReadRoute::LibraryTreePage),("/api/preview/library/collection",ReadRoute::LibraryCollection),("/api/preview/library/collection/page",ReadRoute::LibraryCollectionPage)]{
+            assert_eq!(classify("POST",uri,None,true,true,2),Some(RequestKind::Read(route)));
+            assert_eq!(classify("GET",uri,None,true,false,0),None);
+            assert_eq!(classify("POST",uri,Some("path=/outside"),true,true,2),None);
+            assert_eq!(classify("POST",uri,None,false,true,2),None);
+        }
+    }
+
     #[test]
     fn exact_read_routes_no_generic_mutation() {
         assert_eq!(classify("POST","/api/preview/library/select",None,true,true,2),
@@ -306,4 +321,4 @@ pub(crate) use native_reader::{ReaderProjection,ReaderProjectionGate};
 
 mod native_task;
 pub use native_task::{NativeTaskSelection,NativeTaskOperation,NativeTaskRequest,parse_task_selection,parse_native_task_request,MAX_TASK_TEXT,MAX_TASK_WIRE};
-pub(crate) use native_task::{TaskProjection,TaskProjectionGate,valid_task_offer_id};
+pub(crate) use native_task::{TaskProjection,TaskProjectionGate,TaskDisplay,TaskDisplayContext,TaskDisplayCapabilities,valid_task_offer_id};

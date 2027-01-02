@@ -5,9 +5,11 @@
 use crate::{application_response::Result as Reply,server::NativeWebviewRead,*};
 use anyhow::Result;
 use serde_json::{json,Map,Value};
-use std::{collections::BTreeMap,path::Path,sync::{Arc,atomic::{AtomicBool,Ordering}}};
+use std::{collections::{BTreeMap,BTreeSet,VecDeque},path::Path,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 use crate::{server::NativeWebviewPhysicalRoots,native_webview_read::NativeIndexCursor};
 use uuid::Uuid;
+use litshop_core::{CollectionDefinition,DesktopCursor,DesktopSort};
+const TREE_PAGE:usize=128;
 
 const RESULT_LIMIT:u32=12;
 const MAX_JSON:usize=1024*1024;
@@ -39,12 +41,13 @@ impl NativeWebviewLocale{
 pub struct NativeLibrarySelectionReceipt{
     item:ItemSummary,attachment_count:u32,view_revision:u64,
     roots:Option<NativeWebviewPhysicalRoots>,pins:Vec<std::fs::File>,live:Arc<AtomicBool>,
+    collection_stamp:Option<(String,u64)>,
 }
 impl NativeLibrarySelectionReceipt{
-    fn capture(scope:&ReadScope,item:ItemSummary,attachment_count:u32,view_revision:u64)->Result<Self>{
+    fn capture(scope:&ReadScope,item:ItemSummary,attachment_count:u32,view_revision:u64,collection_stamp:Option<(String,u64)>)->Result<Self>{
         let roots=scope.native_webview_physical_roots()?;
         let pins=roots.hold_directories()?;
-        Ok(Self{item,attachment_count,view_revision,roots:Some(roots),pins,live:Arc::new(AtomicBool::new(true))})
+        Ok(Self{item,attachment_count,view_revision,roots:Some(roots),pins,live:Arc::new(AtomicBool::new(true)),collection_stamp})
     }
     pub fn item_id(&self)->&str{&self.item.id}
     pub fn item_revision(&self)->u64{self.item.revision}
@@ -62,11 +65,15 @@ impl NativeLibrarySelectionReceipt{
     /// No file or native view is opened merely by taking this receipt.
     pub fn claim(mut self,root:&Path)->Result<AdmittedNativeLibrarySelection>{
         self.verify_current(root)?;
+        if let Some(stamp)=&self.collection_stamp{
+            let reader=litshop_core::LibraryReader::open(root).map_err(|_|stale())?;
+            if reader.desktop_collection_tree_stamp().map_err(|_|stale())?!=*stamp{return Err(stale())}
+        }
         if self.live.compare_exchange(true,false,Ordering::AcqRel,Ordering::Acquire).is_err(){return Err(stale())}
         let roots=self.roots.take().ok_or_else(stale)?;
         roots.verify_library_path(root).map_err(|_|stale())?;
         Ok(AdmittedNativeLibrarySelection{item:self.item.clone(),attachment_count:self.attachment_count,
-            view_revision:self.view_revision,roots,_pins:std::mem::take(&mut self.pins)})
+            view_revision:self.view_revision,roots,_pins:std::mem::take(&mut self.pins),collection_stamp:self.collection_stamp.take()})
     }
 }
 impl Drop for NativeLibrarySelectionReceipt{
@@ -78,15 +85,72 @@ impl Drop for NativeLibrarySelectionReceipt{
 pub struct AdmittedNativeLibrarySelection{
     item:ItemSummary,attachment_count:u32,view_revision:u64,
     roots:NativeWebviewPhysicalRoots,_pins:Vec<std::fs::File>,
+    collection_stamp:Option<(String,u64)>,
 }
 impl AdmittedNativeLibrarySelection{
     pub fn item_id(&self)->&str{&self.item.id}
     pub fn item_revision(&self)->u64{self.item.revision}
     pub fn attachment_count(&self)->u32{self.attachment_count}
     pub fn read_view_revision(&self)->u64{self.view_revision}
-    pub fn verify_library(&self,root:&Path)->Result<()>{self.roots.verify_library_path(root).map_err(|_|stale())}
+    pub fn verify_library(&self,root:&Path)->Result<()>{
+        self.roots.verify_library_path(root).map_err(|_|stale())?;
+        if let Some(stamp)=&self.collection_stamp{
+            let reader=litshop_core::LibraryReader::open(root).map_err(|_|stale())?;
+            if reader.desktop_collection_tree_stamp().map_err(|_|stale())?!=*stamp{return Err(stale())}
+        }
+        self.roots.verify_library_path(root).map_err(|_|stale())
+    }
 }
 
+/// One actual canonical organization snapshot, with the owner-issued
+/// subset of collection IDs. No saved search/source receipts or paths.
+struct CollectionTree {
+    owner:Uuid, stamp:(String,u64), total:u64,unclassified:u64,
+    rows:Vec<CollectionDefinition>,issued:BTreeSet<String>,next:Option<NativeIndexCursor<usize>>,
+}
+#[derive(Clone,PartialEq,Eq)]
+enum CollectionScope {Unclassified,Collection(String)}
+#[derive(Clone)]
+struct CollectionListing {owner:Uuid,stamp:(String,u64),scope:CollectionScope}
+impl CollectionTree {
+    fn live_rows(org:litshop_core::LibraryOrganization)->Result<Vec<CollectionDefinition>> {
+        // Core validates graph, unique IDs, parent reachability and depth.
+        // Breadth-first output ensures a parent was issued before its child.
+        let mut children=BTreeMap::<Option<String>,Vec<CollectionDefinition>>::new();
+        let mut total=0usize;
+        for c in org.collections.into_iter().filter(|c|!c.deleted) {
+            if !id(&c.id)||c.parent_id.as_deref().is_some_and(|p|!id(p))||c.name.is_empty()||!valid_text(&c.name,512){return Err(unavailable())}
+            total+=1;
+            children.entry(c.parent_id.clone()).or_default().push(c);
+        }
+        for rows in children.values_mut(){rows.sort_by(|a,b|a.name.cmp(&b.name).then(a.id.cmp(&b.id)));}
+        let mut queue=VecDeque::from(children.remove(&None).unwrap_or_default());
+        let mut ordered=Vec::with_capacity(total);
+        while let Some(c)=queue.pop_front() {
+            if let Some(descendants)=children.remove(&Some(c.id.clone())){queue.extend(descendants)}
+            ordered.push(c);
+        }
+        if ordered.len()!=total||!children.is_empty(){return Err(unavailable())}
+        Ok(ordered)
+    }
+    fn page(&mut self,offset:usize)->Result<Value>{
+        if offset>self.rows.len(){return Err(stale())}
+        let end=offset.saturating_add(TREE_PAGE).min(self.rows.len());
+        let rows=&self.rows[offset..end];
+        let data:Vec<_>=rows.iter().map(|row|{
+            let mut value=json!({"id":row.id,"name":row.name});
+            if let Some(parent)=&row.parent_id{value["parentId"]=json!(parent);}
+            value
+        }).collect();
+        let next=(end<self.rows.len()).then(||NativeIndexCursor::new(end));
+        let mut payload=json!({"treeOwner":self.owner.to_string(),"organizationRevision":self.stamp.1.to_string(),
+            "total":self.total,"unclassified":self.unclassified,"collections":data,"hasMore":next.is_some()});
+        if let Some(cursor)=&next{payload["nextToken"]=json!(cursor.token());}
+        let payload=bounded(payload,MAX_JSON)?;
+        self.issued.extend(rows.iter().map(|row|row.id.clone()));self.next=next;
+        Ok(payload)
+    }
+}
 /// Two trusted host-bound state components: issued rows and the one-use
 /// native sealed-result cursor. No browser-supplied cursor escapes this map.
 /// The immutable private scope epoch prevents reusing states with another
@@ -95,12 +159,13 @@ pub struct NativeWebviewLibrary{
     scope:Uuid,locale:NativeWebviewLocale,view_revision:u64,
     issued:BTreeMap<String,ItemSummary>,sealed_listing:bool,
     cursor:Option<(String,SealedResultCursor)>,index_cursor:Option<NativeIndexCursor<ItemCursor>>,
+    tree:Option<CollectionTree>,collection:Option<CollectionListing>,collection_cursor:Option<NativeIndexCursor<DesktopCursor>>,
     selection_receipts:bool,selection_live:Option<Arc<AtomicBool>>,pending_selection:Option<NativeLibrarySelectionReceipt>,
 }
 impl NativeWebviewLibrary{
     pub fn new(scope:&ReadScope,locale:NativeWebviewLocale)->Self{
         Self{scope:scope.native_webview_epoch(),locale,view_revision:0,issued:BTreeMap::new(),sealed_listing:false,cursor:None,index_cursor:None,
-            selection_receipts:false,selection_live:None,pending_selection:None}
+            tree:None,collection:None,collection_cursor:None,selection_receipts:false,selection_live:None,pending_selection:None}
     }
     fn check(&mut self,scope:&ReadScope,current:&dyn Fn()->bool)->Result<()>{
         if scope.native_webview_epoch()!=self.scope||!current(){self.clear_state();return Err(stale())}
@@ -119,9 +184,72 @@ impl NativeWebviewLibrary{
         if !current(){self.revoke_selection();return None}
         self.pending_selection.take().filter(|receipt|receipt.live.load(Ordering::Acquire))
     }
-    fn clear_state(&mut self){
+    fn clear_items(&mut self){
         self.revoke_selection();
         self.issued.clear();self.cursor=None;self.index_cursor=None;self.sealed_listing=false;
+        self.collection=None;self.collection_cursor=None;
+    }
+    fn clear_state(&mut self){self.clear_items();self.tree=None;}
+    fn tree_current(&self,scope:&ReadScope,expected:&(String,u64))->Result<()>{
+        let actual=scope.native_library_tree_read(|reader|reader.desktop_collection_tree_stamp()).map_err(|_|stale())?;
+        if &actual!=expected{return Err(stale())}Ok(())
+    }
+    fn tree_root(&mut self,scope:&ReadScope,current:&dyn Fn()->bool)->Result<Value>{
+        self.tree=None;
+        if self.collection.is_some(){self.clear_items();}
+        let (generation,org,total,unclassified)=scope.native_library_tree_read(|reader|reader.desktop_collection_tree_snapshot()).map_err(|_|unavailable())?;
+        let revision=org.revision;
+        if total>MAX_SAFE_ID||unclassified>total{return Err(unavailable())}
+        let mut tree=CollectionTree{owner:Uuid::new_v4(),stamp:(generation,revision),total,unclassified,
+            rows:CollectionTree::live_rows(org)?,issued:BTreeSet::new(),next:None};
+        let page=tree.page(0)?;
+        self.tree_current(scope,&tree.stamp)?;self.check(scope,current)?;
+        self.tree=Some(tree);Ok(page)
+    }
+    fn tree_page(&mut self,scope:&ReadScope,current:&dyn Fn()->bool,token:&str)->Result<Value>{
+        if !id(token){return Err(invalid())}
+        let mut tree=self.tree.take().ok_or_else(stale)?;
+        let offset=NativeIndexCursor::consume(&mut tree.next,token).ok_or_else(stale)?;
+        self.tree_current(scope,&tree.stamp)?;
+        let page=tree.page(offset)?;
+        self.check(scope,current)?;self.tree_current(scope,&tree.stamp)?;
+        self.tree=Some(tree);Ok(page)
+    }
+    fn collection_open(&mut self,scope:&ReadScope,current:&dyn Fn()->bool,owner:&str,revision:&str,name:&str)->Result<Value>{
+        if !id(owner)||name!="unclassified"&&!id(name){return Err(invalid())}
+        let revision=revision.parse::<u64>().ok().filter(|n|n.to_string()==revision).ok_or_else(invalid)?;
+        let tree=self.tree.as_ref().filter(|t|t.owner.to_string()==owner&&t.stamp.1==revision).ok_or_else(stale)?;
+        let chosen=if name=="unclassified"{CollectionScope::Unclassified}
+            else {if !tree.issued.contains(name){return Err(stale())}CollectionScope::Collection(name.to_owned())};
+        let listing=CollectionListing{owner:tree.owner,stamp:tree.stamp.clone(),scope:chosen};
+        self.collection_page(scope,current,listing,None)
+    }
+    fn collection_next(&mut self,scope:&ReadScope,current:&dyn Fn()->bool,token:&str)->Result<Value>{
+        if !id(token){return Err(invalid())}
+        let listing=self.collection.clone().ok_or_else(stale)?;
+        let cursor=NativeIndexCursor::consume(&mut self.collection_cursor,token).ok_or_else(stale)?;
+        self.collection_page(scope,current,listing,Some(cursor))
+    }
+    fn collection_page(&mut self,scope:&ReadScope,current:&dyn Fn()->bool,
+        listing:CollectionListing,after:Option<DesktopCursor>)->Result<Value>{
+        self.clear_items();
+        let tree=self.tree.as_ref().filter(|t|t.owner==listing.owner&&t.stamp==listing.stamp).ok_or_else(stale)?;
+        self.tree_current(scope,&tree.stamp)?;
+        let page=scope.native_library_tree_read(|reader|match &listing.scope{
+            CollectionScope::Unclassified=>reader.desktop_unclassified_page(DesktopSort::default(),after.as_ref(),MAX_PAGE as usize),
+            CollectionScope::Collection(id)=>reader.desktop_page(DesktopSort::default(),Some(id),after.as_ref(),MAX_PAGE as usize),
+        }).map_err(|_|stale())?;
+        if page.items.len()>MAX_PAGE as usize||page.next.as_ref().is_some_and(|c|c.generation!=listing.stamp.0||c.scope_revision!=Some(listing.stamp.1)
+            ||c.unclassified!=(listing.scope==CollectionScope::Unclassified)||c.sort!=DesktopSort::default()||!c.tags.is_empty()
+            ||c.collection.as_deref()!=match &listing.scope{CollectionScope::Unclassified=>None,CollectionScope::Collection(id)=>Some(id.as_str())}
+            ||page.items.len()!=MAX_PAGE as usize||page.items.last().is_none_or(|row|row.id!=c.id)||after.as_ref()==Some(c)){return Err(stale())}
+        let (issued,items)=issued_rows(page.items.into_iter().map(|row|ItemSummary{id:row.id,title:row.title,revision:row.revision}).collect(),false)?;
+        let next=page.next.map(NativeIndexCursor::new);
+        let mut result=json!({"items":items,"hasMore":next.is_some()});
+        if let Some(c)=&next{result["nextToken"]=json!(c.token());}
+        let result=bounded(result,MAX_JSON)?;
+        self.tree_current(scope,&listing.stamp)?;self.check(scope,current)?;
+        self.issued=issued;self.collection_cursor=next;self.collection=Some(listing);Ok(result)
     }
     /// Clears only this host's issued selection/cursor, not the library or
     /// domain records. The next successful snapshot still advances revision.
@@ -135,6 +263,20 @@ impl NativeWebviewLibrary{
         self.check(scope,current)?;
         self.revoke_selection();
         match (route,body){
+            ("library/tree",None)=>self.tree_root(scope,current),
+            ("library/tree/page",Some(body))=>{
+                let b=exact(body,&["token"])?;
+                self.tree_page(scope,current,b["token"].as_str().ok_or_else(invalid)?)
+            },
+            ("library/collection",Some(body))=>{
+                let b=exact(body,&["treeOwner","organizationRevision","collection"])?;
+                self.collection_open(scope,current,b["treeOwner"].as_str().ok_or_else(invalid)?,
+                    b["organizationRevision"].as_str().ok_or_else(invalid)?,b["collection"].as_str().ok_or_else(invalid)?)
+            },
+            ("library/collection/page",Some(body))=>{
+                let b=exact(body,&["token"])?;
+                self.collection_next(scope,current,b["token"].as_str().ok_or_else(invalid)?)
+            },
             ("library",None)=>self.list(scope,current),
             ("library/page",Some(body))=>{
                 let b=exact(body,&["token"])?;
@@ -163,7 +305,7 @@ impl NativeWebviewLibrary{
             Some(s) if !id(s)=>return Err(invalid()),
             _=>return Err(stale()),
         };
-        self.clear_state();
+        self.clear_items();
         let reply=scope.dispatch_native_webview_read(NativeWebviewRead::ListLibrary(ListItems{after:after.clone(),limit:MAX_PAGE})).map_err(|_|if token.is_some(){stale()}else{unavailable()})?;
         let Reply::ItemPage(page)=reply else{return Err(unavailable())};
         if page.items.len()>MAX_PAGE as usize||page.next.as_ref().is_some_and(|next|page.items.len()!=MAX_PAGE as usize||!page.items.last().is_some_and(|last|next.id==last.id&&next.title==last.title)||after.as_ref()==Some(next)){
@@ -194,7 +336,7 @@ impl NativeWebviewLibrary{
         };
         // Consume the opaque cursor and clear the previous page before I/O.
         // No partial or stale page remains selectable on any outcome failure.
-        self.clear_state();
+        self.clear_items();
         let request=ListSealedResearchResults{after,candidate_limit:RESULT_LIMIT};
         let operation=NativeWebviewRead::ListSealedResearchResults(request.clone());
         let reply=scope.dispatch_native_webview_read(operation).map_err(|_|if token.is_some(){stale()}else{unavailable()})?;
@@ -214,6 +356,11 @@ impl NativeWebviewLibrary{
         self.revoke_selection();
         let revision=parse_revision(revision)?;
         if !id(item_id){return Err(invalid())}
+        let collection=self.collection.clone();
+        if let Some(ref listing)=collection{
+            if self.tree.as_ref().is_none_or(|t|t.owner!=listing.owner||t.stamp!=listing.stamp){return Err(stale())}
+            self.tree_current(scope,&listing.stamp)?;
+        }
         let expected=self.issued.get(item_id).filter(|s|s.revision==revision).cloned().ok_or_else(stale)?;
         let reply=scope.dispatch_native_webview_read(NativeWebviewRead::GetItem(GetItem{id:item_id.into()})).map_err(|_|stale())?;
         let Reply::ItemDetail(detail)=reply else{return Err(stale())};
@@ -226,13 +373,14 @@ impl NativeWebviewLibrary{
             "selectedItemId":expected.id,"detail":projection,"canSelect":false,"canSearch":false,
             "hasMore":false,"canReviewMetadata":false
         }),MAX_SNAPSHOT)?;
+        if let Some(ref listing)=collection{self.tree_current(scope,&listing.stamp)?;}
         self.check(scope,current)?;
         self.view_revision=next;
         // An ordinary read remains read-only and has no native selection
         // receipt by default. Explicit native host request may capture one;
         // inability to pin the scope omits the affordance, not the actual read.
         if self.selection_receipts{
-            if let Ok(receipt)=NativeLibrarySelectionReceipt::capture(scope,expected,attachment_count,next){
+            if let Ok(receipt)=NativeLibrarySelectionReceipt::capture(scope,expected,attachment_count,next,collection.as_ref().map(|x|x.stamp.clone())){
                 self.check(scope,current)?;
                 self.selection_live=Some(receipt.live.clone());
                 self.pending_selection=Some(receipt);

@@ -59,8 +59,8 @@ impl Route{
     }
     fn retire(&self){self.local.set(false);}
 }
-/// A nonserializable native UI-thread observation. No model, path, actor
-/// epoch or internal permission metadata is serialized to the browser.
+/// A native UI-thread observation. Only sanitized live display labels/numbers
+/// accompany the exact action view; profile/path/actor epoch remain private.
 pub(super) enum NativeTaskOwnerState{
     Unavailable,
     NativeReviewRequired,

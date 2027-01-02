@@ -644,7 +644,7 @@ fn wire_route(route:ReadRoute)->(&'static str,NativeWebviewMethod){
     use NativeWebviewMethod::{Get,Post};
     use ReadRoute::*;
     match route{
-        Capabilities=>("capabilities",Get),AgentSettings=>("agent/settings",Get),Library=>("library",Get),LibraryPage=>("library/page",Post),SealedResults=>("library/results",Get),
+        Capabilities=>("capabilities",Get),AgentSettings=>("agent/settings",Get),Library=>("library",Get),LibraryPage=>("library/page",Post),LibraryTree=>("library/tree",Get),LibraryTreePage=>("library/tree/page",Post),LibraryCollection=>("library/collection",Post),LibraryCollectionPage=>("library/collection/page",Post),SealedResults=>("library/results",Get),
         SealedResultsPage=>("library/results/page",Post),LibrarySelect=>("library/select",Post),
         Research=>("research",Get),ResearchPage=>("research/page",Post),ResearchSelect=>("research/select",Post),Task=>("research/task",Post),
         TaskDetails=>("research/task-details",Post),Evidence=>("research/evidence",Post),Events=>("research/events",Post),

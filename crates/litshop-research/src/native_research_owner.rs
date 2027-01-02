@@ -25,6 +25,10 @@ struct MainFence{epoch:String,revision:u64,phase:SessionPhase,active_turn:Option
 /// controls, cost estimates, or reference-catalog capacity inference.
 #[derive(Clone,Debug,PartialEq)]
 pub struct NativeMainTelemetry{
+    /// The exact in-memory actor observation; not an action/approval revision.
+    pub runtime_revision:u64,
+    pub rounds:Option<u64>,
+    pub tool_calls:Option<u64>,
     pub config_revision:u64,
     pub config_pending:bool,
     pub model:Option<String>,
@@ -110,11 +114,14 @@ impl NativeMainTelemetry{
         guard.check_json(&serde_json::json!(rate)).ok()?;
         Some(rate)
     }
-    pub(crate) fn from_status(profile:&AgentProfile,status:&SessionStatus,guard:&ResultGuard)->Option<Self>{
+    /// A caller must prove the exact current actor and launch binding first.
+    /// This reducer only produces the sanitized display DTO; it grants no action.
+    pub fn from_status(profile:&AgentProfile,status:&SessionStatus,guard:&ResultGuard)->Option<Self>{
         if !matches!(status.phase,SessionPhase::Ready|SessionPhase::Running)||status.binding.profile_id!=profile.id
             ||status.binding.profile_revision!=profile.revision{return None;}
         let caps=status.negotiated.as_ref()?;
-        let mut view=Self{config_revision:status.config_revision,config_pending:status.config_pending,
+        let mut view=Self{runtime_revision:status.runtime_revision,rounds:status.started_turn_count,tool_calls:status.cumulative_tool_calls,
+            config_revision:status.config_revision,config_pending:status.config_pending,
             model:None,effort:None,context_tier:None,output_tier:None,capabilities:None,context:None,quota:None,cache_warning:false,average_wall_tps:None};
         if status.config_pending{return Some(view);}
         // Use the existing actual-current model resolver first: it denies

@@ -1,6 +1,6 @@
 // Actual closed native top-level task transport. No HTTP, arbitrary host
 // method, provider credentials, path or agent profile in this lane.
-import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,validNativeTaskInput,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskSelectIntent,type NativeTaskActionIntent,type NativeTaskPort} from './native-task-port.js';
+import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,validNativeTaskInput,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskSelectIntent,type NativeTaskActionIntent,type NativeTaskPort} from './native-task-port.js';
 interface WebviewChannel{postMessage(message:unknown):void;addEventListener(type:'message',listener:(event:{data:unknown})=>void):void;removeEventListener(type:'message',listener:(event:{data:unknown})=>void):void}
 export type NativeTaskTransportEdge='ready'|'clear'|'withdraw'|'snapshot'|'refresh';
 export type NativeTaskSelectionHint={kind:'task';projectId:string;generation:string;taskId:string}|{kind:'coordinator';projectId:string;generation:string;conversationId:string}|{kind:'independent';chatId:string};
@@ -16,8 +16,8 @@ interface Permit{epoch:number;key:string;deadline:number}
 interface OfferWait{selection:NativeTaskSelection;proof:Permit;offerId:string;resolve:(armed:boolean)=>void;timer:ReturnType<typeof setTimeout>}
 export class NativeTaskTransport implements NativeTaskPort{
  private serial=0;private enabled=false;private request=0;private disposed=false;
- private presented?:NativeTaskSelection;private snapshot?:NativeTaskSnapshot;private early?:NativeTaskSnapshot;private offered=new Map<string,NativeTaskSelection>();private expectedOfferId?:string;private admittedOfferId?:string;private readGeneration=0;private waiting?:OfferWait;
- private highest=0;private consumed=0;private pendingRequest?:Pending;private armed?:{deadline:number;offerId:string};
+ private presented?:NativeTaskSelection;private snapshot?:NativeTaskSnapshot;private early?:NativeTaskSnapshot;private earlyWitness?:NativeTaskSnapshot;private offered=new Map<string,NativeTaskSelection>();private expectedOfferId?:string;private admittedOfferId?:string;private readGeneration=0;private waiting?:OfferWait;
+ private highest=0;private consumed=0;private observed?:NativeTaskSnapshot;private pendingRequest?:Pending;private armed?:{deadline:number;offerId:string};
  private permits=new WeakMap<object,Permit>();
  private readonly receiveMessage=(event:{data:unknown})=>this.receive(event.data);
  constructor(private readonly channel:WebviewChannel,private readonly changed:(edge:NativeTaskTransportEdge,snapshot?:NativeTaskSnapshot)=>void,
@@ -39,7 +39,7 @@ export class NativeTaskTransport implements NativeTaskPort{
   * in-flight job or clear its timeout: the caller must fence reads then. */
  invalidateSelection(){
   if(this.pending())return false;
-  this.presented=undefined;this.snapshot=undefined;this.early=undefined;this.offered.clear();this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.armed=undefined;return true
+  this.presented=undefined;this.snapshot=undefined;this.early=undefined;this.earlyWitness=undefined;this.offered.clear();this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.armed=undefined;return true
  }
  /** A local noncapability read start returns its move-by-convention completion
   * closure. Only the native transport's actual successful response header
@@ -59,8 +59,9 @@ export class NativeTaskTransport implements NativeTaskPort{
   this.presented=selection;this.armed=undefined;
   const proof=permit?this.permits.get(permit):undefined;if(permit)this.permits.delete(permit);
   if(this.snapshot&&!same(this.snapshot.selection,selection))this.snapshot=undefined;
-  const early=this.early;this.early=undefined;
-  if(early&&same(early.selection,selection))this.acceptSnapshot(early,true);
+  const early=this.early,witness=this.earlyWitness;this.early=undefined;this.earlyWitness=undefined;
+  if(early&&same(early.selection,selection)&&this.acceptSnapshot(early,true)&&witness)
+   this.observed=nativeTaskSnapshotWitness(witness,early);
   // An actual already-selected actor needs no repeated native navigation.
   if(this.snapshot||!proof||proof.epoch!==epoch||proof.key!==key(selection)||proof.deadline<=performance.now())return false;
   if(same(this.offered.get(offerId),selection)){this.armed={deadline:proof.deadline,offerId};this.offered.delete(offerId);return true}
@@ -80,9 +81,9 @@ export class NativeTaskTransport implements NativeTaskPort{
 
  private acceptSnapshot(value:NativeTaskSnapshot,notify:boolean):boolean{
   if(value.projection.revision<=this.consumed||value.projection.revision<this.highest)return false;
-  if(value.projection.revision===this.highest&&(!this.snapshot||JSON.stringify(value)!==JSON.stringify(this.snapshot)))return false;
+  if((value.projection.revision===this.highest&&!this.snapshot)||!nativeTaskSnapshotAdvances(this.observed,value))return false;
   if(!this.expectedOfferId||!same(value.selection,this.presented)||this.admittedOfferId!==this.expectedOfferId&&!same(this.offered.get(this.expectedOfferId),value.selection))return false;
-  this.highest=value.projection.revision;this.snapshot=value;
+  this.highest=value.projection.revision;this.snapshot=value;this.observed=nativeTaskSnapshotWitness(this.observed,value);
   if(notify)this.changed('snapshot',value);return true
  }
  private settle(p:Pending,value:unknown,refresh:boolean){
@@ -92,7 +93,7 @@ export class NativeTaskTransport implements NativeTaskPort{
  }
  private edge(enabled:boolean){
   const pending=this.pendingRequest;if(pending)this.settle(pending,undefined,false);if(this.waiting)this.finishOffer(this.waiting,false);
-  this.presented=undefined;this.snapshot=undefined;this.early=undefined;this.offered.clear();this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.armed=undefined;this.permits=new WeakMap();
+  this.presented=undefined;this.snapshot=undefined;this.early=undefined;this.earlyWitness=undefined;this.observed=undefined;this.offered.clear();this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.armed=undefined;this.permits=new WeakMap();
   if(this.serial===Number.MAX_SAFE_INTEGER){this.enabled=false;this.changed('clear');return}
   this.serial++;this.enabled=enabled;this.changed(enabled?'ready':'clear')
  }
@@ -110,7 +111,7 @@ export class NativeTaskTransport implements NativeTaskPort{
    return
   }
   if(raw.type==='workbench.task.withdraw'&&exact(raw,['version','type'])){
-   const had=this.snapshot!==undefined;this.snapshot=undefined;this.early=undefined;this.changed('withdraw');
+   const had=this.snapshot!==undefined;this.snapshot=undefined;this.early=undefined;this.earlyWitness=undefined;this.changed('withdraw');
    if(had&&!this.pending())this.changed('refresh');return
   }
   if(raw.type==='workbench.task.snapshot'&&exact(raw,['version','type','requestId','snapshot'])){
@@ -118,7 +119,7 @@ export class NativeTaskTransport implements NativeTaskPort{
    const p=this.pendingRequest;
    if(raw.requestId===null){
     if(p)return;
-    if(!this.presented){if(value.projection.revision>this.highest&&(!this.early||value.projection.revision>this.early.projection.revision))this.early=value;return}
+    if(!this.presented){if(value.projection.revision>this.highest&&nativeTaskSnapshotAdvances(this.earlyWitness,value)){this.early=value;this.earlyWitness=nativeTaskSnapshotWitness(this.earlyWitness,value);}return}
     if(this.acceptSnapshot(value,true)&&this.waiting)this.finishOffer(this.waiting,false);return
    }
    if(!rev(raw.requestId)||!p||p.id!==raw.requestId||p.operation!=='select'||p.epoch!==this.epoch()||!same(p.selection,value.selection)||!this.acceptSnapshot(value,false))return;
@@ -164,7 +165,7 @@ export class NativeTaskTransport implements NativeTaskPort{
   this.consumed=p.revision;this.snapshot=undefined;this.armed=undefined;return this.post(selection,payload.operation,payload)
  }
  dispose(){
-  if(this.disposed)return;this.disposed=true;this.enabled=false;this.armed=undefined;this.snapshot=undefined;this.early=undefined;this.offered.clear();this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.presented=undefined;this.permits=new WeakMap();if(this.waiting)this.finishOffer(this.waiting,false);
+  if(this.disposed)return;this.disposed=true;this.enabled=false;this.armed=undefined;this.snapshot=undefined;this.early=undefined;this.earlyWitness=undefined;this.observed=undefined;this.offered.clear();this.expectedOfferId=undefined;this.admittedOfferId=undefined;this.presented=undefined;this.permits=new WeakMap();if(this.waiting)this.finishOffer(this.waiting,false);
   const pending=this.pendingRequest;if(pending)this.settle(pending,undefined,false);
   this.disposeGesture();try{this.channel.removeEventListener('message',this.receiveMessage)}catch{/* native scope owns retirement */}
  }

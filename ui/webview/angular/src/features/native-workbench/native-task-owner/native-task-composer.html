@@ -23,12 +23,13 @@
     </div>
     <div class="composer-toolbar">
      <div class="toolbar-left">
-      <button type="button" disabled class="meta-control" [title]="vm.labels.unavailable"><span class="wide">{{vm.labels.model}} —</span><img litIcon class="narrow" src="icons/document.svg"></button>
-      <button type="button" disabled class="meta-control" [title]="vm.labels.unavailable"><span class="wide">{{vm.labels.thinking}} —</span><img litIcon class="narrow" src="icons/research.svg"></button>
+      <div class="meta-control native-model" [title]="vm.modelDetails" [class.unreported]="vm.model==='—'"><span class="wide">{{vm.labels.model}} {{vm.model}}</span><img litIcon class="narrow" src="icons/document.svg"></div>
+      <div class="meta-control native-thinking" [title]="vm.thinkingDetails" [class.unreported]="vm.thinking==='—'"><span class="wide">{{vm.labels.thinking}} {{vm.thinking}}</span><img litIcon class="narrow" src="icons/research.svg"></div>
      </div>
      <span class="toolbar-stats" [title]="vm.usage.detail">{{vm.usage.summary}}</span>
      <div class="toolbar-right">
       <span [title]="vm.labels.quota">{{vm.usage.quota}}</span><span [title]="vm.labels.balance">{{vm.usage.balance}}</span>
+      @if(vm.cacheWarning;as warning){<span class="native-cache-warning" role="img" [attr.aria-label]="warning" [title]="warning"><img litIcon src="icons/info.svg"></span>}
       <div class="dropdown" data-native-usage>
        <button class="ring-button" type="button" [attr.aria-label]="vm.labels.usage" [attr.aria-expanded]="vm.usageOpen" (click)="service.toggleUsage(local)">
         <span class="context-ring" [class.unreported]="vm.usage.ratio===null" [style.--ratio]="vm.usage.ratio??0"></span>

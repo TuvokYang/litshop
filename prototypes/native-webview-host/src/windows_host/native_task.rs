@@ -120,11 +120,15 @@ pub(super) fn install(view:&WebView,task:Rc<RefCell<TaskLane>>,router:Rc<RefCell
 pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,TaskProjection)>{
  if bytes.is_empty()||bytes.len()>MAX_TASK_SNAPSHOT{return None}
  let value:Value=serde_json::from_slice(bytes).ok()?;let object=value.as_object()?;
- if object.len()!=4||object.get("version")?.as_u64()!=Some(1)||object.get("type")?.as_str()!=Some("nativeOwner.snapshot"){return None}
+ if !(4..=5).contains(&object.len())||object.keys().any(|key|!["version","type","selection","projection","display"].contains(&key.as_str()))||
+   object.get("version")?.as_u64()!=Some(1)||object.get("type")?.as_str()!=Some("nativeOwner.snapshot"){return None}
  let selection=parse_task_selection(&serde_json::to_vec(object.get("selection")?).ok()?)?;
  let p=object.get("projection")?.as_object()?;if p.len()!=8||p.get("canReviewTask")?.as_bool()?||p.get("canCancelTask")?.as_bool()?{return None}
  let projection=TaskProjection::checked(p.get("revision")?.as_u64()?,selection,p.get("kind")?.as_str()?.into(),
    p.get("canConnect")?.as_bool()?,p.get("canSend")?.as_bool()?,p.get("canStop")?.as_bool()?,p.get("canClose")?.as_bool()?)?;
+ let projection=match object.get("display"){
+  Some(raw)=>projection.with_display(super::native_task_display::decode(raw)?)?,None=>projection,
+ };
  Some((value,projection))
 }
 pub(super) fn checked_receipt(job:&TaskJob,bytes:&[u8])->Option<Value>{

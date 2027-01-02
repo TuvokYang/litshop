@@ -1,9 +1,9 @@
 import {InjectionToken,computed,signal} from '@angular/core';
 import {deriveUsage} from '../../research-composer/composer-store';
-import {decodeHostMessage,type ResearchSnapshot} from '../../../../../src/contracts.js';
+import {decodeHostMessage,formatTokens,type ResearchSnapshot} from '../../../../../src/contracts.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from '../../../../../src/coordinator-presentation.js';
 import type {StandaloneHistory} from '../../../../../src/chat-history-assembly.js';
-import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,validNativeTaskInput,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskOperation,type NativeTaskActionIntent} from './native-task-port.js';
+import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,validNativeTaskInput,type NativeTaskDisplay,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskOperation,type NativeTaskActionIntent} from './native-task-port.js';
 import {NativeTaskTransport,connectNativeTask,type NativeTaskTransportEdge,type NativeTaskSelectionHint} from './native-task-transport.js';
 
 export interface TaskReadFenceHost{bindNativeTaskReadFence(fence:()=>((offerId:string|undefined)=>void)|undefined):()=>void}
@@ -39,6 +39,28 @@ export function nativeTaskSelectionFromChat(history:StandaloneHistory):NativeTas
  return decodeNativeTaskSelection({kind:'independent',chatId:history.summary.id,catalogRevision:history.summary.revision});
 }
 
+/** Display-only projection of the exact private live actor. Do not convert
+ * telemetry into an ACP policy, model selector, quota or capability grant. */
+function nativeDisplay(display:NativeTaskDisplay|undefined,retained:ResearchSnapshot|undefined,locale:Locale){
+ const en=locale==='en-US',choose=(zh:string,english:string)=>l(locale,zh,english);
+ const archived=deriveUsage(retained,false,en);
+ const model=display?.model??'—',thinking=display?.thinking??'—';
+ const caps=display?.capabilities;
+ const capabilities=caps?[{name:choose('文本','Text'),supported:caps.text},{name:choose('图片','Image'),supported:caps.image},{name:choose('文档','Embedded documents'),supported:caps.embeddedResource},{name:choose('语音','Audio'),supported:caps.audio}]:[];
+ // A true model modality is not permission to attach, start the mic, or call any tool.
+ const modelDetails=[choose('模型','Model')+' '+model,...capabilities.map(c=>c.name+'：'+(c.supported?choose('支持','Supported'):choose('不支持','Not supported')))].join('\n');
+ const thinkingDetails=choose('思考','Thinking')+' '+thinking;
+ const cacheWarning=display?.cacheWarning===true?choose('模型配置已变化，下一轮可能无法复用缓存','Model configuration changed; next turn may not reuse the cache'):undefined;
+ if(!display)return {model,thinking,modelDetails,thinkingDetails,cacheWarning,usage:{...archived,summary:archived.summary.replace(en?'Speed ':'速度 ',en?'Avg speed ':'平均速度 ')}};
+ const context=display.context,ratio=context?Math.max(0,Math.min(100,context.used/context.size*100)):null;
+ const rows=[{label:choose('工具','Tools'),value:context?.tools},{label:choose('对话','Conversation'),value:context?.conversation},{label:choose('系统提示词','System prompt'),value:context?.systemPrompt},{label:'MCP',value:context?.mcp}];
+ if(context?.unclassified!==undefined)rows.push({label:choose('其他','Other'),value:context.unclassified});
+ const summary=choose('轮次 ','Turns ')+(display.rounds??'—')+' · '+choose('工具 ','Tools ')+(display.toolCalls??'—')+' · '+choose('平均速度 ','Avg speed ')+(display.averageWallTps===undefined?'—':display.averageWallTps.toFixed(2))+' TPS';
+ return {model,thinking,modelDetails,thinkingDetails,cacheWarning,usage:{summary,
+  detail:choose('实际会话轮次与工具计数；平均速度为上次完成轮次的平均值','Observed session counts; average speed is the last completed turn wall-time rate'),
+  quota:'—%',balance:'—',ratio,contextTotal:context?formatTokens(context.used)+' / '+formatTokens(context.size):'— / —',
+  contextRows:rows.map(row=>({label:row.label,text:row.value===undefined?'—':formatTokens(row.value)}))}};
+}
 /** Reactive presentation of the actual private task transport. It deliberately
  * does not synthesize a NativeResearchView or NativeIndependentView from the
  * smaller nativeOwner projection. Display archived research/chat history
@@ -54,7 +76,7 @@ export class NativeTaskOwnerService{
  private readonly locale=signal<Locale>('zh-CN');
  private readonly retainedResearch=signal<ResearchSnapshot|undefined>(undefined);
  private readonly usageOpen=signal(false);
- private localEpoch=0;private highest=0;private consumed=0;private destroyed=false;private composing=false;
+ private localEpoch=0;private highest=0;private consumed=0;private observed?:NativeTaskSnapshot;private destroyed=false;private composing=false;
  private poll?:ReturnType<typeof setTimeout>;private readonly releaseFence:()=>void;
  readonly view=computed(()=>{
   const state=this.selection(),snapshot=this.snapshot(),p=snapshot?.projection,loc=this.locale(),d=state?this.drafts().get(state.local.actor)??empty:empty;
@@ -63,11 +85,11 @@ export class NativeTaskOwnerService{
   const permitted=current&&!!p&&!busy;
   const local=state?.local??null;
   const candidate=this.retainedResearch(),verified=candidate&&state&&same(nativeTaskSelectionFromResearch(candidate),state.selection)?candidate:undefined;
-  // The retained read can report historical observed counts, but never
-  // turns those into live TPS/context/quota or unreported model capabilities.
-  const usage=deriveUsage(verified,false,loc==='en-US');
+  // Only the exact currently admitted live snapshot supplies model/usage.
+  // Retained historical counts are explicitly not live totals.
+  const display=nativeDisplay(current?snapshot?.display:undefined,current?verified:undefined,loc);
   const labels={permission:l(loc,'自动授权','Auto authorize'),context:l(loc,'添加上下文','Add context'),attach:l(loc,'添加附件','Add attachment'),voice:l(loc,'语音输入','Voice input'),usage:l(loc,'上下文与统计','Context and statistics'),model:l(loc,'模型','Model'),thinking:l(loc,'思考','Thinking'),unavailable:l(loc,'当前会话未提供该能力','Not reported for this session'),quota:l(loc,'额度','Quota'),balance:l(loc,'余额','Balance')};
-  return {locale:loc,usage,usageOpen:this.usageOpen(),labels,local,scope:state&&p?{...state.local,selection:state.selection,revision:p.revision}:null,
+  return {locale:loc,...display,usageOpen:this.usageOpen(),labels,local,scope:state&&p?{...state.local,selection:state.selection,revision:p.revision}:null,
    visible:!!state,readOnly:!state?.inputSeen||!this.enabled()||state.physicalEpoch!==this.transport.epoch(),draft:d.text,busy,canConnect:permitted&&p!.canConnect,canClose:permitted&&p!.canClose,
    canSend:permitted&&p!.canSend&&validNativeTaskInput(d.text,state!.selection.kind),canStop:permitted&&p!.canStop,
    hint:state&&this.uncertain().has(state.local.actor)?l(loc,'操作结果未确认，请核对记录','Outcome unconfirmed; check history'):busy?l(loc,'等待状态更新','Waiting for status'):!p?l(loc,'当前未连接','Not connected'):p.canSend?l(loc,'Ctrl+Enter 发送','Ctrl+Enter Send'):'',
@@ -127,7 +149,7 @@ export class NativeTaskOwnerService{
    this.invalidateProjection();this.stopPoll();return;
   }
   if(edge==='ready'||edge==='clear'){
-   this.invalidateProjection();this.stopPoll();this.selecting.set(false);this.newEpoch();this.enabled.set(edge==='ready');
+   this.invalidateProjection();this.observed=undefined;this.stopPoll();this.selecting.set(false);this.newEpoch();this.enabled.set(edge==='ready');
    this.selection.set(null);
    if(edge==='ready')this.refresh('ready');
   }else if(edge==='refresh'){this.invalidateProjection();this.stopPoll();this.refresh('refresh');}
@@ -152,12 +174,14 @@ export class NativeTaskOwnerService{
  private accept(raw:unknown):boolean{
   const state=this.selection(),next=decodeNativeTaskSnapshot(raw);
   if(!state||!next||!this.bindingCurrent(state)||!same(next.selection,state.selection)||next.projection.revision<=this.consumed||next.projection.revision<this.highest)return false;
-  if(next.projection.revision===this.highest)return !!this.snapshot()&&JSON.stringify(this.snapshot())===JSON.stringify(next);
-  this.highest=next.projection.revision;this.snapshot.set(next);
+  const sameActionRevision=next.projection.revision===this.highest;
+  if((sameActionRevision&&!this.snapshot())||!nativeTaskSnapshotAdvances(this.observed,next))return false;
+  if(sameActionRevision&&JSON.stringify(this.snapshot())===JSON.stringify(next))return true;
+  this.highest=next.projection.revision;this.observed=nativeTaskSnapshotWitness(this.observed,next);this.snapshot.set(next);
   // The same logical input remains mounted through its later read revisions.
   // Do not replace SelectionState while the transport awaits select receipt.
   if(!state.inputSeen)this.selection.set({...state,inputSeen:true});
-  this.stopPoll();if(next.projection.canStop)this.schedulePoll();
+  if(!sameActionRevision){this.stopPoll();if(next.projection.canStop)this.schedulePoll();}
   return true;
  }
  private local(expected:LocalScope|null):SelectionState|null{
@@ -202,7 +226,7 @@ export class NativeTaskOwnerService{
  private schedulePoll(){this.stopPoll();this.poll=setTimeout(()=>{this.poll=undefined;if(!this.destroyed&&this.transport.running())this.refresh('poll');},2000);}
  dispose():void{
   if(this.destroyed)return;this.destroyed=true;this.stopPoll();this.releaseFence();this.transport.dispose();this.newEpoch();this.enabled.set(false);
-  this.selection.set(null);this.snapshot.set(null);this.drafts.set(new Map());this.uncertain.set(new Set());this.pendingAction.set(null);this.selecting.set(false);
+  this.selection.set(null);this.snapshot.set(null);this.observed=undefined;this.drafts.set(new Map());this.uncertain.set(new Set());this.pendingAction.set(null);this.selecting.set(false);
  }
 }
 export interface PreparedNativeTaskOwner{

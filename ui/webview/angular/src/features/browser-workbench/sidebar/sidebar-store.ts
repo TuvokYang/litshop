@@ -6,6 +6,9 @@ import { taskDisplayTitle, type ResearchSnapshot } from '../../../../../src/cont
 import type { CoordinatorSnapshot } from '../../../../../src/coordinator-presentation.js';
 import { projectSidebarTaskRows, sidebarSectionSplit, sidebarVisualDepth } from '../../../../../src/sidebar-tree.js';
 
+import type {NativeCollectionTree,NativeCollectionSelection} from '../../native-reader-owner/native-collection-tree';
+import {projectCollectionTree} from './collection-tree-presenter';
+
 export interface SidebarProjection {
   readonly epoch: number | string;
   readonly mode: 'library' | 'research';
@@ -21,6 +24,8 @@ export interface SidebarProjection {
   readonly chatPage?: IndependentChatPage;
   readonly selectedChat?: IndependentChatSummary;
   readonly resultRoot?: boolean;
+  readonly collectionTree?:NativeCollectionTree;
+  readonly selectedCollection?:NativeCollectionSelection;
   readonly resultUnverified?: number;
   readonly busy?: boolean;
 }
@@ -28,6 +33,9 @@ type Base = { readonly epoch: SidebarProjection['epoch'] };
 export type SidebarIntent = Base & (
   | { kind: 'library-all' }
   | { kind: 'library-results' }
+  | { kind:'select-collection';selection:NativeCollectionSelection }
+  | { kind:'more-collections';treeOwner:string;organizationRevision:string;token:string }
+  | { kind:'refresh-collections' }
   | { kind: 'select-project'; project: ResearchProject }
   | { kind: 'more-projects'; cursor:string; depth:number }
   | { kind: 'previous-projects'; depth:number }
@@ -42,7 +50,8 @@ export interface SidebarRow {
   readonly key: string;
   readonly epoch: SidebarProjection['epoch'];
   readonly branchTaskId?: string;
-  readonly kind: 'project' | 'coordinator' | 'task' | 'chat' | 'library';
+  readonly collectionId?:string;
+  readonly kind: 'project' | 'coordinator' | 'task' | 'chat' | 'library' | 'collection';
   readonly title: string;
   readonly tooltip?: string;
   readonly description?: string;
@@ -69,13 +78,13 @@ interface SplitDrag {
 export const SIDEBAR_GLYPH = new InjectionToken<(name: string) => string>('Sidebar shipped icon resolver');
 
 const labels = (en: boolean) => en ? {
-  library: 'Library', all: 'My Library', results: 'Research results', research: 'Research', chats: 'Chats',
+  library: 'Library', all: 'My Library', results: 'Research results', unclassified:'Unclassified', moreCollections:'More classifications', refreshCollections:'Reload classifications', research: 'Research', chats: 'Chats',
   newChat: 'New conversation', moreChats: 'More conversations', moreRecords: 'More conversations exist', nextProjects:'Next page', previousProjects:'Previous page',
   moreTasks: 'Only loaded tasks are shown', moreProjects: 'Only loaded research is shown',
   unverified: 'Unverified candidates: ', assigned: 'Assigned ', original: 'Original task: ',
   expand: 'Expand', collapse: 'Collapse', split: 'Research and conversations height',
 } : {
-  library: '文献', all: '我的文献', results: '研究成果', research: '研究', chats: '对话',
+  library: '文献', all: '我的文献', results: '研究成果', unclassified:'未分类', moreCollections:'更多分类', refreshCollections:'重新加载分类', research: '研究', chats: '对话',
   newChat: '新建对话', moreChats: '更多对话', moreRecords: '还有更多记录', nextProjects:'下一页', previousProjects:'上一页',
   moreTasks: '仅显示已加载任务', moreProjects: '仅显示已加载研究',
   unverified: '本页未核验成果：', assigned: '已分派 ', original: '原始任务：',
@@ -93,6 +102,8 @@ export class BrowserSidebarStore {
   private readonly projection = signal<SidebarProjection | null>(null);
   private readonly collapsedSections = signal<ReadonlySet<SidebarSection>>(new Set());
   private readonly collapsedTasks = signal<ReadonlySet<string>>(new Set());
+  private readonly openCollections=signal<ReadonlySet<string>>(new Set());
+  private readonly libraryExpanded=signal(true);
   private readonly expanded = signal(true);
   private readonly height = signal(0);
   private readonly requestedShare = signal(.5);
@@ -120,9 +131,17 @@ export class BrowserSidebarStore {
     const plain = { depth: 0, tree: false, hasChildren: false, expanded: false };
 
     if (p.mode === 'library') {
+      const tree=caps?.libraryTree===true?p.collectionTree:undefined;
+      const allOpen=this.libraryExpanded();
       library.push(make({ ...plain, key: 'all-library', kind: 'library', title: t.all, iconSrc: this.glyph('library'),
-        selected: !p.resultRoot, intent: caps?.library === true ? { ...base, kind: 'library-all' } : undefined,
-        outerClass: '', innerClass: 'browser-all-library' }));
+        ...(tree?{tree:true,hasChildren:true,expanded:allOpen,count:String(tree.total)}:{}),
+        selected: !p.resultRoot&&!p.selectedCollection, intent: caps?.library === true ? { ...base, kind: 'library-all' } : undefined,
+        outerClass: tree?'browser-tree-node browser-library-root':'', innerClass: tree?'browser-tree-row':'browser-all-library' }));
+      if(tree&&allOpen)for(const row of projectCollectionTree(tree,this.openCollections(),t.unclassified))
+        library.push(make({key:row.key,kind:'collection',collectionId:row.collection,title:row.title,iconSrc:this.glyph(row.collection==='unclassified'?'lit-unit':'list'),
+          depth:row.depth,tree:true,hasChildren:row.hasChildren,expanded:row.expanded,count:row.count,
+          selected:!p.resultRoot&&p.selectedCollection?.treeOwner===tree.treeOwner&&p.selectedCollection.organizationRevision===tree.organizationRevision&&p.selectedCollection.collection===row.collection,
+          intent:{...base,kind:'select-collection',selection:row.selection},outerClass:'browser-tree-node browser-collection-row',innerClass:'browser-tree-row'}));
       if (caps?.sealedResearchResultList) library.push(make({
         ...plain, key: 'sealed-results', kind: 'library', title: t.results, iconSrc: this.glyph('research'),
         selected: !!p.resultRoot, intent: { ...base, kind: 'library-results' },
@@ -198,9 +217,12 @@ export class BrowserSidebarStore {
     const createChat = hasChats && caps?.independentChatCreate ? { ...base, kind: 'create-chat' as const } : undefined;
     const moreChats = hasChats && p.chatPage?.hasMore && p.chatPage.nextBefore
       ? { ...base, kind: 'more-chats' as const, cursor: p.chatPage.nextBefore } : undefined;
+    const tree=p.mode==='library'&&caps?.libraryTree===true?p.collectionTree:undefined;
+    const moreCollections=tree?.nextToken&&this.libraryExpanded()?{...base,kind:'more-collections' as const,treeOwner:tree.treeOwner,organizationRevision:tree.organizationRevision,token:tree.nextToken}:undefined;
+    const refreshCollections=p.mode==='library'&&caps?.libraryTree===true&&!tree?{...base,kind:'refresh-collections' as const}:undefined;
     return {
       t, mode: p.mode, busy: !!p.busy, libraryOpen, researchOpen, chatsOpen,
-      library, research, chats, hasChats, createChat, moreChats,moreProjects,previousProjects,
+      library, research, chats, hasChats, createChat, moreChats,moreProjects,previousProjects,moreCollections,refreshCollections,
       moreTaskRecords: moreTasks, moreProjectRecords: !!p.projectPage?.hasMore&&!moreProjects,
       moreChatRecords: hasChats && !!p.chatPage?.hasMore && !moreChats,
       unverified: caps?.sealedResearchResultList && p.resultRoot && p.resultUnverified
@@ -225,6 +247,9 @@ export class BrowserSidebarStore {
     if (changedScope) {
       this.collapsedTasks.set(new Set());
       this.expanded.set(true);
+    }
+    if(previous?.collectionTree?.treeOwner!==next.collectionTree?.treeOwner||previous?.collectionTree?.organizationRevision!==next.collectionTree?.organizationRevision){
+      this.openCollections.set(new Set());this.libraryExpanded.set(true);
     }
     this.projection.set(next);
     if (!this.view()?.splitVisible || changedScope) this.retireDrag();
@@ -252,7 +277,12 @@ export class BrowserSidebarStore {
   toggleRow(row: SidebarRow, expand?: boolean): SidebarIntent | undefined {
     const current = this.currentRow(row.key);
     if (!current?.hasChildren || current.epoch !== row.epoch || (expand !== undefined && current.expanded === expand)) return;
-    if (row.kind === 'project') {
+    if(current.kind==='library'&&current.key==='all-library'){this.libraryExpanded.set(expand??!current.expanded);}
+    else if(current.kind==='collection'){
+      if(!sameIntent(row.intent,current.intent)||!current.collectionId)return;
+      const id=current.collectionId;
+      this.openCollections.update(previous=>{const next=new Set(previous);if(expand??!current.expanded)next.add(id);else next.delete(id);return next;});
+    }else if (row.kind === 'project') {
       if (current.selected) this.expanded.set(expand ?? !current.expanded);
       else if (expand !== false) return this.activate(row);
     } else if (row.kind === 'task') {
@@ -280,7 +310,7 @@ export class BrowserSidebarStore {
   invoke(intent: SidebarIntent | undefined): SidebarIntent | undefined {
     const view = this.view();
     if (!view || view.busy || !intent) return;
-    const current = intent.kind === 'create-chat' ? view.createChat : intent.kind === 'more-chats' ? view.moreChats : intent.kind==='more-projects'?view.moreProjects:intent.kind==='previous-projects'?view.previousProjects:undefined;
+    const current = intent.kind === 'create-chat' ? view.createChat : intent.kind === 'more-chats' ? view.moreChats : intent.kind==='more-projects'?view.moreProjects:intent.kind==='previous-projects'?view.previousProjects:intent.kind==='more-collections'?view.moreCollections:intent.kind==='refresh-collections'?view.refreshCollections:undefined;
     return sameIntent(intent, current) ? current : undefined;
   }
 

@@ -115,13 +115,19 @@ export class BrowserWorkbenchStore {
    projectSnapshot:this.projectSnapshot()??undefined,coordinator:this.coordinator()??undefined,
    selectedTask:this.taskSnapshot()?.taskId,coordinatorSelected:this.researchView()==='coordinator',
    chatPage:this.chats()??undefined,selectedChat:this.chatHistory()?.summary,resultRoot:result.root,
-   resultUnverified:result.unverified,busy:this.busy()};
+   resultUnverified:result.unverified,collectionTree:this.library.collectionTree()??undefined,selectedCollection:this.library.selectedCollection()??undefined,busy:this.busy()};
  });
  sidebarIntent(intent:SidebarIntent):boolean{
   const shown=this.sidebarProjection();
   if(intent.epoch!==shown.epoch||shown.busy)return false;
   switch(intent.kind){
    case 'library-all':if(this.mode()!=='library')return false;this.openAllLiterature();return true;
+   case 'select-collection':if(this.mode()!=='library'||!shown.capabilities?.libraryTree)return false;return this.library.openCollection(intent.selection);
+   case 'more-collections':{
+    const tree=shown.collectionTree;if(this.mode()!=='library'||!shown.capabilities?.libraryTree||!tree||tree.treeOwner!==intent.treeOwner||tree.organizationRevision!==intent.organizationRevision||tree.nextToken!==intent.token)return false;
+    return this.library.moreCollections(tree,intent.token);
+   }
+   case 'refresh-collections':if(this.mode()!=='library'||!shown.capabilities?.libraryTree||shown.collectionTree)return false;return this.library.refreshCollections();
    case 'library-results':if(this.mode()!=='library'||!shown.capabilities?.sealedResearchResultList)return false;this.openSealedResults();return true;
    case 'more-projects':if(intent.depth!==shown.projectPaging?.depth||intent.cursor!==shown.projectPaging?.nextToken)return false;void this.nextProjects(intent.cursor,intent.depth);return true;
    case 'previous-projects':if(intent.depth!==shown.projectPaging?.depth||intent.depth<=0)return false;void this.previousProjects(intent.depth);return true;

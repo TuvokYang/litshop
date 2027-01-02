@@ -115,20 +115,69 @@ pub fn parse_native_task_request(bytes:&[u8])->Option<(NativeTaskRequest,&[u8])>
   },_=>return None
  };Some((result,payload))
 }
-#[derive(Clone,Debug,Eq,PartialEq)]
-pub(crate) struct TaskProjection{pub(crate) revision:u64,pub(crate) selection:NativeTaskSelection,pub(crate) kind:String,pub(crate) connect:bool,pub(crate) send:bool,pub(crate) stop:bool,pub(crate) close:bool}
+/// Closed, display-only data sent by the existing native task owner. It
+/// neither names a profile/session identity nor participates in permissions.
+#[derive(Clone,Debug,PartialEq)]
+pub(crate) struct TaskDisplay{
+ pub(crate) revision:u64,pub(crate) runtime_revision:String,pub(crate) model:Option<String>,pub(crate) thinking:Option<String>,
+ pub(crate) context:Option<TaskDisplayContext>,pub(crate) rounds:Option<u64>,pub(crate) tool_calls:Option<u64>,
+ pub(crate) average_wall_tps:Option<f64>,pub(crate) capabilities:Option<TaskDisplayCapabilities>,pub(crate) cache_warning:Option<bool>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct TaskDisplayContext{
+ pub(crate) used:u64,pub(crate) size:u64,pub(crate) tools:Option<u64>,pub(crate) conversation:Option<u64>,
+ pub(crate) system_prompt:Option<u64>,pub(crate) mcp:Option<u64>,pub(crate) unclassified:Option<u64>,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct TaskDisplayCapabilities{pub(crate) text:bool,pub(crate) image:bool,pub(crate) embedded_resource:bool,pub(crate) audio:bool}
+fn display_label(value:&str)->bool{
+ let lower=value.to_ascii_lowercase();
+ !value.is_empty()&&value.len()<=96&&value==value.trim()&&
+ value.chars().all(|c|c.is_alphanumeric()||matches!(c,' '|'-'|'_'|'.'|'('|')'|'+'|','|'%'|'·'))&&
+ !["sk-","sk_","aiza","ghp_","gho_","github_pat_"].iter().any(|prefix|lower.contains(prefix))&&
+ !(value.len()>=32&&value.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-'))
+}
+impl TaskDisplay{
+ fn runtime(&self)->Option<u64>{let n=self.runtime_revision.parse::<u64>().ok()?;(n.to_string()==self.runtime_revision).then_some(n)}
+ fn valid(&self,revision:u64)->bool{
+  if self.revision!=revision||self.runtime().is_none()||!safe(revision)||
+   self.model.as_deref().is_some_and(|v|!display_label(v))||self.thinking.as_deref().is_some_and(|v|!display_label(v))||
+   [self.rounds,self.tool_calls].into_iter().flatten().any(|n|n>MAX_ID)||
+   self.average_wall_tps.is_some_and(|n|!n.is_finite()||n<0.||n>MAX_ID as f64){return false}
+  if let Some(c)=&self.context{
+   if c.size==0||c.size>MAX_ID||c.used>MAX_ID{return false}
+   let parts=[c.tools,c.conversation,c.system_prompt,c.mcp];
+   if parts.iter().flatten().any(|n|*n>MAX_ID){return false}
+   match c.unclassified{
+    Some(n) if n<=MAX_ID&&parts.iter().any(Option::is_some)&&parts.into_iter().flatten().try_fold(n,|a,b|a.checked_add(b))==Some(c.used)=>{},
+    None if parts.iter().all(Option::is_none)=>{},
+    _=>return false,
+   }
+  }
+  true
+ }
+}
+#[derive(Clone,Debug,PartialEq)]
+pub(crate) struct TaskProjection{pub(crate) revision:u64,pub(crate) selection:NativeTaskSelection,pub(crate) kind:String,pub(crate) connect:bool,pub(crate) send:bool,pub(crate) stop:bool,pub(crate) close:bool,pub(crate) display:Option<TaskDisplay>}
 impl TaskProjection{
  pub(crate) fn checked(revision:u64,selection:NativeTaskSelection,kind:String,connect:bool,send:bool,stop:bool,close:bool)->Option<Self>{
   let kind_ok=match &selection{NativeTaskSelection::Coordinator{..}=>kind=="coordinator",NativeTaskSelection::Independent{..}=>kind=="independent",
     NativeTaskSelection::Task{..}=>matches!(kind.as_str(),"manual"|"pending_task"|"running_task")};
   if !safe(revision)||!kind_ok||matches!(kind.as_str(),"pending_task"|"running_task")&&(connect||send||stop||close)
-   ||connect&&(!matches!(kind.as_str(),"coordinator"|"manual"|"independent")||send||stop||close){return None}Some(Self{revision,selection,kind,connect,send,stop,close})
+   ||connect&&(!matches!(kind.as_str(),"coordinator"|"manual"|"independent")||send||stop||close){return None}Some(Self{revision,selection,kind,connect,send,stop,close,display:None})
+ }
+ pub(crate) fn with_display(mut self,display:TaskDisplay)->Option<Self>{
+  if self.connect||matches!(self.kind.as_str(),"pending_task"|"running_task")||!display.valid(self.revision){return None}
+  self.display=Some(display);Some(self)
+ }
+ fn same_authority(&self,other:&Self)->bool{
+  self.revision==other.revision&&self.selection==other.selection&&self.kind==other.kind&&self.connect==other.connect&&self.send==other.send&&self.stop==other.stop&&self.close==other.close
  }
  fn permits(&self,revision:u64,operation:NativeTaskOperation)->bool{self.revision==revision&&match operation{NativeTaskOperation::Connect=>self.connect,NativeTaskOperation::Send=>self.send,NativeTaskOperation::Stop=>self.stop,NativeTaskOperation::Close=>self.close}}
 }
 #[derive(Default)]
 pub(crate) struct TaskProjectionGate{
- offered:Option<(u64,NativeTaskSelection,String)>,confirmed:bool,last_offered:Option<(u64,NativeTaskSelection,String)>,selected_serial:u64,publication:Option<TaskProjection>,last:Option<TaskProjection>,consumed_revision:u64,last_request:u64,
+ offered:Option<(u64,NativeTaskSelection,String)>,confirmed:bool,last_offered:Option<(u64,NativeTaskSelection,String)>,selected_serial:u64,publication:Option<TaskProjection>,last:Option<TaskProjection>,last_display:Option<TaskDisplay>,consumed_revision:u64,last_request:u64,
 }
 impl TaskProjectionGate{
  pub(crate) fn clear(&mut self){self.offered=None;self.confirmed=false;self.publication=None;}
@@ -152,10 +201,15 @@ impl TaskProjectionGate{
  pub(crate) fn current(&self,serial:u64)->bool{self.confirmed&&self.offered.as_ref().is_some_and(|(s,_,_)|*s==serial)&&self.publication.is_some()}
  pub(crate) fn can_publish(&self,p:&TaskProjection,serial:u64)->bool{
   self.confirmed&&self.offered.as_ref().is_some_and(|(s,sel,_)|*s==serial&&*sel==p.selection)&&p.revision>self.consumed_revision&&
-  self.last.as_ref().is_none_or(|last|p.revision>last.revision||p==last)
+  self.last.as_ref().is_none_or(|last|p.revision>last.revision||p.same_authority(last))&&
+  p.display.as_ref().is_none_or(|next|next.valid(p.revision)&&!p.connect&&!matches!(p.kind.as_str(),"pending_task"|"running_task")&&
+   self.last_display.as_ref().filter(|old|old.revision==p.revision).is_none_or(|old|next.runtime()>old.runtime()||next==old))
  }
  pub(crate) fn publish(&mut self,p:TaskProjection,serial:u64)->bool{
-  if !self.can_publish(&p,serial){return false}self.last=Some(p.clone());self.publication=Some(p);true
+  if !self.can_publish(&p,serial){return false}
+  if self.last.as_ref().is_none_or(|old|old.revision!=p.revision){self.last_display=None;}
+  if let Some(display)=p.display.as_ref(){self.last_display=Some(display.clone());}
+  self.last=Some(p.clone());self.publication=Some(p);true
  }
  pub(crate) fn matches(&self,request:&NativeTaskRequest,serial:u64)->bool{
   if !self.confirmed{return false}
@@ -180,6 +234,40 @@ impl TaskProjectionGate{
  fn selection()->String{format!(r#"{{"kind":"independent","chatId":"{CHAT}","catalogRevision":"18446744073709551615"}}"#)}
  fn select(id:u64)->String{format!(r#"{{"version":1,"type":"workbench.task.select","requestId":{id},"offerId":"{OFFER}","payload":{{"version":1,"type":"nativeOwner.select","selection":{}}}}}"#,selection())}
  fn action(id:u64,revision:u64)->String{format!(r#"{{"version":1,"type":"workbench.task.intent","requestId":{id},"payload":{{"version":1,"type":"nativeOwner.intent","revision":{revision},"operation":"stop"}}}}"#)}
+ fn display(revision:u64,runtime:u64)->TaskDisplay{
+  TaskDisplay{revision,runtime_revision:runtime.to_string(),model:Some("GPT 6.3".into()),thinking:Some("High".into()),
+    context:Some(TaskDisplayContext{used:100,size:200,tools:Some(20),conversation:None,system_prompt:Some(10),mcp:None,unclassified:Some(70)}),
+    rounds:Some(0),tool_calls:Some(3),average_wall_tps:Some(23.5),
+    capabilities:Some(TaskDisplayCapabilities{text:true,image:false,embedded_resource:true,audio:false}),cache_warning:Some(false)}
+ }
+ #[test]fn display_is_bounded_separate_and_cannot_rearm_consumed_authority(){
+  let sel=parse_task_selection(selection().as_bytes()).unwrap();let mut g=TaskProjectionGate::default();
+  assert!(g.offer_selection(sel.clone(),2,OFFER));assert!(g.confirm_offer(&sel,2,OFFER));
+  let p=TaskProjection::checked(4,sel.clone(),"independent".into(),false,false,true,false).unwrap();
+  assert!(g.publish(p.clone().with_display(display(4,9)).unwrap(),2));
+  assert!(g.publish(p.clone().with_display(display(4,10)).unwrap(),2));
+  assert!(!g.publish(p.clone().with_display(display(4,9)).unwrap(),2));
+  let mut changed=display(4,10);changed.model=Some("Different".into());assert!(!g.publish(p.clone().with_display(changed).unwrap(),2));
+  assert!(g.publish(p.clone(),2)); // Missing display clears it, not its fence.
+  assert!(!g.publish(p.clone().with_display(display(4,9)).unwrap(),2));
+  let action_wire=action(3,4);let (req,_)=parse_native_task_request(action_wire.as_bytes()).unwrap();assert!(g.offer_request(&req,2));assert!(g.admit(&req,2));
+  assert!(!g.publish(p.clone().with_display(display(4,11)).unwrap(),2));
+  assert!(p.clone().with_display(display(5,11)).is_none());
+  let connect=TaskProjection::checked(5,sel,"independent".into(),true,false,false,false).unwrap();
+  assert!(connect.with_display(display(5,12)).is_none());
+ }
+ #[test]fn display_denies_secrets_noncanonical_runtime_and_invalid_telemetry(){
+  let sel=parse_task_selection(selection().as_bytes()).unwrap();
+  let p=TaskProjection::checked(4,sel,"independent".into(),false,true,false,false).unwrap();
+  for bad in ["sk-private-key","/private/path","12345678-aaaa-bbbb-cccc-123456789abc","https://provider.example","abcdabcdabcdabcdabcdabcdabcdabcd"]{
+   let mut d=display(4,1);d.model=Some(bad.into());assert!(p.clone().with_display(d).is_none());
+  }
+  let mut d=display(4,1);d.runtime_revision="01".into();assert!(p.clone().with_display(d).is_none());
+  let mut d=display(4,1);d.average_wall_tps=Some(f64::NAN);assert!(p.clone().with_display(d).is_none());
+  let mut d=display(4,1);d.rounds=Some(MAX_ID+1);assert!(p.clone().with_display(d).is_none());
+  let mut d=display(4,1);d.context.as_mut().unwrap().unclassified=Some(71);assert!(p.clone().with_display(d).is_none());
+  assert!(p.with_display(display(4,1)).is_some());
+ }
  #[test]fn exact_selection_and_original_unicode_send_span(){
   let i=select(1);let (request,_)=parse_native_task_request(i.as_bytes()).unwrap();assert!(matches!(request,NativeTaskRequest::Select{..}));
   let s=action(2,3).replace("\"operation\":\"stop\"","\"operation\":\"send\",\"text\":\"中文 \\n \\uD83D\\uDE00 \\\"x\\\"\"");let (req,payload)=parse_native_task_request(s.as_bytes()).unwrap();

@@ -1,3 +1,8 @@
 /* The actual native lane uses the same approved 780px composer layout. */
 .native-task-composer .native-connect{margin-right:auto}
 .native-task-composer .native-close{margin-left:2px}
+
+.native-task-composer .native-model,.native-task-composer .native-thinking{cursor:default}
+.native-task-composer .meta-control.unreported{color:var(--muted,#777)}
+.native-task-composer .native-cache-warning{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;opacity:.85}
+.native-task-composer .native-cache-warning img[litIcon]{width:14px;height:14px}

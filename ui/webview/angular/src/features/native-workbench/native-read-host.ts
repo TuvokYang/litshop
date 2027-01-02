@@ -3,13 +3,15 @@ import { decodeLibraryHostMessage, isItemRevision, type LibraryHostMessage, type
 import { NativeReaderStore } from '../native-reader';
 import { connectPrivateNativeReader, NativeLibraryReadError, PrivateNativeLibraryReads, type NativeLibraryPage } from '../native-reader-owner/native-library-read';
 
+import type {NativeCollectionTree,NativeCollectionSelection,NativeCollectionTreePort} from '../native-reader-owner/native-collection-tree';
+
 export interface NativeReadCapabilities extends BrowserCapabilities{
- readonly libraryPagination?:true;readonly researchPagination?:true;readonly agentSettingsRead?:true;
+ readonly libraryPagination?:true;readonly libraryTree?:true;readonly researchPagination?:true;readonly agentSettingsRead?:true;
 }
 export interface NativeProjectPage extends ProjectPage{readonly nextToken?:string}
 export type NativeTaskReadFence=()=>((offerId:string|undefined)=>void)|undefined;
-const getRoutes=new Set(['capabilities','library','library/results','research','chats','agent/settings']);
-const postRoutes=new Set(['library/page','library/results/page','library/select','research/page','research/select','research/task','research/task-details','research/evidence','research/events','research/coordinator','research/coordinator-history','research/task-history','research/handoffs','research/handoff-detail','chats/page','chats/read','clear']);
+const getRoutes=new Set(['capabilities','library','library/results','research','chats','agent/settings','library/tree']);
+const postRoutes=new Set(['library/page','library/results/page','library/select','research/page','research/select','research/task','research/task-details','research/evidence','research/events','research/coordinator','research/coordinator-history','research/task-history','research/handoffs','research/handoff-detail','chats/page','chats/read','clear','library/tree/page','library/collection','library/collection/page']);
 const record=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const exact=(v:Record<string,unknown>,need:string[],optional:string[]=[])=>need.every(k=>Object.hasOwn(v,k))&&Object.keys(v).every(k=>need.includes(k)||optional.includes(k));
 const uuid=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(v)&&v!=='00000000-0000-0000-0000-000000000000';
@@ -17,11 +19,11 @@ const offer=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]
 function demand(ok:unknown):asserts ok{if(!ok)throw new NativeLibraryReadError('projection');}
 const fallbackSignal=():AbortSignal=>new AbortController().signal;
 const sameItem=(a:LibraryItemSummary,b:LibraryItemSummary)=>a.id===b.id&&a.title===b.title&&a.revision===b.revision;
-function nativeFlags(raw:unknown):{libraryPagination?:true;researchPagination?:true;agentSettingsRead?:true}{
+function nativeFlags(raw:unknown):{libraryPagination?:true;libraryTree?:true;researchPagination?:true;agentSettingsRead?:true}{
  demand(record(raw)&&raw.version===1&&raw.readOnly===true&&raw.library===true&&typeof raw.researchProgress==='boolean'&&
  !Object.hasOwn(raw,'independentChatCreate')&&!Object.hasOwn(raw,'libraryMetadataSearch')&&!Object.hasOwn(raw,'libraryPageRestore')&&
- ['libraryPagination','researchPagination','agentSettingsRead'].every(k=>raw[k]===undefined||raw[k]===true));
- return {...(raw.libraryPagination===true?{libraryPagination:true as const}:{}),...(raw.researchPagination===true?{researchPagination:true as const}:{}),...(raw.agentSettingsRead===true?{agentSettingsRead:true as const}:{})};
+ ['libraryPagination','libraryTree','researchPagination','agentSettingsRead'].every(k=>raw[k]===undefined||raw[k]===true)&&(raw.libraryTree!==true||raw.libraryPagination===true));
+ return {...(raw.libraryPagination===true?{libraryPagination:true as const}:{}),...(raw.libraryTree===true?{libraryTree:true as const}:{}),...(raw.researchPagination===true?{researchPagination:true as const}:{}),...(raw.agentSettingsRead===true?{agentSettingsRead:true as const}:{})};
 }
 async function boundedJson(response:Response,signal?:AbortSignal|null):Promise<{raw:unknown;bytes:Uint8Array<ArrayBuffer>}>{
  if(!response.ok)throw new NativeLibraryReadError(response.status===409?'http-stale':'http-unavailable');
@@ -90,13 +92,13 @@ class NativeReadPipe{
  * Research detail, coordinator, histories, evidence, handoffs and board events
  * keep the exact inherited typed decoders. Only native index/presentation
  * variants are overridden, and write/HTTP-only routes are refused. */
-export class NativeReadHost extends BrowserReadHost{
+export class NativeReadHost extends BrowserReadHost implements NativeCollectionTreePort{
  private readonly pipe:NativeReadPipe;
  private readonly libraryReads:PrivateNativeLibraryReads;
  private caps?:NativeReadCapabilities;
  private projectSerial=0;
  private projectPage?:NativeProjectPage;
- private heldLibraryPage?:{root:'library'|'results';page:NativeLibraryPage};
+ private heldLibraryPage?:{root:'library'|'results'|'collection';page:NativeLibraryPage};
  private librarySerial=0;
  private viewRevision=0;
  private capabilityTail:Promise<void>=Promise.resolve();
@@ -141,6 +143,23 @@ export class NativeReadHost extends BrowserReadHost{
   const mine=++this.librarySerial;this.heldLibraryPage=undefined;this.readerStore.invalidateBeforeRead();
   const page=await this.libraryReads.page(root,token,signal);
   demand(mine===this.librarySerial&&!signal.aborted);this.heldLibraryPage={root,page};return page;
+ }
+ async readLibraryTree(token:string|undefined,signal:AbortSignal):Promise<NativeCollectionTree>{
+  demand(this.caps?.libraryTree===true);
+  const mine=++this.librarySerial;
+  if(token===undefined&&this.heldLibraryPage?.root==='collection')this.heldLibraryPage=undefined;
+  this.readerStore.invalidateBeforeRead();
+  try{
+   const tree=await this.libraryReads.treePage(token,signal);
+   demand(mine===this.librarySerial&&!signal.aborted);return tree;
+  }catch(error){if(mine===this.librarySerial&&this.heldLibraryPage?.root==='collection')this.heldLibraryPage=undefined;throw error;}
+ }
+ async readLibraryCollection(selection:NativeCollectionSelection,token:string|undefined,signal:AbortSignal):Promise<LibraryPage>{
+  demand(this.caps?.libraryTree===true&&(token===undefined||this.heldLibraryPage?.root==='collection'&&this.heldLibraryPage.page.nextToken===token));
+  const mine=++this.librarySerial;this.heldLibraryPage=undefined;this.readerStore.invalidateBeforeRead();
+  const page=await this.libraryReads.collectionPage(selection,token,signal);
+  demand(mine===this.librarySerial&&!signal.aborted);this.heldLibraryPage={root:'collection',page};
+  return {items:page.items,hasMore:page.hasMore,...(page.nextToken?{nextToken:page.nextToken}:{})};
  }
  override async restoreLibrary(_token:string,_signal?:AbortSignal):Promise<LibraryPage>{throw new NativeLibraryReadError('http-unavailable');}
  override async selectItem(item:LibraryItemSummary,signal:AbortSignal=fallbackSignal(),requireSealed=false):Promise<LibraryHostMessage>{
@@ -188,7 +207,7 @@ export class NativeReadHost extends BrowserReadHost{
  override async createIndependentChat(_id:string,_signal?:AbortSignal):Promise<IndependentChatSummary>{throw new NativeLibraryReadError('http-unavailable');}
  override async assetsVersion(_signal?:AbortSignal):Promise<AssetsVersion>{throw new NativeLibraryReadError('http-unavailable');}
  override async clear(view:'library'|'research',signal?:AbortSignal):Promise<void>{
-  if(view==='library'){this.librarySerial++;this.heldLibraryPage=undefined;}else{this.projectSerial++;this.projectPage=undefined;}
+  if(view==='library'){this.librarySerial++;this.heldLibraryPage=undefined;this.libraryReads.retireTree();}else{this.projectSerial++;this.projectPage=undefined;}
   this.readerStore.invalidateBeforeRead();await super.clear(view,signal);
  }
 }

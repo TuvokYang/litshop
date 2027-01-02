@@ -15,8 +15,12 @@
         <div class="browser-tree-section-body" role="group" [id]="sidebarId() + '-library'" [attr.aria-label]="view.t.library" [hidden]="!view.libraryOpen">
           @for (row of view.library; track row.key) {
             <div litSidebarTreeRow [row]="row" [downIcon]="view.downIcon" [rightIcon]="view.rightIcon"
-              [disclosureLabel]="view.t.expand" (activate)="emit(store.activate($event))"></div>
+              [disclosureLabel]="row.expanded ? view.t.collapse : view.t.expand"
+              (activate)="emit(store.activate($event))" (toggle)="emit(store.toggleRow($event))"
+              (rowKey)="emit(store.rowKey($event.row, $event.event))"></div>
           }
+          @if(view.moreCollections){<button type="button" class="browser-more-chats ghost" [disabled]="view.busy" (click)="emit(store.invoke(view.moreCollections))">{{view.t.moreCollections}}</button>}
+          @if(view.refreshCollections){<button type="button" class="browser-more-chats ghost" [disabled]="view.busy" (click)="emit(store.invoke(view.refreshCollections))">{{view.t.refreshCollections}}</button>}
           @if (view.unverified) { <small class="browser-truncated">{{ view.unverified }}</small> }
         </div>
       </section>

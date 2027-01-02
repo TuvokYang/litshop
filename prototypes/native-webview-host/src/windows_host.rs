@@ -19,6 +19,7 @@ mod native_menu;
 mod native_notify;
 mod native_reader;
 mod native_task;
+mod native_task_display;
 pub use native_task::{TaskJob,TaskReply};
 use native_task::TaskLane;
 use crate::protocol::NativeTaskRequest;

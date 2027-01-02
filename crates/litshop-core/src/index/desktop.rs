@@ -603,6 +603,35 @@ fn unclassified_count(db: &Connection, root: &Path) -> Result<u64> {
     })
 }
 impl LibraryReader {
+    /// A native collection-tree header uses one indexed read transaction for
+    /// the complete live unit count and unclassified count. The private
+    /// generation is a fence, not a UI identifier. No unit manifest scan or
+    /// fallback list materialization is performed.
+    pub fn desktop_collection_tree_snapshot(&self) -> Result<(String, LibraryOrganization, u64, u64)> {
+        let db=read_only_db(&self.root)?;
+        with_search_snapshot(&db, |db| {
+            let (generation,_,_)=tag_scope_snapshot(db,&self.root,None)?;
+            let org=self.organization()?;
+            let live=org.collections.iter().filter(|c|!c.deleted)
+                .map(|c|collection_membership_key(&c.id)).collect::<Result<Vec<_>>>()?;
+            let keys=serde_json::to_string(&live)?;
+            let total:u64=db.query_row("SELECT count(*) FROM desktop_items",[],|r|r.get(0))?;
+            let unclassified=unclassified_count_query(db,&keys)?;
+            ensure!(unclassified<=total&&self.organization()?.revision==org.revision,"collection tree changed during count");
+            Ok((generation,org,total,unclassified))
+        })
+    }
+    /// Validate a held tree before issuing another page or member selection.
+    /// No count recomputation or reading of all document records.
+    pub fn desktop_collection_tree_stamp(&self) -> Result<(String,u64)> {
+        let db=read_only_db(&self.root)?;
+        with_search_snapshot(&db,|db|{
+            let (generation,_,_)=tag_scope_snapshot(db,&self.root,None)?;
+            Ok((generation,self.organization()?.revision))
+        })
+    }
+}
+impl LibraryReader {
     pub fn desktop_unclassified_page(&self, sort: DesktopSort, after: Option<&DesktopCursor>, limit: usize) -> Result<DesktopItemPage> {
         page(&read_only_db(&self.root)?, &self.root, sort, None, &[], true, after, limit)
     }
@@ -818,6 +847,30 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_collection_tree_counts_use_live_canonical_distinct_membership()->Result<()>{
+        let td=tempfile::tempdir()?;let root=td.path().join("lib");let mut lib=Library::open(&root)?;
+        let reader=LibraryReader::open(&root)?;
+        let (_,org,total,unclassified)=reader.desktop_collection_tree_snapshot()?;
+        assert_eq!((org.revision,total,unclassified),(0,0,0));
+        let first=lib.create_collection(lib.organization()?.revision,"First",None)?;
+        let second=lib.create_collection(lib.organization()?.revision,"Second",Some(&first))?;
+        let a=collection_membership_key(&first)?;let b=collection_membership_key(&second)?;
+        lib.create_with_metadata("Multiple",Metadata{collections:vec![a,b.clone()],..Default::default()})?;
+        lib.create_with_metadata("Only second",Metadata{collections:vec![b],..Default::default()})?;
+        let loose=lib.create("Loose")?;
+        lib.create_with_metadata("Imported legacy",Metadata{collections:vec!["legacy".into()],..Default::default()})?;
+        let (generation,org,total,unclassified)=reader.desktop_collection_tree_snapshot()?;
+        assert_eq!((total,unclassified),(4,2));assert_eq!(reader.desktop_collection_tree_stamp()?,(generation.clone(),org.revision));
+        lib.set_collection_membership(&loose,lib.load(&loose)?.revision,&first,true)?;
+        let after=reader.desktop_collection_tree_snapshot()?;
+        assert_eq!((after.2,after.3),(4,1));assert_ne!(after.0,generation);
+        lib.delete_collection(lib.organization()?.revision,&second)?;
+        let after=reader.desktop_collection_tree_snapshot()?;
+        assert_eq!((after.2,after.3),(4,2));assert!(after.1.collections.iter().any(|c|c.id==second&&c.deleted));
         Ok(())
     }
 

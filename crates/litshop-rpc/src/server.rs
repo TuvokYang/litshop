@@ -375,6 +375,17 @@ impl ReadScope {
         if !self.native_webview_scope_current(){return Err(RpcError::new(-32003,"Reviewed native WebView scope changed"))}
         Ok(reply)
     }
+    /// In-process, fixed native collection-tree owner reads. Deliberately
+    /// absent from public Method/protobuf/HTTP dispatch. The caller supplies
+    /// only closed native tree operations, never a request-derived path.
+    pub(crate) fn native_library_tree_read<T>(&self,action:impl FnOnce(&LibraryReader)->Result<T>)->Result<T>{
+        anyhow::ensure!(self.native_webview_scope_current(),"Ordinary read-only WebView scope required");
+        self.library.verify_projection()?;
+        let result=action(&self.reader)?;
+        self.library.verify_projection()?;
+        anyhow::ensure!(self.native_webview_scope_current(),"Reviewed native WebView scope changed");
+        Ok(result)
+    }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,

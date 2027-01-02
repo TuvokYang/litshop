@@ -2,7 +2,7 @@ import {TestBed} from '@angular/core/testing';
 import {inject} from '@angular/core';
 import {COMPOSITION_BUFFER_MODE} from '@angular/forms';
 import {afterEach,describe,expect,it,vi} from 'vitest';
-import type {NativeTaskSelection,NativeTaskSnapshot,NativeTaskProjection} from './native-task-port';
+import {decodeNativeTaskSnapshot,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskProjection,type NativeTaskDisplay} from './native-task-port';
 import {NativeTaskTransport} from './native-task-transport';
 import {NativeTaskComposer} from './native-task-composer';
 import {NativeTaskOwnerService,NATIVE_TASK_OWNER,nativeTaskSelectionFromResearch,preparePrivateNativeTaskOwner,type NativeTaskRefreshReason,type TaskReadFenceHost} from './native-task-owner-service';
@@ -20,6 +20,11 @@ const offerA='10000000-0000-4000-8000-00000000000a',offerB='10000000-0000-4000-8
 function snap(selection:NativeTaskSelection=task,revision=1,rights:Partial<NativeTaskProjection>={}):NativeTaskSnapshot{return {
  version:1,type:'nativeOwner.snapshot',selection,projection:{revision,kind:selection.kind==='task'?'manual':selection.kind,canConnect:false,canSend:true,canStop:false,canClose:true,canReviewTask:false,canCancelTask:false,...rights}
 };}
+function display(revision=1,runtimeRevision='10',extra:Partial<NativeTaskDisplay>={}):NativeTaskDisplay{return {
+ revision,runtimeRevision,model:'Owned model 1',thinking:'High',context:{used:1500,size:4000,tools:200,conversation:1000,systemPrompt:150,mcp:100,unclassified:50},
+ rounds:3,toolCalls:4,averageWallTps:42.125,capabilities:{text:true,image:true,embeddedResource:false,audio:true},cacheWarning:true,...extra
+};}
+function shown(selection:NativeTaskSelection=task,revision=1,telemetry=display(revision),rights:Partial<NativeTaskProjection>={}):NativeTaskSnapshot{return {...snap(selection,revision,rights),display:telemetry};}
 const tick=async()=>{await Promise.resolve();await Promise.resolve();await Promise.resolve();};
 function harness(actualHost?:TaskReadFenceHost){
  const sent:unknown[]=[],refresh:NativeTaskRefreshReason[]=[],listeners=new Set<(e:{data:unknown})=>void>();
@@ -44,6 +49,40 @@ function harness(actualHost?:TaskReadFenceHost){
 const owned=new Set<NativeTaskOwnerService>();
 function testOwner(){const h=harness();owned.add(h.service);return h;}
 afterEach(()=>{for(const o of owned)o.dispose();owned.clear();TestBed.resetTestingModule();vi.useRealTimers();});
+describe('Exact native display sibling wire schema',()=>{
+ it('validates optional Rust display with zero counts/nonnegative revision and complete context split; rejects excess/raw model profile',()=>{
+  const valid=shown(task,1,display(1,'0',{rounds:0,toolCalls:0,averageWallTps:0}));
+  expect(decodeNativeTaskSnapshot(valid)).toEqual(valid);
+  expect(Object.keys(decodeNativeTaskSnapshot(valid)!.projection)).toHaveLength(8);
+  expect(decodeNativeTaskSnapshot(shown(task,2,display(2,'18446744073709551615',{context:{used:5000,size:1000}})))?.display?.context?.used).toBe(5000);
+  for(const patch of [
+   {revision:2},{runtimeRevision:'01'},{runtimeRevision:'18446744073709551616'},{runtimeRevision:'-1'},{model:'sk-not-for-model'},{model:'Vendor sk-not-for-model'},{model:'12345678-1234-1234-1234-123456789abc'},
+   {model:'x'.repeat(97)},{model:'界'.repeat(33)},{model:'/private/profile/path'},{thinking:' high '},{rounds:1.2},{toolCalls:-1},{averageWallTps:Infinity},{averageWallTps:Number.MAX_SAFE_INTEGER+1},
+   {modelProfile:'PRIVATE'},{cacheWarning:'true'},{capabilities:{text:true,image:true,embeddedResource:false,audio:true,execute:true}},
+   {context:{used:100,size:0}},{context:{used:100,size:101,tools:10}},{context:{used:100,size:101,unclassified:100}},{context:{used:100,size:101,tools:5,unclassified:90}},{context:{used:100,size:101,unclassified:100,secret:1}},
+  ])expect(decodeNativeTaskSnapshot({...valid,display:{...valid.display,...patch}})).toBeUndefined();
+  expect(decodeNativeTaskSnapshot({...valid,display:null})).toBeUndefined();
+  expect(decodeNativeTaskSnapshot({...valid,projection:{...valid.projection,display:valid.display}})).toBeUndefined();
+  expect(decodeNativeTaskSnapshot(shown(task,1,display(),{kind:'pending_task',canSend:false,canClose:false}))).toBeUndefined();
+  expect(decodeNativeTaskSnapshot(shown(task,1,display(),{canConnect:true,canSend:false,canClose:false}))).toBeUndefined();
+  expect(decodeNativeTaskSnapshot(snap(task))).toEqual(snap(task));
+ });
+ it('compares monotonically on unchanged selection/action rights; never accepts same-runtime divergent display',()=>{
+  const first=shown();
+  expect(nativeTaskSnapshotAdvances(first,shown(task,1,display(1,'11',{rounds:4})))).toBe(true);
+  expect(nativeTaskSnapshotAdvances(first,shown(task,1,display(1,'9')))).toBe(false);
+  expect(nativeTaskSnapshotAdvances(first,shown(task,1,display(1,'10',{rounds:4})))).toBe(false);
+  expect(nativeTaskSnapshotAdvances(first,shown(task,1,display(1,'11'),{canSend:false,canStop:true}))).toBe(false);
+  expect(nativeTaskSnapshotAdvances(first,shown(task,2,display(2,'9')))).toBe(true); // a new action may refer to a new runtime
+  expect(nativeTaskSnapshotAdvances(first,shown(task,2,display(2,'10')))).toBe(true);
+  expect(nativeTaskSnapshotAdvances(first,snap(task,1))).toBe(true);
+  const witness=nativeTaskSnapshotWitness(first,snap(task,1));
+  expect(nativeTaskSnapshotAdvances(witness,shown(task,1,display(1,'9')))).toBe(false);
+  expect(nativeTaskSnapshotAdvances(witness,shown(task,1,display(1,'11')))).toBe(true);
+  expect(nativeTaskSnapshotAdvances(first,snap(task,2))).toBe(true);
+  expect(nativeTaskSnapshotAdvances(first,shown(chat,2,display(2,'0')))).toBe(true);
+ });
+});
 describe('Private native task owner exact physical protocol',()=>{
  it('requires real trusted selection gesture + final successful header + exact offer; read/poll cannot select automatically',async()=>{
   const h=testOwner();expect(h.service.epoch()).toBeUndefined();expect(h.service.captureSelection(task)).toBeUndefined();
@@ -163,6 +202,53 @@ describe('Private native task owner exact physical protocol',()=>{
   expect(h.service.view().canClose).toBe(false);expect(h.service.view().canConnect).toBe(false);
   expect(h.listenerCount()).toBe(1);h.service.dispose();expect(h.listenerCount()).toBe(0);expect(h.release()).toBe(true);expect(h.read(offerA)).toBe(false);
  });
+ it('receives same-revision monotonic display updates without rearming consumed action or crossing current actor',async()=>{
+  const h=testOwner();h.emit('ready');await h.passive(task,shown());
+  const scope=h.service.view().scope,local=h.service.view().local;
+  expect(h.service.view().model).toBe('Owned model 1');
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'11',{model:'Updated model',rounds:5}))});
+  expect(h.service.view().model).toBe('Updated model');expect(h.service.view().scope).toEqual(scope);expect(h.service.view().local).toEqual(local);
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'10',{model:'Older model'}))});
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'11',{model:'Different same runtime'}))});
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'12'),{canSend:false,canStop:true})});
+  expect(h.service.view().model).toBe('Updated model');
+  expect(h.service.view().canStop).toBe(false);
+  h.emit('snapshot',{requestId:null,snapshot:snap(task,1)});
+  expect(h.service.view().model).toBe('—'); // telemetry retracted, action observation still exact
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'10',{model:'Stale reappearance'}))});
+  expect(h.service.view().model).toBe('—');
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'12',{model:'Actual reappearance'}))});
+  expect(h.service.view().model).toBe('Actual reappearance');
+  h.service.edit(local,'one gesture');
+  const pending=h.trusted(()=>h.service.dispatch(scope,'send'));
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'12'))});
+  expect(h.sent).toHaveLength(1);expect(h.service.view().sendEnabled).toBe(false);
+  h.emit('result',{requestId:1,receipt:{revision:1,outcome:'prompt_admitted'}});expect(await pending).toBe(true);await tick();
+  expect(h.service.view().model).toBe('—');expect(h.service.view().draft).toBe('');
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'99'))});
+  expect(h.service.view().model).toBe('—');
+  expect(await h.trusted(()=>h.service.dispatch(scope,'send'))).toBe(false);
+  expect(h.sent).toHaveLength(1);
+  // A genuinely new action revision may be a freshly connected actor:
+  // the native owner advances its action latch, not necessarily runtime counter.
+  await h.passive(task,shown(task,2,display(2,'0',{model:'Current model'})),offerB);
+  expect(h.service.view().model).toBe('Current model');
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'99',{model:'Retired model'}))});
+  expect(h.service.view().model).toBe('Current model');
+  h.emit('clear');h.emit('ready');await h.passive(chat,shown(chat,3,display(3,'0',{model:'Chat model'})));
+  expect(h.service.view().model).toBe('Chat model');expect(h.service.view().draft).toBe('');expect(h.sent).toHaveLength(1);
+ });
+ it('early same-revision retraction retains the runtime floor until the exact read is presented',async()=>{
+  const h=testOwner();h.emit('ready');expect(h.read(offerA)).toBe(true);h.emit('offered',{selection:task,offerId:offerA});
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'20'))});
+  h.emit('snapshot',{requestId:null,snapshot:snap(task,1)});
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'18',{model:'Stale early'}))});
+  expect(await h.present(task)).toBe(true);expect(h.service.view().model).toBe('—');
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'19',{model:'Stale late'}))});
+  expect(h.service.view().model).toBe('—');
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'21',{model:'Fresh late'}))});
+  expect(h.service.view().model).toBe('Fresh late');expect(h.sent).toHaveLength(0);
+ });
  it('derives task witness only from exact read projection, never scheduler project or fake live rights',()=>{
    const row:ResearchSnapshot={projectId,taskId,revision:8,locale:'en-US',taskTitle:'Actual task',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],
     progress:{selection:'task',projectTitle:'Research',projectGeneration:'4',taskRevision:'7',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false}};
@@ -172,6 +258,35 @@ describe('Private native task owner exact physical protocol',()=>{
  });
 });
 describe('Actual Angular native task composer',()=>{
+ it('renders exact live model/thinking/context/average speed and ring warning without treating modalities as permission',async()=>{
+  const h=testOwner();h.emit('ready');await h.passive(task,shown());
+  TestBed.configureTestingModule({imports:[NativeTaskComposer],providers:[{provide:NATIVE_TASK_OWNER,useValue:h.service}]});
+  const fixture=TestBed.createComponent(NativeTaskComposer),root:HTMLElement=fixture.nativeElement;
+  fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  expect(root.querySelector('.native-model')?.textContent).toContain('Owned model 1');
+  expect(root.querySelector('.native-model')?.getAttribute('title')).toContain('Image：Supported');
+  expect(root.querySelector('.native-model')?.getAttribute('title')).toContain('Embedded documents：Not supported');
+  expect(root.querySelector('.native-thinking')?.textContent).toContain('High');
+  expect(root.querySelector('.toolbar-stats')?.textContent).toContain('Turns 3 · Tools 4 · Avg speed 42.13 TPS');
+  expect(root.querySelector('.toolbar-right')?.textContent).toContain('—%');
+  const ring=root.querySelector<HTMLElement>('.context-ring')!;
+  expect(ring.classList.contains('unreported')).toBe(false);expect(ring.style.getPropertyValue('--ratio')).toBe('37.5');
+  expect(root.querySelector('.toolbar-right .native-cache-warning')?.getAttribute('aria-label')).toContain('cache');
+  expect(root.querySelector<HTMLButtonElement>('button[aria-label="Add attachment"]')?.disabled).toBe(true);
+  expect(root.querySelector<HTMLButtonElement>('button[aria-label="Voice input"]')?.disabled).toBe(true);
+  const area=root.querySelector('textarea');
+  root.querySelector<HTMLButtonElement>('[data-native-usage] button')!.click();fixture.detectChanges();
+  expect(root.querySelector('.usage-total')?.textContent).toContain('1.50k / 4.00k');
+  expect(root.querySelector('.usage-popup')?.textContent).toContain('Other');
+  expect(root.querySelector('.usage-popup')?.textContent).not.toContain('Owned model 1');
+  h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'11',{rounds:0,toolCalls:0,averageWallTps:0,context:{used:9000,size:4000},cacheWarning:false}))});
+  fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  expect(root.querySelector('textarea')).toBe(area);expect(root.querySelector('.native-cache-warning')).toBeNull();
+  expect(ring.style.getPropertyValue('--ratio')).toBe('100');
+  expect(root.querySelector('.toolbar-stats')?.textContent).toContain('Turns 0 · Tools 0 · Avg speed 0.00 TPS');
+  expect(h.sent).toHaveLength(0);
+  h.emit('clear');fixture.detectChanges();expect(root.querySelector('.context-ring')).toBeNull();
+ });
  it('keeps same actor IME across the actual native read fence; exact action comes from fresh revision, old actor input cannot cross',async()=>{
   const h=testOwner();h.emit('ready');await h.passive(task,snap(task,1));
   TestBed.configureTestingModule({imports:[NativeTaskComposer],providers:[{provide:NATIVE_TASK_OWNER,useValue:h.service},{provide:COMPOSITION_BUFFER_MODE,useValue:true}]});

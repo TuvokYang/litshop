@@ -193,8 +193,9 @@ impl NativeTaskLane{
         match owner.projection(w,window,cx,control.chat_root_guard()){
             NativeTaskOwnerState::Ready(projection)=>{
                 self.pending=None;
-                serde_json::to_vec(&serde_json::json!({"version":1,"type":"nativeOwner.snapshot","selection":offered.public,"projection":projection}))
-                    .map(TaskPresentation::Ready).unwrap_or(TaskPresentation::Unavailable)
+                let mut snapshot=serde_json::json!({"version":1,"type":"nativeOwner.snapshot","selection":offered.public,"projection":projection});
+                if let Some(display)=projection.display.as_ref(){snapshot["display"]=serde_json::json!(display);}
+                serde_json::to_vec(&snapshot).map(TaskPresentation::Ready).unwrap_or(TaskPresentation::Unavailable)
             },
             NativeTaskOwnerState::NativeReviewRequired=>TaskPresentation::Attention,
             NativeTaskOwnerState::Unavailable=>if self.pending.is_some(){TaskPresentation::Selecting}else{TaskPresentation::Unavailable},

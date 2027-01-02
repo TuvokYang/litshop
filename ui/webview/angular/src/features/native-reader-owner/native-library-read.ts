@@ -1,12 +1,13 @@
 import { InjectionToken } from '@angular/core';
 import { isItemRevision, type LibraryItemSummary } from '../../../../src/library-contracts.js';
+import {decodeNativeCollectionTree,matchesNativeCollection,type NativeCollectionTree,type NativeCollectionSelection} from './native-collection-tree';
 import type { NativeReaderOwnerPort } from '../native-reader';
 import { decodeNativeReaderEdge,type NativeReaderEdge } from '../native-reader/native-reader-contract';
 
 export const NATIVE_READER_ENTRY='https://litshop.localhost/browser.html';
 export type NativeLibraryErrorCode='transport'|'http-stale'|'http-unavailable'|'projection'|'too-large'|'invalid-json';
 export class NativeLibraryReadError extends Error { constructor(readonly category:NativeLibraryErrorCode){super(category);} }
-export interface NativeLibraryCapability {readonly libraryPagination:boolean;readonly sealedResults:boolean}
+export interface NativeLibraryCapability {readonly libraryPagination:boolean;readonly sealedResults:boolean;readonly libraryTree?:boolean}
 export interface NativeLibraryPage {
  readonly items:LibraryItemSummary[];readonly hasMore:boolean;readonly nextToken?:string;readonly examined?:number;readonly unverified?:number;
 }
@@ -22,7 +23,7 @@ const uuid=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-(?:[0-9a-
 const count=(v:unknown,max:number):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0&&v<=max;
 const text=(v:unknown):v is string=>typeof v==='string'&&v.length<=8192&&!v.includes('\0');
 function demand(ok:unknown):asserts ok{if(!ok)throw new NativeLibraryReadError('projection');}
-type Route='capabilities'|'library'|'library/page'|'library/results'|'library/results/page'|'library/select';
+type Route='library/tree'|'library/tree/page'|'library/collection'|'library/collection/page'|'capabilities'|'library'|'library/page'|'library/results'|'library/results/page'|'library/select';
 
 /** Private WebView2 custom-protocol read subset, using the exact existing
  * native BrowserReadHost.nativeRead routes and DTO bounds. It is deliberately
@@ -30,7 +31,10 @@ type Route='capabilities'|'library'|'library/page'|'library/results'|'library/re
  * ordinary library page rules differ). No arbitrary route/address/import. */
 export class PrivateNativeLibraryReads implements NativeLibraryReadPort{
  private caps?:NativeLibraryCapability;
- private held?:{root:'library'|'results';page:NativeLibraryPage};
+ private held?:{root:'library'|'results'|'collection';page:NativeLibraryPage;selection?:NativeCollectionSelection};
+ private tree?:NativeCollectionTree;
+ private treeTokens=new Set<string>();
+ private collectionTokens=new Set<string>();
  private serial=0;
  constructor(private readonly fetchNative:typeof fetch){}
  private async request(route:Route,signal:AbortSignal,body?:Record<string,string>):Promise<unknown>{
@@ -55,20 +59,26 @@ export class PrivateNativeLibraryReads implements NativeLibraryReadPort{
   * adapter; no second native capability round trip necessary. */
  acceptCapabilities(raw:unknown):NativeLibraryCapability{
   demand(object(raw)&&raw.version===1&&raw.readOnly===true&&raw.library===true&&typeof raw.researchProgress==='boolean'&&!Object.hasOwn(raw,'independentChatCreate')&&!Object.hasOwn(raw,'libraryMetadataSearch')&&!Object.hasOwn(raw,'libraryPageRestore')&&
-   (raw.libraryPagination===undefined||raw.libraryPagination===true)&&(raw.sealedResearchResultList===undefined||raw.sealedResearchResultList===true));
-  return this.caps={libraryPagination:raw.libraryPagination===true,sealedResults:raw.sealedResearchResultList===true};
+   (raw.libraryPagination===undefined||raw.libraryPagination===true)&&(raw.libraryTree===undefined||raw.libraryTree===true&&raw.libraryPagination===true)&&(raw.sealedResearchResultList===undefined||raw.sealedResearchResultList===true));
+  if(raw.libraryTree!==true)this.retireTree();
+  return this.caps={libraryPagination:raw.libraryPagination===true,sealedResults:raw.sealedResearchResultList===true,...(raw.libraryTree===true?{libraryTree:true}:{})};
  }
  async page(root:'library'|'results',token:string|undefined,signal:AbortSignal):Promise<NativeLibraryPage>{
   const caps=this.caps;demand(caps&&(root==='library'||caps.sealedResults)&&
    (token===undefined||uuid(token)&&this.held?.root===root&&this.held.page.nextToken===token&&(root==='results'||caps.libraryPagination)));
-  const serial=++this.serial;this.held=undefined;
+  const serial=++this.serial;this.held=undefined;this.collectionTokens.clear();
   const route=root==='results'?(token===undefined?'library/results':'library/results/page'):(token===undefined?'library':'library/page');
-  const raw=await this.request(route,signal,token===undefined?undefined:{token});demand(serial===this.serial&&!signal.aborted&&object(raw)&&Array.isArray(raw.items)&&typeof raw.hasMore==='boolean');
+  const raw=await this.request(route,signal,token===undefined?undefined:{token});demand(serial===this.serial&&!signal.aborted);
+  const page=this.decodePage(raw,root,token,caps.libraryPagination);
+  this.held={root,page};return page;
+ }
+ private decodePage(raw:unknown,root:'library'|'results'|'collection',token:string|undefined,paging:boolean):NativeLibraryPage{
+  demand(object(raw)&&Array.isArray(raw.items)&&typeof raw.hasMore==='boolean');
   if(root==='results'){
    demand(exact(raw,['items','hasMore','examined','unverified'],['nextToken'])&&count(raw.examined,12)&&count(raw.unverified,raw.examined)&&raw.items.length+raw.unverified<=raw.examined&&(!raw.hasMore||raw.examined===12)&&raw.hasMore===(raw.nextToken!==undefined));
   }else{
-   demand(exact(raw,['items','hasMore'],['nextToken'])&&raw.items.length<=(caps.libraryPagination?64:256)&&
-    (caps.libraryPagination?raw.hasMore===(raw.nextToken!==undefined):raw.nextToken===undefined));
+   demand(exact(raw,['items','hasMore'],['nextToken'])&&raw.items.length<=(paging?64:256)&&
+    (paging?raw.hasMore===(raw.nextToken!==undefined):raw.nextToken===undefined));
   }
   demand(raw.nextToken===undefined||uuid(raw.nextToken)&&raw.nextToken!==token);
   const items:LibraryItemSummary[]=raw.items.map((row:unknown)=>{
@@ -77,7 +87,39 @@ export class PrivateNativeLibraryReads implements NativeLibraryReadPort{
   });
   demand(new Set(items.map(r=>r.id)).size===items.length&&(root!=='results'||items.every((r,i)=>i===0||items[i-1]!.id<r.id)));
   const page:NativeLibraryPage={items,hasMore:raw.hasMore,...(uuid(raw.nextToken)?{nextToken:raw.nextToken}:{}),...(root==='results'?{examined:raw.examined as number,unverified:raw.unverified as number}:{})};
-  this.held={root,page};return page;
+  return page;
+ }
+ retireTree():void{
+  this.serial++;this.tree=undefined;this.treeTokens.clear();this.collectionTokens.clear();
+  if(this.held?.root==='collection')this.held=undefined;
+ }
+ async treePage(token:string|undefined,signal:AbortSignal):Promise<NativeCollectionTree>{
+  demand(this.caps?.libraryTree===true&&(token===undefined||uuid(token)&&this.tree?.nextToken===token&&!this.treeTokens.has(token)));
+  const serial=++this.serial,prior=token!==undefined?this.tree:undefined;
+  if(token){this.treeTokens.add(token);}else{this.treeTokens.clear();if(this.held?.root==='collection')this.held=undefined;}
+  this.tree=undefined;
+  try{
+   const raw=await this.request(token===undefined?'library/tree':'library/tree/page',signal,token===undefined?undefined:{token});
+   demand(serial===this.serial&&!signal.aborted);
+   const tree=decodeNativeCollectionTree(raw,prior,token);
+   demand(tree&&(!tree.nextToken||!this.treeTokens.has(tree.nextToken)));
+   this.tree=tree;return tree;
+  }catch(error){if(serial===this.serial)this.retireTree();throw error;}
+ }
+ async collectionPage(selection:NativeCollectionSelection,token:string|undefined,signal:AbortSignal):Promise<NativeLibraryPage>{
+  demand(this.caps?.libraryTree===true&&matchesNativeCollection(this.tree,selection)&&
+   (token===undefined||uuid(token)&&!this.collectionTokens.has(token)&&this.held?.root==='collection'&&this.held.page.nextToken===token&&
+   this.held.selection?.collection===selection.collection&&this.held.selection.treeOwner===selection.treeOwner&&this.held.selection.organizationRevision===selection.organizationRevision));
+  const serial=++this.serial;this.held=undefined;
+  if(token===undefined)this.collectionTokens.clear();else this.collectionTokens.add(token);
+  try{
+   const raw=await this.request(token===undefined?'library/collection':'library/collection/page',signal,token===undefined?{treeOwner:selection.treeOwner,organizationRevision:selection.organizationRevision,collection:selection.collection}:{token});
+   demand(serial===this.serial&&!signal.aborted);
+   const page=this.decodePage(raw,'collection',token,true);
+   demand(!page.hasMore||page.items.length===64);
+   demand(!page.nextToken||!this.collectionTokens.has(page.nextToken));
+   this.held={root:'collection',page,selection:Object.freeze({...selection})};return page;
+  }catch(error){if(serial===this.serial)this.retireTree();throw error;}
  }
  async select(row:LibraryItemSummary,signal:AbortSignal):Promise<unknown>{
   demand(this.held?.page.items.some(r=>r.id===row.id&&r.revision===row.revision&&r.title===row.title));

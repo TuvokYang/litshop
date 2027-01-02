@@ -61,6 +61,10 @@ impl Route{
             "capabilities"=>(Get,Self::Capabilities),
             "agent/settings"=>(Get,Self::AgentSettings),
             "library"=>(Get,Self::Library("library")),
+            "library/tree"=>(Get,Self::Library("library/tree")),
+            "library/tree/page"=>(Post,Self::Library("library/tree/page")),
+            "library/collection"=>(Post,Self::Library("library/collection")),
+            "library/collection/page"=>(Post,Self::Library("library/collection/page")),
             "library/page"=>(Post,Self::Library("library/page")),
             "library/results"=>(Get,Self::Library("library/results")),
             "library/results/page"=>(Post,Self::Library("library/results/page")),
@@ -405,7 +409,7 @@ impl Owned{
             ("researchProgressCoordinatorEvents",ready&&c.research_progress_events&&c.research_coordinator_progress&&c.research_progress_coordinator_events),
         ];
         if r.keys().any(|k|k!="researchProgress"&&!flags.iter().any(|(name,_)|*name==k)){return Err(E::Unavailable)}
-        let mut base=json!({"version":1,"readOnly":true,"library":true,"libraryPagination":true,"researchProgress":ready});
+        let mut base=json!({"version":1,"readOnly":true,"library":true,"libraryPagination":true,"libraryTree":true,"researchProgress":ready});
         if ready{base["researchPagination"]=json!(true)}
         if let Some(lane)=self.settings.as_mut(){
             let bound=self.scope.native_webview_selected_chat_root().ok();
@@ -549,6 +553,85 @@ mod tests{
         assert_eq!(witness.verify_current(&||true),Err(E::Stale));
         assert!(matches!(witness.reopen(&||true,NativeWebviewLocale::EnUs),Err(E::Stale)));
         assert_eq!(std::fs::read_dir(&config)?.count(),0);
+        Ok(())
+    }
+
+    #[test]
+    fn native_collection_tree_exact_counts_occurrences_and_scope_fences()->anyhow::Result<()>{
+        use litshop_core::{CollectionDefinition,Metadata,collection_membership_key};
+        let t=tempfile::tempdir()?;let root=t.path().canonicalize()?.join("library");
+        let mut lib=Library::open(&root)?;
+        let original=lib.organization()?.snapshot();let mut desired=original.clone();
+        let parent=uuid::Uuid::new_v4().to_string();let child=uuid::Uuid::new_v4().to_string();
+        let dead=uuid::Uuid::new_v4().to_string();
+        desired.collections.push(CollectionDefinition{id:parent.clone(),parent_id:None,name:"A Root".into(),deleted:false});
+        desired.collections.push(CollectionDefinition{id:child.clone(),parent_id:Some(parent.clone()),name:"Nested".into(),deleted:false});
+        desired.collections.push(CollectionDefinition{id:dead.clone(),parent_id:None,name:"Deleted collection".into(),deleted:true});
+        for i in 0..129{desired.collections.push(CollectionDefinition{id:uuid::Uuid::new_v4().to_string(),parent_id:None,name:format!("Z {i:03}"),deleted:false});}
+        lib.apply_organization_snapshot(&original,&desired)?;
+        let pkey=collection_membership_key(&parent)?;let ckey=collection_membership_key(&child)?;let dkey=collection_membership_key(&dead)?;
+        let mut members=Vec::new();
+        for n in 0..66{
+            let mut collections=vec![pkey.clone()];if n==0{collections.push(ckey.clone());}
+            let item=lib.create_with_metadata(&format!("Classified {n:03}"),Metadata{collections,..Default::default()})?;
+            members.push(item);
+        }
+        let unfiled=lib.create("Unfiled")?;
+        let legacy=lib.create_with_metadata("Legacy",Metadata{collections:vec!["legacy collection label".into()],..Default::default()})?;
+        let orphan=lib.create_with_metadata("Orphan",Metadata{collections:vec![dkey],..Default::default()})?;
+        let mut d=NativeWebviewReadDispatcher::new(ReadScope::open(&root,None)?,NativeWebviewLocale::EnUs);
+        d.enable_reader_selection_receipts(&||true)?;
+        let caps=get(&mut d,"capabilities")?;assert_eq!(caps["libraryTree"],true);
+        let first=get(&mut d,"library/tree")?;assert_eq!(first["total"],69);assert_eq!(first["unclassified"],3);
+        let rows=first["collections"].as_array().unwrap();assert_eq!(rows.len(),128);assert_eq!(rows[0]["id"],parent);
+        assert!(!rows.iter().any(|x|x["id"]==child||x["id"]==dead));assert_eq!(first["hasMore"],true);
+        let token=first["nextToken"].as_str().unwrap().to_owned();
+        let tree_owner=first["treeOwner"].as_str().unwrap().to_owned();let org_revision=first["organizationRevision"].as_str().unwrap().to_owned();
+        let req=|collection:&str|json!({"treeOwner":tree_owner,"organizationRevision":org_revision,"collection":collection});
+        assert_eq!(post(&mut d,"library/collection",req(&child)),Err(E::Stale));
+        assert_eq!(post(&mut d,"library/collection",req(&dead)),Err(E::Stale));
+        let mut other=NativeWebviewReadDispatcher::new(ReadScope::open(&root,None)?,NativeWebviewLocale::EnUs);
+        assert_eq!(post(&mut other,"library/collection",req(&parent)),Err(E::Stale));
+        assert_eq!(post(&mut other,"library/tree/page",json!({"token":token})),Err(E::Stale));
+        let last=post(&mut d,"library/tree/page",json!({"token":token}))?;
+        let rows=last["collections"].as_array().unwrap();assert_eq!(rows.len(),3);
+        assert_eq!(rows.last().unwrap()["id"],child);assert_eq!(rows.last().unwrap()["parentId"],parent);assert_eq!(last["hasMore"],false);
+        assert_eq!(last["total"],69);assert_eq!(last["unclassified"],3);
+        assert!(!last.to_string().contains(root.to_str().unwrap()));
+        assert_eq!(post(&mut d,"library/collection",json!({"treeOwner":tree_owner,"organizationRevision":org_revision,"collection":parent,"path":"outside"})),Err(E::Invalid));
+        let page=post(&mut d,"library/collection",req(&parent))?;
+        assert_eq!(page["items"].as_array().unwrap().len(),64);let page_token=page["nextToken"].as_str().unwrap().to_owned();
+        assert_ne!(page_token,token);let prior=&page["items"][0];
+        let end=post(&mut d,"library/collection/page",json!({"token":page_token}))?;
+        assert_eq!(end["items"].as_array().unwrap().len(),2);assert_eq!(end["hasMore"],false);
+        assert_eq!(post(&mut d,"library/select",json!({"itemId":prior["id"],"revision":prior["revision"]})),Err(E::Stale));
+        let new=&end["items"][0];
+        assert!(post(&mut d,"library/select",json!({"itemId":new["id"],"revision":new["revision"]})).is_ok());
+        assert_eq!(post(&mut d,"library/collection/page",json!({"token":page_token})),Err(E::Stale));
+        let nested=post(&mut d,"library/collection",req(&child))?;
+        assert_eq!(nested["items"].as_array().unwrap().len(),1);assert_eq!(nested["items"][0]["id"],members[0]);
+        let unknown=post(&mut d,"library/collection",req("unclassified"))?;
+        let actual:std::collections::BTreeSet<_>=unknown["items"].as_array().unwrap().iter().map(|row|row["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(actual,[unfiled.clone(),legacy,orphan].into_iter().collect());
+        let selected=&unknown["items"][0];
+        post(&mut d,"library/select",json!({"itemId":selected["id"],"revision":selected["revision"]}))?;
+        let receipt=d.take_library_selection(&||true).expect("actual collection selection receipt");
+        // Actual live membership updates invalidate held organization/index
+        // snapshots and row authority, even without a collection rename.
+        lib.set_collection_membership(&unfiled,lib.load(&unfiled)?.revision,&parent,true)?;
+        assert!(receipt.claim(&root).is_err());
+        assert_eq!(post(&mut d,"library/collection",req("unclassified")),Err(E::Stale));
+        let fresh=get(&mut d,"library/tree")?;assert_eq!(fresh["total"],69);assert_eq!(fresh["unclassified"],2);
+        assert_ne!(fresh["treeOwner"],tree_owner);
+        let fresh_members=post(&mut d,"library/collection",json!({"treeOwner":fresh["treeOwner"],"organizationRevision":fresh["organizationRevision"],"collection":"unclassified"}))?;
+        let row=&fresh_members["items"][0];
+        post(&mut d,"library/select",json!({"itemId":row["id"],"revision":row["revision"]}))?;
+        let admitted=d.take_library_selection(&||true).expect("fresh collection receipt").claim(&root)?;
+        admitted.verify_library(&root)?;
+        lib.rename_collection(lib.organization()?.revision,&parent,"Renamed root")?;
+        assert!(admitted.verify_library(&root).is_err());
+        assert_eq!(post(&mut d,"library/tree/page",json!({"token":token})),Err(E::Stale));
+        assert_eq!(post(&mut d,"library/collection",req(&parent)),Err(E::Stale));
         Ok(())
     }
 

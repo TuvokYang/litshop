@@ -1,6 +1,7 @@
 import { DestroyRef, Injectable, InjectionToken, inject, signal } from '@angular/core';
 import { BrowserReadHost, previewErrorCategory, type BrowserCapabilities, type LibraryPage, type SealedResultLibraryPage } from '../../../src/browser-host.js';
 import { decodeLibraryHostMessage, matchLibraryIntent, type LibraryHostMessage, type LibraryIntent, type LibrarySnapshot, type LibraryItemSummary } from '../../../src/library-contracts.js';
+import {matchesNativeCollection,type NativeCollectionTree,type NativeCollectionSelection,type NativeCollectionTreePort} from '../features/native-reader-owner/native-collection-tree';
 import type { LibraryOwnerPort } from './library-owner';
 
 export interface LibraryPortSelection {
@@ -25,6 +26,15 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
   readonly error = this.errorState.asReadonly();
   private readonly resultState = signal<{ root: boolean; unverified?: number }>({ root: false });
   readonly result = this.resultState.asReadonly();
+  private readonly treeState=signal<NativeCollectionTree|null>(null);
+  readonly collectionTree=this.treeState.asReadonly();
+  private readonly collectionState=signal<NativeCollectionSelection|null>(null);
+  readonly selectedCollection=this.collectionState.asReadonly();
+  private treePort():NativeCollectionTreePort|undefined{
+    const port=this.backend as BrowserReadHost&Partial<NativeCollectionTreePort>;
+    return this.backend.hostMode==='native-read'&&this.caps?.libraryTree===true&&
+      typeof port.readLibraryTree==='function'&&typeof port.readLibraryCollection==='function'?port as NativeCollectionTreePort:undefined;
+  }
   private listener?: (message: unknown) => void;
   private page?: LibraryPage;
   private depth = 0;
@@ -64,7 +74,8 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
         const token = this.page?.nextToken;
         if (token) {
           const depth = this.depth + 1, query = this.page?.query;
-          void this.work(signal => this.resultState().root ? this.loadSealed(signal, token, undefined, depth) : this.loadPage(signal, token, query, undefined, depth));
+          const collection=this.collectionState();
+          void this.work(signal => collection?this.loadCollection(signal,collection,token,depth):this.resultState().root ? this.loadSealed(signal, token, undefined, depth) : this.loadPage(signal, token, query, undefined, depth));
         }
         break;
       }
@@ -78,6 +89,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     }
   }
   selection(): LibraryPortSelection {
+    if(this.collectionState())return {}; // private tree witness is never persisted
     return {
       ...(this.resultState().root ? { sealedResults: true as const } : this.page?.restoreToken ? { restoreToken: this.page.restoreToken } : {}),
       ...(this.snapshot?.selectedItemId ? { itemId: this.snapshot.selectedItemId } : {}),
@@ -98,14 +110,14 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
         this.previousRevisionState() !== expectedRevision ||
         this.snapshot?.viewRevision !== expectedRevision ||
         this.caps?.libraryPagination !== true || this.depth < 1 || this.depth > 129) return false;
-    const target = this.depth - 1, sealed = this.resultState().root;
+    const target = this.depth - 1, sealed = this.resultState().root,collection=this.collectionState(),treePort=this.treePort();
     void this.work(async signal => {
       this.retire();
-      let page: LibraryPage = sealed ? await this.backend.sealedResults(undefined, signal) : await this.backend.library(signal);
+      let page: LibraryPage = collection&&treePort?await treePort.readLibraryCollection(collection,undefined,signal):sealed ? await this.backend.sealedResults(undefined, signal) : await this.backend.library(signal);
       if (!this.current(signal)) return;
       let at=0;
       while (at<target && page.nextToken) {
-        page = sealed ? await this.backend.sealedResults(page.nextToken, signal) : await this.backend.library(signal, page.nextToken);
+        page = collection&&treePort?await treePort.readLibraryCollection(collection,page.nextToken,signal):sealed ? await this.backend.sealedResults(page.nextToken, signal) : await this.backend.library(signal, page.nextToken);
         if (!this.current(signal)) return;
         at++;
       }
@@ -127,6 +139,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     this.active?.abort();
     this.active = undefined;
     this.caps = undefined;
+    this.treeState.set(null);this.collectionState.set(null);
     this.retire();
     this.errorState.set(null);
     this.state.set('idle');
@@ -154,6 +167,44 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
       await this.loadSealed(signal, undefined, itemId);
     });
   }
+  openCollection(selection:NativeCollectionSelection):boolean{
+    if(this.closed||!this.listener||this.state()==='loading'||!this.treePort()||!matchesNativeCollection(this.treeState()??undefined,selection))return false;
+    void this.work(signal=>this.loadCollection(signal,selection));return true;
+  }
+  moreCollections(tree:NativeCollectionTree,token:string):boolean{
+    const port=this.treePort();
+    if(this.closed||!this.listener||this.state()==='loading'||!port||tree!==this.treeState()||tree.nextToken!==token)return false;
+    const selected=this.snapshot?.selectedItemId;
+    void this.work(async signal=>{
+      // The physical read retires the attachment receipt even though the
+      // issued literature page remains current. Renew only the held row.
+      const next=await port.readLibraryTree(token,signal);
+      if(!this.current(signal))return;this.treeState.set(next);
+      const row=this.page?.items.find(r=>r.id===selected);
+      if(row)await this.select(signal,row);
+    });return true;
+  }
+  refreshCollections():boolean{
+    if(this.closed||!this.listener||this.state()==='loading'||!this.treePort())return false;
+    // Fresh All establishes the actual native library before tree discovery.
+    // Never replay opaque old tree owner/tokens after a stale org revision.
+    this.treeState.set(null);
+    void this.openAll();return true;
+  }
+  private async ensureTree(signal:AbortSignal):Promise<void>{
+    const port=this.treePort();if(!port||this.treeState())return;
+    try{const tree=await port.readLibraryTree(undefined,signal);if(this.current(signal))this.treeState.set(tree);}
+    catch(error){if(this.current(signal)){this.treeState.set(null);this.errorState.set(previewErrorCategory(error));}}
+  }
+  private async loadCollection(signal:AbortSignal,selection:NativeCollectionSelection,token?:string,depth=0):Promise<void>{
+    const port=this.treePort();
+    if(!port||!matchesNativeCollection(this.treeState()??undefined,selection))throw Error('Collection unavailable');
+    this.retire();this.resultState.set({root:false});this.collectionState.set(null);
+    const page=await port.readLibraryCollection(selection,token,signal);
+    if(!this.current(signal))return;
+    this.page=page;this.depth=depth;this.collectionState.set(selection);
+    if(page.items[0])await this.select(signal,page.items[0]);else this.project();
+  }
   private work(action: (signal: AbortSignal) => Promise<void>): Promise<void> {
     this.active?.abort();
     const request = this.active = new AbortController();
@@ -163,6 +214,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
       if (this.current(request.signal)) this.state.set('ready');
     }, error => {
       if (this.current(request.signal)) {
+        if(this.collectionState()||this.caps?.libraryTree){this.treeState.set(null);this.collectionState.set(null);this.retire();}
         this.errorState.set(previewErrorCategory(error));
         this.state.set('error');
       }
@@ -183,7 +235,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     // Retire previous page authority synchronously before the real owner
     // advances its cursor. Loading is reported separately, never fake zero.
     this.retire();
-    this.resultState.set({ root: false });
+    this.resultState.set({ root: false });this.collectionState.set(null);
     let page: LibraryPage | undefined;
     let reset = false;
     if (restore?.token) {
@@ -197,6 +249,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     if (!this.current(signal)) return;
     this.page = page;
     this.depth = depth;
+    await this.ensureTree(signal);if(!this.current(signal))return;
     const item = restore?.itemId ? page.items.find(row => row.id === restore.itemId) : restore?.token ? undefined : page.items[0];
     if (item) await this.select(signal, item);
     else this.project();
@@ -204,13 +257,14 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
   }
   private async loadSealed(signal: AbortSignal, token?: string, itemId?: string, depth = 0): Promise<void> {
     this.retire();
-    this.resultState.set({ root: true });
+    this.resultState.set({ root: true });this.collectionState.set(null);
     const page = await this.backend.sealedResults(token, signal);
     if (!this.current(signal)) return;
     this.sealed = page;
     this.page = page;
     this.depth = depth;
     this.resultState.set({ root: true, unverified: page.unverified });
+    await this.ensureTree(signal);if(!this.current(signal))return;
     const item = itemId ? page.items.find(row => row.id === itemId) : page.items[0];
     if (item) await this.select(signal, item);
     else this.project();
@@ -244,7 +298,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     if (this.closed) return;
     this.closed = true;
     this.active?.abort();
-    this.snapshot = undefined;
+    this.snapshot = undefined;this.treeState.set(null);this.collectionState.set(null);
     this.depth = 0;
     this.previousRevisionState.set(null);
     this.page = undefined;

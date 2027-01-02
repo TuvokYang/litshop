@@ -16,7 +16,16 @@ export interface NativeTaskProjection{
  revision:number;kind:NativeTaskKind;
  canConnect:boolean;canSend:boolean;canStop:boolean;canClose:boolean;canReviewTask:false;canCancelTask:false;
 }
-export interface NativeTaskSnapshot{version:1;type:'nativeOwner.snapshot';selection:NativeTaskSelection;projection:NativeTaskProjection}
+export interface NativeTaskDisplayContext {
+ used:number;size:number;tools?:number;conversation?:number;systemPrompt?:number;mcp?:number;unclassified?:number;
+}
+export interface NativeTaskDisplayCapabilities {text:boolean;image:boolean;embeddedResource:boolean;audio:boolean}
+export interface NativeTaskDisplay {
+ /** Same exact action observation; runtimeRevision is display-only. */
+ revision:number;runtimeRevision:string;model?:string;thinking?:string;context?:NativeTaskDisplayContext;
+ rounds?:number;toolCalls?:number;averageWallTps?:number;capabilities?:NativeTaskDisplayCapabilities;cacheWarning?:boolean;
+}
+export interface NativeTaskSnapshot{version:1;type:'nativeOwner.snapshot';selection:NativeTaskSelection;projection:NativeTaskProjection;display?:NativeTaskDisplay}
 export interface NativeTaskReceipt{revision:number;outcome:'prompt_admitted'|'requested'|'review_opened'|'unknown'}
 /** No transport implementation/default fetch/global message listener here.
  * Only a real physical owner can inject this specific closed port. */
@@ -26,6 +35,11 @@ export interface NativeTaskPort {
 }
 const obj=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const keys=(x:Record<string,unknown>,required:readonly string[])=>required.every(k=>Object.hasOwn(x,k))&&Object.keys(x).length===required.length;
+const fields=(x:Record<string,unknown>,required:readonly string[],optional:readonly string[])=>required.every(k=>Object.hasOwn(x,k))&&Object.keys(x).every(k=>required.includes(k)||optional.includes(k));
+const count=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>=0;
+const runtimeRevision=(x:unknown):x is string=>typeof x==='string'&&/^(?:0|[1-9][0-9]{0,19})$/.test(x)&&BigInt(x)<=18446744073709551615n;
+const label=(x:unknown):x is string=>typeof x==='string'&&x.length>0&&x===x.trim()&&new TextEncoder().encode(x).length<=96&&
+ /^[\p{Alphabetic}\p{Number} _().+,%·-]+$/u.test(x)&&!/(?:sk[-_]|aiza|ghp_|gho_|github_pat_)/i.test(x)&&!(x.length>=32&&/^[0-9a-f-]+$/i.test(x));
 const revision=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>0;
 const decimal=(x:unknown):x is string=>typeof x==='string'&&/^[1-9][0-9]{0,19}$/.test(x)&&BigInt(x)<=18446744073709551615n;
 const uuid=(x:unknown):x is string=>typeof x==='string'&&x!=='00000000-0000-0000-0000-000000000000'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
@@ -42,8 +56,61 @@ export function decodeNativeTaskSelection(raw:unknown):NativeTaskSelection|undef
 }
 const same=(a:NativeTaskSelection|undefined,b:NativeTaskSelection|undefined)=>JSON.stringify(a)===JSON.stringify(b);
 const actorKey=(s:NativeTaskSelection)=>s.kind==='independent'?'chat/'+s.chatId:s.kind+'/'+s.projectId+'/'+s.generation+'/'+(s.kind==='task'?s.taskId:s.conversationId);
+/** Mirror the exact serde display contract. Optional keys are absent, never
+ * null/raw profile IDs/paths/model credentials. Over-window usage is real and
+ * allowed; the ring, not the underlying count, clamps to 100%. */
+function decodeDisplayContext(raw:unknown):NativeTaskDisplayContext|undefined {
+ const breakdown=['tools','conversation','systemPrompt','mcp','unclassified'] as const;
+ if(!obj(raw)||!fields(raw,['used','size'],breakdown)||!count(raw.used)||!revision(raw.size))return;
+ const out:NativeTaskDisplayContext={used:raw.used,size:raw.size};
+ const present=breakdown.filter(k=>Object.hasOwn(raw,k));
+ if(present.length){
+  if(!present.includes('unclassified')||present.length<2||!present.every(k=>count(raw[k])))return;
+  if(present.reduce((sum,k)=>sum+BigInt(raw[k] as number),0n)!==BigInt(raw.used))return;
+  for(const k of present)out[k]=raw[k] as number;
+ }
+ return out;
+}
+export function decodeNativeTaskDisplay(raw:unknown,actionRevision:number):NativeTaskDisplay|undefined {
+ if(!obj(raw)||!fields(raw,['revision','runtimeRevision'],['model','thinking','context','rounds','toolCalls','averageWallTps','capabilities','cacheWarning'])||
+  !revision(raw.revision)||raw.revision!==actionRevision||!runtimeRevision(raw.runtimeRevision))return;
+ const display:NativeTaskDisplay={revision:raw.revision,runtimeRevision:raw.runtimeRevision};
+ for(const k of ['model','thinking'] as const)if(Object.hasOwn(raw,k)){if(!label(raw[k]))return;display[k]=raw[k];}
+ for(const k of ['rounds','toolCalls'] as const)if(Object.hasOwn(raw,k)){if(!count(raw[k]))return;display[k]=raw[k];}
+ if(Object.hasOwn(raw,'averageWallTps')){const rate=raw.averageWallTps;if(typeof rate!=='number'||!Number.isFinite(rate)||rate<0||rate>Number.MAX_SAFE_INTEGER)return;display.averageWallTps=rate;}
+ if(Object.hasOwn(raw,'context')){const ctx=decodeDisplayContext(raw.context);if(!ctx)return;display.context=ctx;}
+ if(Object.hasOwn(raw,'capabilities')){
+  const caps=raw.capabilities;
+  if(!obj(caps)||!keys(caps,['text','image','embeddedResource','audio'])||typeof caps.text!=='boolean'||typeof caps.image!=='boolean'||typeof caps.embeddedResource!=='boolean'||typeof caps.audio!=='boolean')return;
+  display.capabilities={text:caps.text,image:caps.image,embeddedResource:caps.embeddedResource,audio:caps.audio};
+ }
+ if(Object.hasOwn(raw,'cacheWarning')){if(typeof raw.cacheWarning!=='boolean')return;display.cacheWarning=raw.cacheWarning;}
+ return display;
+}
+/** Within the same admitted action revision only display telemetry may
+ * advance, and only for unchanged selection/action rights. The runtime
+ * revision is monotonic *within that observation*, exactly as Rust's host
+ * gate; a strictly newer action revision may be a reconnected runtime.
+ * Callers still own independent consumed-revision + physical offer fences. */
+export function nativeTaskSnapshotAdvances(previous:NativeTaskSnapshot|undefined,next:NativeTaskSnapshot):boolean {
+ if(!previous)return true;
+ const old=previous.projection.revision,rev=next.projection.revision;
+ if(rev!==old)return rev>old;
+ if(!same(previous.selection,next.selection)||JSON.stringify(previous.projection)!==JSON.stringify(next.projection))return false;
+ const before=previous.display,after=next.display;
+ if(!before||!after)return true;
+ const priorRuntime=BigInt(before.runtimeRevision),runtime=BigInt(after.runtimeRevision);
+ return runtime>priorRuntime||runtime===priorRuntime&&JSON.stringify(before)===JSON.stringify(after);
+}
+/** Internal monotonic witness only, never rendered or supplied as authority.
+ * An absent display retracts the visible values but cannot forget the last
+ * reported runtime revision within the same action observation. */
+export function nativeTaskSnapshotWitness(previous:NativeTaskSnapshot|undefined,next:NativeTaskSnapshot):NativeTaskSnapshot {
+ return !next.display&&previous?.projection.revision===next.projection.revision&&previous.display?
+  {...next,display:previous.display}:next;
+}
 export function decodeNativeTaskSnapshot(raw:unknown):NativeTaskSnapshot|undefined{
- if(!obj(raw)||!keys(raw,['version','type','selection','projection'])||raw.version!==1||raw.type!=='nativeOwner.snapshot')return;
+ if(!obj(raw)||!fields(raw,['version','type','selection','projection'],['display'])||raw.version!==1||raw.type!=='nativeOwner.snapshot')return;
  const selection=decodeNativeTaskSelection(raw.selection),p=raw.projection;
  if(!selection||!obj(p)||!keys(p,['revision','kind','canConnect','canSend','canStop','canClose','canReviewTask','canCancelTask'])||!revision(p.revision)||
   typeof p.canConnect!=='boolean'||p.canReviewTask!==false||p.canCancelTask!==false||typeof p.canSend!=='boolean'||typeof p.canStop!=='boolean'||typeof p.canClose!=='boolean'||p.canSend&&p.canStop)return;
@@ -53,7 +120,9 @@ export function decodeNativeTaskSnapshot(raw:unknown):NativeTaskSnapshot|undefin
   (kind==='pending_task'||kind==='running_task')&&(p.canConnect||p.canSend||p.canStop||p.canClose)||
   p.canConnect&&(kind!=='coordinator'&&kind!=='manual'&&kind!=='independent'||p.canSend||p.canStop||p.canClose))return;
  if(kind!=='coordinator'&&kind!=='independent'&&kind!=='manual'&&kind!=='pending_task'&&kind!=='running_task')return;
- return {version:1,type:'nativeOwner.snapshot',selection,projection:{revision:p.revision,kind,canConnect:p.canConnect,canSend:p.canSend,canStop:p.canStop,canClose:p.canClose,canReviewTask:false,canCancelTask:false}};
+ const display=Object.hasOwn(raw,'display')?decodeNativeTaskDisplay(raw.display,p.revision):undefined;
+ if(Object.hasOwn(raw,'display')&&(!display||p.canConnect||kind==='pending_task'||kind==='running_task'))return;
+ return {version:1,type:'nativeOwner.snapshot',selection,projection:{revision:p.revision,kind,canConnect:p.canConnect,canSend:p.canSend,canStop:p.canStop,canClose:p.canClose,canReviewTask:false,canCancelTask:false},...(display?{display}:{})};
 }
 export function decodeNativeTaskReceipt(raw:unknown):NativeTaskReceipt|undefined{
  if(!obj(raw)||!keys(raw,['revision','outcome'])||!revision(raw.revision)||raw.outcome!=='prompt_admitted'&&raw.outcome!=='requested'&&raw.outcome!=='review_opened'&&raw.outcome!=='unknown')return;
@@ -80,6 +149,7 @@ export interface NativeTaskUiState{
 export class NativeTaskController{
  private selection?:NativeTaskSelection;
  private snapshot?:NativeTaskSnapshot;
+ private observed?:NativeTaskSnapshot;
  private binding:object={};
  private highest=0;
  private consumed=0;
@@ -96,12 +166,17 @@ export class NativeTaskController{
  /** Physical host withdraws the exact offered view (conceal/route/read
   * invalidation). Retain drafts and consumed high water, not stale rights. */
  invalidate(){if(this.dead)return;this.binding={};this.snapshot=undefined;this.selecting=false;this.changed();}
- dispose(){this.dead=true;this.binding={};this.selection=undefined;this.snapshot=undefined;this.drafts.clear();this.uncertain.clear();}
+ dispose(){this.dead=true;this.binding={};this.selection=undefined;this.snapshot=undefined;this.observed=undefined;this.drafts.clear();this.uncertain.clear();}
  apply(raw:unknown):boolean{
   const next=decodeNativeTaskSnapshot(raw);
   if(this.dead||!next||!same(next.selection,this.selection)||next.projection.revision<this.highest)return false;
-  if(next.projection.revision===this.highest){return !!this.snapshot&&JSON.stringify(this.snapshot)===JSON.stringify(next)}
-  this.highest=next.projection.revision;this.snapshot=next;this.changed();return true;
+  if(next.projection.revision===this.highest){
+   if(!this.snapshot)return false;
+   if(JSON.stringify(this.snapshot)===JSON.stringify(next))return true;
+   if(next.projection.revision<=this.consumed)return false;
+  }
+  if(!nativeTaskSnapshotAdvances(this.observed,next))return false;
+  this.highest=next.projection.revision;this.snapshot=next;this.observed=nativeTaskSnapshotWitness(this.observed,next);this.changed();return true;
  }
  /** Explicit user-selected retained row only. Never call from polling/render.
   * Host must validate against its own actual read receipt and native owner. */
