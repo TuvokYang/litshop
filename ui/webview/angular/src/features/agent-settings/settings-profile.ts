@@ -10,16 +10,6 @@ export class SettingsProfile {
  protected readonly store=inject(AgentSettingsStore);
  private readonly buttons=viewChildren<ElementRef<HTMLButtonElement>>('tabButton');
  protected navigate(event:KeyboardEvent):void {
-  const controls=this.buttons(),at=controls.findIndex(b=>b.nativeElement===event.target);
-  if(at<0)return;
-  let next:number;
-  switch(event.key){
-   case 'ArrowLeft':next=(at+controls.length-1)%controls.length;break;
-   case 'ArrowRight':next=(at+1)%controls.length;break;
-   case 'Home':next=0;break;
-   case 'End':next=controls.length-1;break;
-   default:return;
-  }
-  event.preventDefault();const tab=this.profile().tabs[next];if(tab){this.store.selectTab(this.profile(),tab.key);controls[next]?.nativeElement.focus();}
+  this.store.navigateTabs(this.profile(),event,this.buttons().map(b=>b.nativeElement));
  }
 }

@@ -1,0 +1,31 @@
+@let c=card();
+<div class="research-board-card-title">
+  @if(c.presentation.role){<span class="research-board-role-icon role-{{c.presentation.role}}" aria-hidden="true"></span>}
+  <span class="research-board-name">{{c.title}}</span>
+  <svg class="research-board-ring" viewBox="0 0 32 32" aria-hidden="true">
+    <circle class="track" cx="16" cy="16" r="13" fill="none" stroke-width="2"/>
+    @if(c.presentation.todoFraction){<circle class="value" cx="16" cy="16" r="13" fill="none" stroke-width="2" pathLength="100" [attr.stroke-dasharray]="c.ringValue" transform="rotate(-90 16 16)"/>}
+    <text x="16" y="16" text-anchor="middle" dominant-baseline="central">{{c.ring}}</text>
+  </svg>
+</div>
+<div class="research-board-card-state">
+  <span class="research-board-state">{{c.presentation.status}}</span>
+  @if(c.latest){<small class="research-board-metric-basis">{{c.latest}}</small>}
+</div>
+@if(c.metrics.length){
+  <div class="research-board-card-metrics">
+    @for(m of c.metrics;track $index){
+      <span class="research-board-card-metric" [title]="m.tooltip">
+        @if(m.label){<span class="research-board-metric-key">{{m.label}}</span>}
+        <span class="research-board-metric-value">{{m.value}}</span>
+      </span>
+    }
+  </div>
+}
+@if(c.presentation.summary){<span class="research-board-card-summary" [title]="c.summaryTooltip">{{c.presentation.summary}}</span>}
+@if(c.blockers){<span class="research-board-card-taskline">{{c.blockers}}</span>}
+@if(c.todos.length){
+  <div class="research-board-main-todos">
+    @for(todo of c.todos;track $index){<span class="research-board-main-todo state-{{todo.status}}">{{todo.title}}</span>}
+  </div>
+}

@@ -1,0 +1,62 @@
+:host {
+  display: block;
+  position: relative;
+  z-index: 4;
+  min-width: 0;
+  min-height: 0;
+  cursor: col-resize;
+  background: var(--surface);
+}
+
+:host([hidden]) {
+  display: none;
+}
+
+.workbench-panel-divider {
+  position: absolute;
+  inset: 0;
+  outline: none;
+  touch-action: none;
+}
+
+.workbench-panel-divider:hover,
+.workbench-panel-divider:focus-visible {
+  background: var(--com-hover, var(--hover));
+}
+
+:host .browser-sidebar-fold {
+  position: absolute;
+  top: 6px;
+  left: -6px;
+  width: 17px;
+  height: 23px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  background: var(--surface);
+}
+
+:host([data-edge="right"]) .browser-sidebar-fold {
+  left: auto;
+  right: -6px;
+}
+
+:host(:hover) .browser-sidebar-fold,
+:host(:focus-within) .browser-sidebar-fold,
+:host([data-collapsed="true"]) .browser-sidebar-fold {
+  opacity: 1;
+}
+
+:host .browser-sidebar-fold .browser-glyph {
+  width: 12px;
+  height: 12px;
+  transform: rotate(180deg);
+}
+
+:host([data-edge="left"][data-collapsed="true"]) .browser-sidebar-fold .browser-glyph,
+:host([data-edge="right"][data-collapsed="false"]) .browser-sidebar-fold .browser-glyph {
+  transform: none;
+}

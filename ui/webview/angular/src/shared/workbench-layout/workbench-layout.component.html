@@ -1,0 +1,56 @@
+<div
+  class="browser-shell workbench-layout"
+  [attr.data-mode]="mode()"
+  [attr.data-sidebar-collapsed]="layout.geometry().left.collapsed"
+>
+  <header class="browser-header workbench-header">
+    <ng-content select="[workbench-header]" />
+  </header>
+  <div
+    #body
+    class="browser-workbench-body workbench-panels"
+    [style.grid-template-columns]="layout.geometry().columns"
+  >
+    <nav class="browser-nav workbench-rail" [style.width.px]="layout.geometry().rail">
+      <ng-content select="[workbench-rail]" />
+    </nav>
+    <aside
+      class="browser-sidebar workbench-sidebar"
+      [id]="layoutId() + '-left'"
+      [hidden]="layout.geometry().left.collapsed"
+    >
+      <ng-content select="[workbench-sidebar]" />
+    </aside>
+    <lit-panel-splitter
+      class="workbench-split-left"
+      edge="left"
+      [controls]="layoutId() + '-left'"
+      [label]="leftLabel()"
+      [collapseLabel]="collapseLeft()"
+      [expandLabel]="expandLeft()"
+    />
+    <section class="browser-surface workbench-surface">
+      <div class="workbench-primary" [attr.data-surface]="surface()">
+        <ng-content select="[workbench-main]" />
+      </div>
+    </section>
+    <lit-panel-splitter
+      class="workbench-split-right"
+      edge="right"
+      [controls]="layoutId() + '-right'"
+      [label]="rightLabel()"
+      [collapseLabel]="collapseRight()"
+      [expandLabel]="expandRight()"
+    />
+    <aside
+      class="workbench-inspector"
+      [id]="layoutId() + '-right'"
+      [hidden]="!layout.geometry().right.present || layout.geometry().right.collapsed"
+    >
+      <ng-content select="[workbench-inspector]" />
+    </aside>
+  </div>
+  <footer class="browser-global-status workbench-status">
+    <ng-content select="[workbench-status]" />
+  </footer>
+</div>

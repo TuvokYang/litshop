@@ -40,7 +40,7 @@ export class AgentSettingsStore {
        options:[...new Set([...(row.allowedModes??[]),row.mode])].map(value=>({value,label:modeNames[lang][value],disabled:value==='reviewer'&&row.reviewerAvailable!==true})),source:s,operation:row.operation}:undefined,
     })):undefined;
     const pending=s?.pending?{title:s.pending.title,target:s.pending.target,description:s.pending.description,category:operationNames[lang][s.pending.operation]+' · '+t[s.pending.scope],options:s.pending.options.map(o=>btn(o.label,s,{kind:'answer_permission',reviewId:s.pending!.id,reviewRevision:s.pending!.revision,optionId:o.id},busy||!s.capabilities.reviewPending))}:undefined;
-    return {lang,t,module,nav,profiles,empty,add,bindings,groups,rules,policy,showPolicy:!!s?.scope?.workspaceId,pending};
+    return {lang,t,module,nav,profiles,empty,add,bindings,groups,rules,policy,searchIcon:'icons/search.svg',addIcon:'icons/model-add.svg',showPolicy:!!s?.scope?.workspaceId,pending};
   });
   setOwner(trusted:boolean):void{if(trusted!==this.owner){this.owner=trusted;this.clear();}}
   accept(raw:unknown):boolean{
@@ -61,6 +61,22 @@ export class AgentSettingsStore {
     this.expanded.update(values=>{const next=new Set(values);if(open)next.add(profile.id);else next.delete(profile.id);return next;});
   }
   selectTab(profile:ProfileView,tab:ProfileTab):void{if(profile.source===this.state())this.tabs.update(values=>new Map(values).set(profile.id,tab));}
+  navigateTabs(profile:ProfileView,event:KeyboardEvent,controls:readonly HTMLButtonElement[]):void {
+    if(profile.source!==this.state())return;
+    const at=controls.findIndex(control=>control===event.target);
+    if(at<0)return;
+    let next:number;
+    switch(event.key){
+      case 'ArrowLeft':next=(at+controls.length-1)%controls.length;break;
+      case 'ArrowRight':next=(at+1)%controls.length;break;
+      case 'Home':next=0;break;
+      case 'End':next=controls.length-1;break;
+      default:return;
+    }
+    const tab=profile.tabs[next];if(!tab)return;
+    event.preventDefault();
+    this.selectTab(profile,tab.key);controls[next]?.focus();
+  }
   dispatch(a:Action):void{
     const s=this.state();if(!s||!this.owner||this.busy()||a.source!==s)return;
     const intent:SettingsIntent={version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,scope:s.scope,requestId:crypto.randomUUID(),command:a.command};

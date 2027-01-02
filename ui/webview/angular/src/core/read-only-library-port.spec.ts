@@ -57,6 +57,28 @@ describe.skipIf(!localOrigin)('Angular library through actual read-only daemon p
       expect(root.querySelectorAll('button[role="option"]')[1]).toBe(second);
       expect(root.querySelector('.shared-library-inspector')?.textContent).toBe(expected);
       expect(root.querySelector('.library-meta-add')).toBeNull();
+      const firstId = rows[0]!.getAttribute('data-library-item');
+      const more = root.querySelector<HTMLButtonElement>('button.library-more');
+      expect(more).not.toBeNull(); // Reviewed fixture must contain a continuation page.
+      if (more) {
+        more.click();
+        await waitReady();
+        const nextRow = root.querySelector<HTMLButtonElement>('button[role="option"]')!;
+        expect(nextRow.getAttribute('data-library-item')).not.toBe(firstId);
+        expect(second.isConnected).toBe(false);
+        // Search only if the actual owner declares the capability.
+        const search = root.querySelector<HTMLInputElement>('input[type="search"]');
+        expect(search).not.toBeNull(); // Existing actual metadata-search capability.
+        if (search) {
+          const title = nextRow.title;
+          search.value = title;
+          search.dispatchEvent(new Event('input', { bubbles: true }));
+          search.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          await waitReady();
+          const titles = [...root.querySelectorAll<HTMLButtonElement>('button[role="option"]')].map(row => row.title);
+          expect(titles).toContain(title);
+        }
+      }
     } finally {
       fixture.destroy();
     }

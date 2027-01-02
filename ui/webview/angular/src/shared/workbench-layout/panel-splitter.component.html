@@ -1,0 +1,28 @@
+<div
+  class="workbench-panel-divider"
+  role="separator"
+  tabindex="0"
+  aria-orientation="vertical"
+  [attr.aria-label]="label()"
+  [attr.aria-controls]="controls()"
+  [attr.aria-valuemin]="panel().min"
+  [attr.aria-valuemax]="panel().max"
+  [attr.aria-valuenow]="panel().width"
+  (keydown)="layout.keydown(edge(), $event)"
+  (pointerdown)="layout.pointerDown(edge(), $event)"
+  (pointermove)="layout.pointerMove(edge(), $event)"
+  (pointerup)="layout.pointerEnd(edge(), $event)"
+  (pointercancel)="layout.pointerEnd(edge(), $event)"
+  (lostpointercapture)="layout.pointerEnd(edge(), $event)"
+></div>
+<button
+  type="button"
+  class="browser-sidebar-fold"
+  [attr.aria-label]="panel().collapsed ? expandLabel() : collapseLabel()"
+  [title]="panel().collapsed ? expandLabel() : collapseLabel()"
+  [attr.aria-controls]="controls()"
+  [attr.aria-expanded]="!panel().collapsed"
+  (click)="layout.toggle(edge())"
+>
+  <img litIcon src="./icons/chevron-right.svg" class="browser-glyph" />
+</button>

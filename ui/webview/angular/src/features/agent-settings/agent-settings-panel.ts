@@ -15,8 +15,6 @@ export class AgentSettingsPanel {
  readonly ownerChannel=input(false);
  readonly message=input<SettingsSnapshot|null>(null);
  readonly intent=outputFromObservable(this.store.requests);
- readonly searchIcon=new URL('icons/search.svg',import.meta.url).href;
- readonly addIcon=new URL('icons/model-add.svg',import.meta.url).href;
  constructor(){effect(()=>{const owner=this.ownerChannel(),message=this.message();untracked(()=>{this.store.setOwner(owner);if(message)this.store.accept(message);else this.store.clear();});})}
  reviewEnded():void{this.store.reviewEnded();}
 }

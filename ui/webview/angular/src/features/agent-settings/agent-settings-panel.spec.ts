@@ -44,7 +44,9 @@ describe('Angular owner Agent Settings',()=>{
   role.click();await fixture.whenStable();expect(role.checked).toBe(false);
   expect(intents.at(-1)?.command).toEqual({kind:'set_role',profileId:'model-a',profileRevision:5,role:'writer',enabled:true});
   fixture.componentInstance.reviewEnded();await fixture.whenStable();
-  q<HTMLButtonElement>('button[data-tab="capabilities"]').click();await fixture.whenStable();
+  const connection=q<HTMLButtonElement>('button[data-tab="connection"]');
+  connection.focus();connection.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
+  await fixture.whenStable();expect(document.activeElement).toBe(q('button[data-tab="capabilities"]'));
   expect(row.textContent).toContain('200.00k tokens');
   const add=q<HTMLButtonElement>('.agent-settings-add');expect(add.parentElement?.classList.contains('agent-settings-list')).toBe(true);
   add.click();await fixture.whenStable();

@@ -34,6 +34,7 @@
               "../static/quick-assistant.css",
               "../static/research.css",
               "../static/agent-settings.css",
+              "../static/browser.css",
               "src/styles.css"
             ],
             "aot": true

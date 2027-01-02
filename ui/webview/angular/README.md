@@ -46,9 +46,12 @@ npm test
 The default production Angular entry mounts the library panel with an already
 available VS Code owner port; it does not synthesize a development fixture if
 the port is absent. The separate reading assistant mount requires an expressly
-owned private host. Research composer and Agent settings are Angular feature
-components ready for their existing owner contracts to be integrated; not yet
-switched into the production workbench. The legacy WebView stays usable.
+owned private host. Research composer, Agent settings, the research graph/card slice, and the
+shared draggable/collapsible workbench layout are Angular feature components
+ready for their existing owners to integrate; not yet switched into the
+production workbench. The existing board animation, live communication track
+and async hover details remain intact in the old renderer until the matching
+Angular features are complete. The legacy WebView stays usable.
 
 For the actual local read-only daemon preview, use a separate explicitly
 marked disposable library fixture and the existing preview owner. Build the
@@ -61,7 +64,8 @@ can read real items and scoped metadata, not native PDF attachments or live
 assistant/provider operations.
 
 The optional `LITSHOP_ANGULAR_PREVIEW_URL=http://127.0.0.1:<port>` TestBed
-test verifies actual Angular-rendered rows and selection with a real local
-daemon. Without the explicit reviewed preview URL it is skipped (not reported
+test verifies actual Angular-rendered rows, exact selection, pagination, and
+metadata search with a real local daemon. Use a marked fixture with at least
+65 records and the existing metadata-search capability. Without the explicit reviewed preview URL it is skipped (not reported
 as a pass). Component tests use jsdom, not real Playwright or a native reader.
 Keep genuine browser and native PDF/overlay acceptance separate.

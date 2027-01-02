@@ -1,0 +1,126 @@
+:host {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workbench-layout {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.workbench-header,
+.workbench-status {
+  flex: none;
+  min-width: 0;
+}
+
+.workbench-panels {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.workbench-rail,
+.workbench-sidebar,
+.workbench-surface,
+.workbench-inspector {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.workbench-panels > [hidden] {
+  display: none;
+}
+
+.workbench-rail { grid-column: 1; }
+.workbench-sidebar { grid-column: 2; }
+:host .workbench-panels > .workbench-split-left { grid-column: 3; grid-row: 1; }
+.workbench-surface { grid-column: 4; }
+:host .workbench-panels > .workbench-split-right { grid-column: 5; grid-row: 1; }
+.workbench-inspector {
+  grid-column: 6;
+  border-left: 1px solid var(--line);
+  background: var(--sidebar);
+}
+
+.workbench-primary {
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  margin-inline: auto;
+  overflow: hidden;
+}
+
+.workbench-primary[data-surface="dialogue"] {
+  max-width: 780px;
+}
+.workbench-primary[data-surface="board"] {
+  max-width: 1200px;
+}
+
+.workbench-status {
+  height: 24px;
+  min-height: 24px;
+  box-sizing: border-box;
+}
+
+/* Match the approved shell even when the old browser stylesheet is not
+   bundled. These are only shell slots; toolbar contents remain projected. */
+.workbench-header {
+  height: 34px;
+  min-height: 34px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--line);
+}
+
+.workbench-rail {
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+}
+
+.workbench-sidebar {
+  gap: 0;
+  padding: 0;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+}
+
+.workbench-status {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 14px 0 8px;
+  background: var(--app);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  z-index: 9;
+}

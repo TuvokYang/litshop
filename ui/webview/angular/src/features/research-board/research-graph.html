@@ -1,0 +1,18 @@
+@if(store.layout();as layout){
+  <div class="research-board-canvas" [style.width.px]="layout.width" [style.height.px]="layout.height" [style.transform]="store.transform()">
+    <svg class="research-board-edges" [attr.viewBox]="store.viewBox()" [style.width.px]="layout.width" [style.height.px]="layout.height" aria-hidden="true">
+      <defs><marker [attr.id]="store.marker" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+      @for(edge of store.edges();track edge.id){
+        <path [attr.d]="edge.path" [attr.class]="edge.className" [attr.marker-end]="store.markerLink"/>
+      }
+    </svg>
+    @for(card of store.cards();track card.id){
+      <button litBoardCard [card]="card" (click)="select(card)"></button>
+    }
+  </div>
+}
+<div class="research-board-viewport-controls">
+  <button class="ghost" type="button" [title]="store.controls()[0]!" [attr.aria-label]="store.controls()[0]" (click)="store.zoomBy(1/1.2)">−</button>
+  <button class="ghost" type="button" [title]="store.controls()[1]!" [attr.aria-label]="store.controls()[1]" (click)="store.zoomBy(1.2)">+</button>
+  <button class="ghost" type="button" [title]="store.controls()[2]!" [attr.aria-label]="store.controls()[2]" (click)="store.fit()">⌂</button>
+</div>
