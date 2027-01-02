@@ -337,16 +337,31 @@ impl ReviewedExecutor{
 /// Project the candidate interface without serializing its profile or grant configuration.
 /// Names describe supported operations, not authority inherited by a child.
 pub(crate) fn subagent_directory(pool:&crate::study_project::RoleCandidatePool, registry:&litshop_plugins::agent_profiles::AgentRegistry)->Result<Vec<Value>> {
+    subagent_directory_with_mode(pool,registry,|profile|scheduled_xml(profile).ok())
+}
+fn subagent_directory_with_mode(pool:&crate::study_project::RoleCandidatePool,registry:&litshop_plugins::agent_profiles::AgentRegistry,
+    mut reviewed_mode:impl FnMut(&litshop_plugins::agent_profiles::AgentProfile)->Option<bool>)->Result<Vec<Value>>{
     let mut rows=pool.model_view();
     for row in &mut rows {
         let candidate=pool.resolve(row["candidate_id"].as_str().context("invalid candidate")?).context("candidate disappeared")?;
         let profile=registry.profiles.iter().find(|p|p.id==candidate.profile_id && p.revision==candidate.profile_revision)
             .context("candidate changed")?;
-        let Some(xml)=scheduled_xml(profile).ok()else{row["tools"]=serde_json::json!([]);continue};
-        let names=profile.tool_ceiling().into_iter().filter(|n|
-            scheduled_operation_writes(n).is_some_and(|writes|profile.allows_research(writes,xml,false))
-            &&(!xml||scheduled_xml_tool(n))&&candidate.role.allows_scheduled_tool(n)&&(n!=litshop_plugins::todo_wire::DELEGATE||candidate.role==StudyAgentRole::Coordinator)
-        ).collect::<Vec<_>>();
+        // A directory is a description, not executable admission. If neither
+        // possible negotiated transport can expose a name, an exact launch
+        // review cannot change the empty result. In particular, tool-free
+        // roles must not repeatedly read/hash an executable during a turn.
+        let potential=profile.tool_ceiling().into_iter().filter_map(|name|{
+            let writes=scheduled_operation_writes(&name)?;
+            if !candidate.role.allows_scheduled_tool(&name)||(name==litshop_plugins::todo_wire::DELEGATE&&candidate.role!=StudyAgentRole::Coordinator){return None;}
+            let native=profile.allows_research(writes,false,false);
+            let xml=scheduled_xml_tool(&name)&&profile.allows_research(writes,true,false);
+            (native||xml).then_some((name,native,xml))
+        }).collect::<Vec<_>>();
+        if potential.is_empty(){row["tools"]=serde_json::json!([]);continue;}
+        // Every potentially visible candidate still undergoes the original
+        // exact review; no mode hint, cache, or launch authority is reused.
+        let Some(xml)=reviewed_mode(profile)else{row["tools"]=serde_json::json!([]);continue};
+        let names=potential.into_iter().filter_map(|(name,native,xml_ok)|(if xml{xml_ok}else{native}).then_some(name)).collect::<Vec<_>>();
         row["tools"]=serde_json::to_value(names)?;
     }
     Ok(rows)
@@ -2358,6 +2373,69 @@ impl Drop for StudyRunner {
 
 #[cfg(test)]
 mod tests {
+    // Actual role/profile predicates, with a counted exact-review seam.
+    // No executable or provider is launched, and no grant is made here.
+    mod subagent_directory_visibility {
+        use super::super::*;
+        use crate::study_project::{RoleCandidate,RoleCandidatePool};
+        use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry,ResearchAccess,ResearchTransport};
+        fn profile(access:ResearchAccess,tools:&[&str])->Result<AgentProfile>{
+            let mut p=AgentProfile::new("Directory candidate".into(),std::env::temp_dir().join("litshop-directory-test-unlaunched"))?;
+            p.research_access=access;p.research_transport=ResearchTransport::Both;
+            p.research_tools=Some(tools.iter().map(|s|s.to_string()).collect());p.validate()?;Ok(p)
+        }
+        fn candidate(p:&AgentProfile,role:StudyAgentRole)->RoleCandidate{
+            RoleCandidate{binding_id:uuid::Uuid::new_v4().to_string(),binding_revision:1,profile_id:p.id.clone(),profile_revision:p.revision,role,name:"Candidate".into(),purpose:String::new(),preferred:false}
+        }
+        #[test]
+        fn definitely_empty_candidates_never_review_even_with_multiple_roles()->Result<()>{
+            let off=profile(ResearchAccess::Off,&["get_item"])?;
+            let empty=profile(ResearchAccess::ReadWrite,&[])?;
+            let read_only_write=profile(ResearchAccess::Read,&["write_workspace_file"])?;
+            let child_cannot_delegate=profile(ResearchAccess::ReadWrite,&[litshop_plugins::todo_wire::DELEGATE])?;
+            let pool=RoleCandidatePool::new(1,vec![candidate(&off,StudyAgentRole::Researcher),candidate(&off,StudyAgentRole::Executor),
+                candidate(&empty,StudyAgentRole::Executor),candidate(&read_only_write,StudyAgentRole::Executor),
+                candidate(&child_cannot_delegate,StudyAgentRole::Executor)]);
+            let mut registry=AgentRegistry::default();
+            for p in [off,empty,read_only_write,child_cannot_delegate]{registry.insert(p)?;}
+            let rows=subagent_directory_with_mode(&pool,&registry,|_|panic!("No possible visible tool; full launch review is unnecessary"))?;
+            assert_eq!(rows.len(),5);assert!(rows.iter().all(|row|row["tools"]==serde_json::json!([])));
+            // The actual production entry produces the same directory without
+            // depending on a real executable or relaxing launch review.
+            assert_eq!(subagent_directory(&pool,&registry)?,rows);
+            Ok(())
+        }
+        #[test]
+        fn possibly_visible_candidates_still_require_each_exact_mode_review()->Result<()>{
+            let p=profile(ResearchAccess::Read,&["get_item","write_workspace_file"])?;
+            let pool=RoleCandidatePool::new(2,vec![candidate(&p,StudyAgentRole::Executor),candidate(&p,StudyAgentRole::Researcher)]);
+            let mut registry=AgentRegistry::default();registry.insert(p.clone())?;
+            let mut reviewed=0;
+            let rows=subagent_directory_with_mode(&pool,&registry,|actual|{
+                assert_eq!(actual,&p);reviewed+=1;if reviewed==1{Some(false)}else{None}
+            })?;
+            assert_eq!(reviewed,2,"Potentially visible candidates must not reuse a previous review, even inside the same read");
+            assert_eq!(rows[0]["tools"],serde_json::json!(["get_item"]));assert_eq!(rows[1]["tools"],serde_json::json!([]));
+            let mut stale=p.clone();stale.revision+=1;
+            let stale_pool=RoleCandidatePool::new(2,vec![candidate(&stale,StudyAgentRole::Executor)]);
+            assert!(subagent_directory_with_mode(&stale_pool,&registry,|_|panic!("Stale profile must fail before review")).is_err());
+            // A mode review failure is still a refusal to expose capability.
+            assert!(subagent_directory_with_mode(&pool,&registry,|_|None)?.iter().all(|row|row["tools"]==serde_json::json!([])));
+            Ok(())
+        }
+        #[test]
+        fn negotiated_mode_still_selects_only_its_restricted_tools()->Result<()>{
+            let p=profile(ResearchAccess::ReadWrite,&["get_item","write_workspace_file"])?;
+            let pool=RoleCandidatePool::new(3,vec![candidate(&p,StudyAgentRole::Executor)]);
+            let mut registry=AgentRegistry::default();registry.insert(p.clone())?;
+            for xml in [false,true]{
+                let expected=p.tool_ceiling().into_iter().filter(|n|scheduled_operation_writes(n).is_some_and(|writes|p.allows_research(writes,xml,false))
+                    &&(!xml||scheduled_xml_tool(n))&&StudyAgentRole::Executor.allows_scheduled_tool(n)&&(n!=litshop_plugins::todo_wire::DELEGATE)).collect::<Vec<_>>();
+                assert_eq!(subagent_directory_with_mode(&pool,&registry,|actual|{assert_eq!(actual,&p);Some(xml)})?[0]["tools"],serde_json::to_value(expected)?);
+            }
+            Ok(())
+        }
+    }
     #[test]
     fn active_artifact_journal_exact_committed_only_and_bounded(){
         use super::*;

@@ -216,6 +216,100 @@ pub fn read_selected_sealed_result_file(library:&Library,expected:&ResultSummary
     ensure!(manifest==selected.manifest&&summary(&manifest)?==*expected&&bytes.len() as u64==file.size&&format!("{:x}",Sha256::digest(&bytes))==file.sha256&&reader.research_result_candidate_generation()?==generation&&current(),"Selected result changed during preview");
     Ok(bytes)
 }
+/// Exact completed-attempt identity present in a verified immutable result.
+/// This is an identity, never authorization. The project generation is that
+/// of the published group archive, NOT a guessed task launch generation.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ArchivedAttemptIdentity{
+    pub project_id:String,pub project_generation:u64,pub task_id:String,pub task_revision:u64,
+    pub attempt_id:String,pub ended_ms:u64,pub result_sha256:String,
+}
+impl ArchivedAttemptIdentity{
+    /// Projection from a selected result, not a lookup by model text/name.
+    /// Invalidated/service/non-success rows are not completed result owners.
+    pub fn from_selection(selected:&ResultSelection,task_id:&str,attempt_id:&str)->Result<Self>{
+        ensure!(selected.selected_unit_id==selected.summary.unit_id&&summary(&selected.manifest)?==selected.summary,
+            "Selected archive identity mismatch");
+        let c=&selected.manifest.contents;
+        let t=c.tasks.iter().find(|t|t.id==task_id&&t.run_id.as_deref()==Some(attempt_id)&&t.status==crate::study_scheduler::TaskStatus::Succeeded)
+            .context("Exact completed attempt not in this archive")?;
+        let ended_ms=t.ended_ms.filter(|ms|*ms>0).context("Archived attempt completion unavailable")?;
+        let result_sha256=t.result_sha256.as_ref().context("Archived attempt result unavailable")?.clone();
+        ensure!(t.revision>0&&!attempt_id.is_empty()&&result_sha256.len()==64&&result_sha256.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),
+            "Archived attempt receipt mismatch");
+        Ok(Self{project_id:c.project_id.clone(),project_generation:c.project_generation,task_id:t.id.clone(),
+            task_revision:t.revision,attempt_id:attempt_id.into(),ended_ms,result_sha256})
+    }
+}
+/// Existing archive schema contains a group file list, not task→file
+/// provenance. A selected attempt is a navigation context only. A caller may
+/// present these as the research's archived evidence, never as files produced
+/// by this individual task or as a replacement for actual task artifacts.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ArchivedEvidenceScope{ResearchGroup}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ArchivedAttemptEvidenceChoice{
+    pub choice_id:String,pub display_path:String,pub role:ResultFileRole,pub size:u64,
+    pub scope:ArchivedEvidenceScope,
+}
+struct HeldArchivedEvidenceChoice{offer:ArchivedAttemptEvidenceChoice,file:ArchivedFile}
+/// Private application owner state for a verified selected .lit result.
+/// No serialization, provider/tool capability, active lease, or workspace
+/// access. The application must supply its actual authenticated current
+/// owner guard and a genuine explicit action at admission and every read.
+pub struct ArchivedAttemptEvidenceOwner{
+    library_root:std::path::PathBuf,expected:ResultSummary,attempt:ArchivedAttemptIdentity,
+    choices:Vec<HeldArchivedEvidenceChoice>,retired:bool,
+}
+pub struct ArchivedAttemptEvidenceRead{
+    pub attempt:ArchivedAttemptIdentity,pub offer:ArchivedAttemptEvidenceChoice,pub bytes:Vec<u8>,
+}
+/// This deliberately does not search for every result associated with a task.
+/// The caller already selected the exact published result and actual
+/// archived attempt. Fresh verify_current_sealed_selection provides the
+/// authoritative manifest and unit digest before any alias is issued.
+pub fn prepare_archived_attempt_evidence(library:&Library,expected:&ResultSummary,attempt:&ArchivedAttemptIdentity,
+    owner_approved:bool,current:&dyn Fn()->bool)->Result<ArchivedAttemptEvidenceOwner>{
+    let (_,_,selected)=verify_current_sealed_selection(library,expected,owner_approved,current)?;
+    ensure!(ArchivedAttemptIdentity::from_selection(&selected,&attempt.task_id,&attempt.attempt_id)?==*attempt&&current(),
+        "Archived attempt identity changed");
+    let choices=selected.manifest.contents.files.into_iter().map(|file|HeldArchivedEvidenceChoice{
+        offer:ArchivedAttemptEvidenceChoice{choice_id:uuid::Uuid::new_v4().to_string(),display_path:file.path.clone(),
+            role:file.role,size:file.size,scope:ArchivedEvidenceScope::ResearchGroup},file
+    }).collect::<Vec<_>>();
+    ensure!(!choices.is_empty()&&choices.len()<=crate::research_result::MAX_RESULT_FILES&&current(),
+        "Archived evidence selection unavailable");
+    // Aliases cannot be ambiguous even on an improbable RNG collision.
+    let distinct=choices.iter().map(|c|c.offer.choice_id.as_str()).collect::<std::collections::BTreeSet<_>>();
+    ensure!(distinct.len()==choices.len(),"Duplicate archived evidence choice");
+    Ok(ArchivedAttemptEvidenceOwner{library_root:library.root().to_path_buf(),expected:expected.clone(),attempt:attempt.clone(),
+        choices,retired:false})
+}
+impl ArchivedAttemptEvidenceOwner{
+    pub fn attempt(&self)->&ArchivedAttemptIdentity{&self.attempt}
+    pub fn choices(&self)->impl Iterator<Item=&ArchivedAttemptEvidenceChoice>{self.choices.iter().map(|c|&c.offer)}
+    pub fn retire(&mut self){self.retired=true;self.choices.clear();}
+    /// Consume one exact issued choice before reading. Unknown aliases are
+    /// not filesystem paths. A denial, changed library/current scope, or
+    /// failed actual content check retires the whole owner. No retries or
+    /// automatic discovery of an unreviewed alternative.
+    pub fn read_choice(&mut self,library:&Library,choice_id:&str,max_bytes:u64,owner_approved:bool,current:&dyn Fn()->bool)
+        ->Result<ArchivedAttemptEvidenceRead>{
+        if self.retired||!owner_approved||library.root()!=self.library_root||!current(){
+            self.retire();anyhow::bail!("Archived evidence owner unavailable");
+        }
+        let index=self.choices.iter().position(|c|c.offer.choice_id==choice_id).context("Unknown or consumed archived evidence choice")?;
+        let held=self.choices.remove(index);
+        let bytes=read_selected_sealed_result_file(library,&self.expected,&held.file.path,max_bytes,true,current);
+        // Existing reader rechecks the complete exact selected seal, exact
+        // manifest membership, attachment size and SHA-256, and current
+        // index/owner before returning. No second path-based byte reader.
+        if !current()||bytes.is_err(){self.retire();}
+        let bytes=bytes?;
+        ensure!(!self.retired,"Archived evidence owner retired");
+        Ok(ArchivedAttemptEvidenceRead{attempt:self.attempt.clone(),offer:held.offer,bytes})
+    }
+}
 /// Legacy compatibility query. This older offset/total API performs a
 /// complete native-library scan and rejects incomplete claimed results.
 /// Do not use it for the interactive sealed-result root.
@@ -528,4 +622,62 @@ mod sealed_result_read_tests{
         assert_ne!(fresh.generation,before);assert_eq!(fresh.items.len(),1);assert_eq!(fresh.items[0],*row);
         Ok(())
     }
+    #[test]
+    fn actual_archived_attempt_evidence_admission_is_exact_one_use_and_group_scoped()->Result<()>{
+        let dir=tempfile::tempdir()?;let mut lib=Library::open(dir.path().join("library"))?;
+        let report=dir.path().join("report.md");std::fs::write(&report,b"# Reviewed immutable evidence")?;
+        let id=staged_result(&mut lib,&report,false)?;
+        let reader=LibraryReader::open(lib.root())?;
+        let page=list_sealed_results(&reader,None,MAX_RESEARCH_RESULT_CANDIDATES,&||true)?;
+        let expected=&page.items.iter().find(|r|r.summary.unit_id==id).context("Published fixture absent")?.summary;
+        let selected=select_listed_sealed_result(&lib,&page.generation,expected,true,&||true)?;
+        let task=&selected.manifest.contents.tasks[0];
+        let attempt=ArchivedAttemptIdentity::from_selection(&selected,&task.id,task.run_id.as_deref().unwrap())?;
+        assert!(ArchivedAttemptIdentity::from_selection(&selected,&task.id,&id).is_err());
+        for wrong in [ArchivedAttemptIdentity{attempt_id:uuid::Uuid::new_v4().to_string(),..attempt.clone()},
+            ArchivedAttemptIdentity{project_generation:attempt.project_generation+1,..attempt.clone()},
+            ArchivedAttemptIdentity{task_revision:attempt.task_revision+1,..attempt.clone()},
+            ArchivedAttemptIdentity{result_sha256:"b".repeat(64),..attempt.clone()}]{
+            assert!(prepare_archived_attempt_evidence(&lib,expected,&wrong,true,&||true).is_err());
+        }
+        assert!(prepare_archived_attempt_evidence(&lib,expected,&attempt,false,&||true).is_err());
+        assert!(prepare_archived_attempt_evidence(&lib,expected,&attempt,true,&||false).is_err());
+        let mut wrong_seal=expected.clone();wrong_seal.review_sha256="b".repeat(64);
+        assert!(prepare_archived_attempt_evidence(&lib,&wrong_seal,&attempt,true,&||true).is_err());
+
+        let mut owner=prepare_archived_attempt_evidence(&lib,expected,&attempt,true,&||true)?;
+        let offer=owner.choices().next().unwrap().clone();
+        assert_eq!(offer.scope,ArchivedEvidenceScope::ResearchGroup);assert_eq!(offer.display_path,"report.md");
+        assert_eq!(owner.attempt(),&attempt);
+        assert!(owner.read_choice(&lib,&offer.display_path,4096,true,&||true).is_err());
+        assert!(owner.read_choice(&lib,&uuid::Uuid::new_v4().to_string(),4096,true,&||true).is_err());
+        let read=owner.read_choice(&lib,&offer.choice_id,4096,true,&||true)?;
+        assert_eq!(read.bytes,b"# Reviewed immutable evidence");assert_eq!(read.offer,offer);assert_eq!(read.attempt,attempt);
+        assert!(owner.read_choice(&lib,&offer.choice_id,4096,true,&||true).is_err());
+        assert_eq!(owner.choices().count(),0);
+
+        let fresh=||prepare_archived_attempt_evidence(&lib,expected,&attempt,true,&||true);
+        let mut owner=fresh()?;let new=owner.choices().next().unwrap().choice_id.clone();
+        assert_ne!(new,offer.choice_id);
+        assert!(owner.read_choice(&lib,&new,4096,true,&||false).is_err());
+        assert!(owner.read_choice(&lib,&new,4096,true,&||true).is_err());assert_eq!(owner.choices().count(),0);
+        let mut owner=fresh()?;let choice=owner.choices().next().unwrap().choice_id.clone();
+        let other=Library::open(dir.path().join("other-library"))?;
+        assert!(owner.read_choice(&other,&choice,4096,true,&||true).is_err());
+        assert!(owner.read_choice(&lib,&choice,4096,true,&||true).is_err());
+        let mut owner=fresh()?;let choice=owner.choices().next().unwrap().choice_id.clone();
+        assert!(owner.read_choice(&lib,&choice,1,true,&||true).is_err());
+        assert!(owner.read_choice(&lib,&choice,4096,true,&||true).is_err());
+
+        // The actual immutable file receipt is checked again on click, not
+        // trusted merely because alias issuance succeeded earlier.
+        let mut owner=fresh()?;let choice=owner.choices().next().unwrap().choice_id.clone();
+        let attachment=&selected.manifest.contents.files[0].attachment_id;
+        let verified_path=lib.verified_attachment_path(&id,attachment)?;
+        std::fs::write(verified_path,b"changed synthetic fixture")?;
+        assert!(owner.read_choice(&lib,&choice,4096,true,&||true).is_err());
+        assert_eq!(owner.choices().count(),0);
+        Ok(())
+    }
+
 }
