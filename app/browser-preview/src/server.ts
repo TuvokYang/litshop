@@ -78,6 +78,9 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   let library=new Map<string,ItemSummary>(),projects=new Map<string,ResearchSummary>(),chats=new Map<string,IndependentChatSummary>();
   let chatCursor:bigint|undefined;
   let ordinaryCursor:{token:string;cursor:ItemCursor;query?:string}|undefined;
+  // Only the current ordinary page has a one-use reload anchor. Keep its
+  // start key and query in the preview owner, never in browser storage.
+  let ordinaryRestore:{token:string;cursor?:ItemCursor;query?:string}|undefined;
   let libraryResultScope=false,resultCursor:{token:string;cursor:SealedResultCursor}|undefined;
   const safeChat=(r:IndependentChatSummary)=>({id:r.chatId,title:r.title,revision:r.revision.toString(),messageCount:r.messageCount,workspaceReady:r.workspaceState===IndependentWorkspaceState.READY});
   async function chatPage(before?:bigint){
@@ -94,13 +97,14 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   const locale=options.locale??'zh-CN';
   // Single explicit local preview owner, serial selection state, bounded admission.
   let tail:Promise<unknown>=Promise.resolve();
-  async function ordinaryPage(token?:string,newQuery?:string){
+  async function ordinaryPage(token?:string,newQuery?:string,restoreToken?:string){
     if(token!==undefined&&(libraryResultScope||ordinaryCursor?.token!==token))throw stale();
-    const cursor=token===undefined?undefined:ordinaryCursor?.cursor;
-    const query=token===undefined?newQuery:ordinaryCursor?.query;
+    if(restoreToken!==undefined&&(libraryResultScope||ordinaryRestore?.token!==restoreToken))throw stale();
+    const cursor=restoreToken!==undefined?ordinaryRestore?.cursor:token===undefined?undefined:ordinaryCursor?.cursor;
+    const query=restoreToken!==undefined?ordinaryRestore?.query:token===undefined?newQuery:ordinaryCursor?.query;
     // The actual RPC keyset cursor stays private. Each new page replaces the
     // preceding selection scope and consumes the opaque token exactly once.
-    ordinaryCursor=undefined;resultCursor=undefined;library.clear();literature.clear();libraryResultScope=false;
+    ordinaryCursor=undefined;ordinaryRestore=undefined;resultCursor=undefined;library.clear();literature.clear();libraryResultScope=false;
     try{
       const page=query===undefined?await client.list(cursor):await client.search(query,cursor);const rows=exactRows(page.items);
       if(page.next){
@@ -108,9 +112,9 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
         if(page.items.length!==64||!last||last.id!==page.next.id||last.title!==page.next.title||cursor&&cursor.id===page.next.id&&cursor.title===page.next.title)throw stale();
         ordinaryCursor={token:randomUUID(),cursor:page.next,query};
       }
-      library=rows;
-      return {items:page.items.map(i=>({id:i.id,title:i.title,revision:i.revision.toString()})),hasMore:!!ordinaryCursor,...(ordinaryCursor?{nextToken:ordinaryCursor.token}:{}),...(query!==undefined?{query}:{})};
-    }catch{ordinaryCursor=undefined;library.clear();throw token===undefined?unavailable():stale()}
+      library=rows;ordinaryRestore={token:randomUUID(),cursor,query};
+      return {items:page.items.map(i=>({id:i.id,title:i.title,revision:i.revision.toString()})),restoreToken:ordinaryRestore.token,hasMore:!!ordinaryCursor,...(ordinaryCursor?{nextToken:ordinaryCursor.token}:{}),...(query!==undefined?{query}:{})};
+    }catch{ordinaryCursor=undefined;ordinaryRestore=undefined;library.clear();throw token===undefined&&restoreToken===undefined?unavailable():stale()}
   }
   async function resultPage(token?:string){
     if(!client.canReadSealedResults)throw unavailable();
@@ -118,7 +122,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     const cursor=token===undefined?undefined:resultCursor?.cursor;
     // Only the host retains the actual generation/candidate cursor. A browser
     // token is single-use, tied to this currently displayed result root.
-    ordinaryCursor=undefined;resultCursor=undefined;library.clear();literature.clear();libraryResultScope=true;
+    ordinaryCursor=undefined;ordinaryRestore=undefined;resultCursor=undefined;library.clear();literature.clear();libraryResultScope=true;
     try{
       const page=await client.sealedResults(cursor);library=exactRows(page.items);
       if(page.next)resultCursor={token:randomUUID(),cursor:page.next};
@@ -128,7 +132,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   async function api(req:IncomingMessage,url:string){
     if(client.isClosed)throw unavailable();
     const method=req.method;
-    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,libraryMetadataSearch:true,researchProgress:client.canReadProgress,...(client.canReadSealedResults?{sealedResearchResultList:true}:{}),...(client.canReadIndependentChats?{independentChatRead:true}:{}),...(client.canCreateIndependentChat?{independentChatCreate:true}:{}),...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadHandoffHistory?{researchHandoffHistory:true}:{}),...(client.canReadBoardSignals&&client.canReadProgressEvents?{researchBoardSignals:true}:{}),...(client.canReadResearchEvidence?{researchEvidence:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
+    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,libraryMetadataSearch:true,libraryPageRestore:true,researchProgress:client.canReadProgress,...(client.canReadSealedResults?{sealedResearchResultList:true}:{}),...(client.canReadIndependentChats?{independentChatRead:true}:{}),...(client.canCreateIndependentChat?{independentChatCreate:true}:{}),...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadHandoffHistory?{researchHandoffHistory:true}:{}),...(client.canReadBoardSignals&&client.canReadProgressEvents?{researchBoardSignals:true}:{}),...(client.canReadResearchEvidence?{researchEvidence:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
     if(method==='GET'&&url==='/api/preview/library')return ordinaryPage();
     if(method==='GET'&&url==='/api/preview/library/results')return resultPage();
     if(method==='GET'&&url==='/api/preview/research'){
@@ -138,9 +142,10 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     }
     if(method==='GET'&&url==='/api/preview/chats')return chatPage();
     if(method!=='POST')throw new Problem(404,'not_found');
-    if(!['/api/preview/library/search','/api/preview/library/page','/api/preview/library/results/page','/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/evidence','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/research/handoffs','/api/preview/research/handoff-detail','/api/preview/chats/page','/api/preview/chats/read','/api/preview/chats/create','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
+    if(!['/api/preview/library/search','/api/preview/library/page','/api/preview/library/restore','/api/preview/library/results/page','/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/evidence','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/research/handoffs','/api/preview/research/handoff-detail','/api/preview/chats/page','/api/preview/chats/read','/api/preview/chats/create','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
     const data=await body(req,url==='/api/preview/library/search'?24576:MAX_BODY);
     if(url==='/api/preview/library/search'){if(!exact(data,['query'])||typeof data.query!=='string'||!data.query.trim()||data.query!==data.query.trim()||data.query.includes('\0')||Buffer.byteLength(data.query,'utf8')>4096)throw bad();return ordinaryPage(undefined,data.query);}
+    if(url==='/api/preview/library/restore'){if(!exact(data,['token'])||!isUuid(data.token))throw bad();return ordinaryPage(undefined,undefined,data.token);}
     if(url==='/api/preview/library/page'){if(!exact(data,['token'])||!isUuid(data.token))throw bad();return ordinaryPage(data.token);}
     if(url==='/api/preview/library/results/page'){if(!exact(data,['token'])||!isUuid(data.token))throw bad();return resultPage(data.token);}
     if(url==='/api/preview/chats/page'){
@@ -246,7 +251,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       }catch(e){journalCheckpoint=undefined;if(e instanceof Problem)throw e;throw stale()}
     }
     if(!exact(data,['view'])||(data.view!=='library'&&data.view!=='research'))throw bad();
-    if(data.view==='library'){literature.clear();library.clear();libraryResultScope=false;ordinaryCursor=undefined;resultCursor=undefined;}else{handoffIssued=undefined;journalCheckpoint=undefined;chats.clear();chatCursor=undefined;await progress.clear()}return {ok:true};
+    if(data.view==='library'){literature.clear();library.clear();libraryResultScope=false;ordinaryCursor=undefined;ordinaryRestore=undefined;resultCursor=undefined;}else{handoffIssued=undefined;journalCheckpoint=undefined;chats.clear();chatCursor=undefined;await progress.clear()}return {ok:true};
   }
   const server=http.createServer({maxHeaderSize:8192,requestTimeout:25000},(req,res)=>{
     headers(res);const reject=(e:unknown)=>{if(res.headersSent){res.destroy();return;}const p=e instanceof Problem?e:unavailable();json(res,p.status,{error:p.code});};
