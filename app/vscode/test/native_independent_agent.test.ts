@@ -185,6 +185,82 @@ test('actual native TS HostBridge drives Rust ACP owner and reopens SQLite histo
 });
 
 
+// Actual ACP peer that acknowledges receipt via a test-owned marker, but
+// deliberately never streams text until cancelled. No network, credentials,
+// or executable prompt content. The marker distinguishes a real in-flight
+// turn from a valid cancellation of a queued turn before dispatch.
+test('actual native ACP cancels after prompt receipt and before first output without replay',{skip:!process.env.LITSHOP_TEST_NATIVE_INDEPENDENT_DAEMON||!process.env.LITSHOP_TEST_NATIVE_INDEPENDENT_LIBRARY||process.platform!=='linux',timeout:90000},async()=>{
+ const executable=await realpath(process.env.LITSHOP_TEST_NATIVE_INDEPENDENT_DAEMON!);
+ assert.equal(path.basename(executable),'litshopd');
+ assert.ok([0xef53,0x58465342,0x9123683e].includes((await statfs(os.tmpdir())).type>>>0));
+ const dir=await mkdtemp(path.join(os.tmpdir(),'litshop-native-before-output-'));
+ const library=path.join(dir,'library'),configRoot=path.join(dir,'config','litshop'),workspaceBase=path.join(dir,'chats'),peer=path.join(dir,'peer.py'),events=path.join(dir,'events');
+ let client:NativeIndependentAgentClient|undefined;
+ try{
+  const emptyLibrary=await realpath(process.env.LITSHOP_TEST_NATIVE_INDEPENDENT_LIBRARY!);
+  assert.deepEqual(await readdir(path.join(emptyLibrary,'units')),[]);
+  assert.deepEqual(await readdir(path.join(emptyLibrary,'staging')),[]);
+  assert.ok((await readdir(emptyLibrary)).every(f=>['units','staging','.writer.lock','index-projection.json','library.sqlite'].includes(f)));
+  await cp(emptyLibrary,library,{recursive:true});await mkdir(configRoot,{recursive:true});await mkdir(workspaceBase);
+  await writeFile(events,'',{mode:0o600});
+  await writeFile(peer,`#!/usr/bin/python3
+import json,sys
+pending=None
+sid="fixture-before-output"
+def reply(id,result):
+    print(json.dumps({"jsonrpc":"2.0","id":id,"result":result}),flush=True)
+def event(name):
+    with open(sys.argv[1],"a",encoding="utf-8") as f:
+        f.write(name+"\\n")
+for line in sys.stdin:
+    req=json.loads(line); method=req.get("method"); id=req.get("id"); params=req.get("params",{})
+    if method=="initialize":
+        assert params["protocolVersion"]==1
+        reply(id,{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}}},"authMethods":[]})
+    elif method=="session/new":
+        assert not params.get("mcpServers")
+        reply(id,{"sessionId":sid})
+    elif method=="session/prompt":
+        assert params["sessionId"]==sid and pending is None
+        pending=id;event("prompt")
+    elif method=="session/cancel":
+        assert params["sessionId"]==sid and pending is not None
+        event("cancel");reply(pending,{"stopReason":"cancelled"});pending=None
+    elif method=="session/close":
+        if id is not None: reply(id,{})
+        break
+    elif id is not None:
+        print(json.dumps({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported fixture method"}}),flush=True)
+`,{mode:0o700});
+  await writeFile(path.join(configRoot,'agent-profiles.json'),JSON.stringify({format_version:4,profiles:[{id:randomUUID(),revision:1,name:'Before output ACP fixture',program:peer,args:[events],cwd:null,environment_refs:[],timeout_seconds:15,context_budget:128000,enabled:true,research_access:'off',allow_library_scope:false,research_tools:[]}],default_id:null}),{mode:0o600});
+  await writeFile(path.join(configRoot,'agent-profiles.json.lock'),'',{mode:0o600});
+  client=await NativeIndependentAgentClient.connect(await canonicalNativeIndependentLaunch({executable,library},configRoot,workspaceBase),{confirmLaunch:async r=>{
+   assert.equal(r.program,peer);assert.deepEqual(r.argv,[events]);assert.deepEqual(r.environmentRefs,[]);return true;
+  },selectAuth:async()=>{throw Error('Fixture has no auth')}});
+  await client.createChat();const choices=await client.profiles();assert.equal(choices.length,1);
+  await client.status();await client.control('start',undefined,choices[0]);
+  const waitFor=async(predicate:(snapshot:Awaited<ReturnType<NativeIndependentAgentClient['status']>>)=>boolean|Promise<boolean>)=>{
+   for(let i=0;i<1200;i++){const snap=await client!.status();if(await predicate(snap))return snap;assert.equal(snap.state.archiveFailed,false);assert.notEqual(snap.state.phase,'failed');await delay(25)}
+   throw Error('Before-output fixture deadline');
+  };
+  await waitFor(s=>s.state.canSend);const receipt=await client.control('send','single gated fixture turn');
+  assert.ok(receipt.admittedTurn);
+  const running=await waitFor(async s=>s.state.canStop&&await readFile(events,'utf8')==='prompt\n');
+  assert.equal(running.state.phase,'running');assert.equal(running.state.activeText,undefined);
+  assert.equal(running.state.previewTruncated,false);
+  const stop=await client.control('stop');assert.equal(stop.applied,true);
+  // No issued view remains after the single control. Never replay.
+  await assert.rejects(client.control('stop'));
+  const cancelled=await waitFor(s=>s.state.canSend&&s.state.outcome==='cancelled');
+  assert.equal(cancelled.state.activeText,undefined);
+  assert.equal(await readFile(events,'utf8'),'prompt\ncancel\n');
+  assert.equal(cancelled.history[0].chunks.filter(c=>c.human&&c.text==='single gated fixture turn').length,1);
+  await client.control('close');await waitFor(s=>s.state.workerReaped&&s.state.canStart);
+  assert.equal(await readFile(events,'utf8'),'prompt\ncancel\n');
+ }finally{await client?.dispose();await rm(dir,{recursive:true,force:true})}
+});
+
+
 test('native ordinary Stop during actual bridge poll reports definite non-admission, never auto-stops',{timeout:5000},async()=>{
  let state:NativeIndependentState={phase:'running',outcome:'unspecified',canStart:false,canSend:false,canStop:true,canClose:true,archiveFailed:false,workerReaped:false};
  const history=[{summary:{id:randomUUID(),revision:'1',title:'Ordinary',workspaceReady:true,messageCount:0},chunks:[]}];
