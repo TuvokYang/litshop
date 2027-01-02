@@ -6,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 import {ApplicationClient,canonicalScope} from '../../vscode/src/rpc';
 import {hostProbe} from '../../vscode/src/host';
 import {localPreviewOrigin} from './launch_options';
+import {metadataLookupQuery} from './metadata_search';
 import {LiveAssets,plainPath,type WatchSource} from './assets';
 import {LibraryInspectorModel} from '../../vscode/src/library_inspector_model';
 import {ResearchProgressModel} from '../../vscode/src/research_progress_model';
@@ -106,7 +107,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     // preceding selection scope and consumes the opaque token exactly once.
     ordinaryCursor=undefined;ordinaryRestore=undefined;resultCursor=undefined;library.clear();literature.clear();libraryResultScope=false;
     try{
-      const page=query===undefined?await client.list(cursor):await client.search(query,cursor);const rows=exactRows(page.items);
+      const page=query===undefined?await client.list(cursor):await client.search(metadataLookupQuery(query),cursor);const rows=exactRows(page.items);
       if(page.next){
         const last=page.items.at(-1);
         if(page.items.length!==64||!last||last.id!==page.next.id||last.title!==page.next.title||cursor&&cursor.id===page.next.id&&cursor.title===page.next.title)throw stale();
