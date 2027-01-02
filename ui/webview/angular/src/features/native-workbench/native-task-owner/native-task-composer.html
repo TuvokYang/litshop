@@ -1,20 +1,44 @@
 @if(owner;as service){
  @if(service.view();as vm){
   @if(vm.visible&&vm.local;as local){
-   <section class="native-task-composer">
-    <div class="native-composer-actions">
-     @if(vm.canConnect){<button type="button" (click)="service.dispatch(vm.scope,'connect')">{{vm.connectLabel}}</button>}
-     <span class="spacer"></span>
-     @if(vm.canClose){<button litIconButton iconSrc="icons/close.svg" [label]="vm.closeLabel" (click)="service.dispatch(vm.scope,'close')"></button>}
+   <section class="research-composer-shell native-task-composer" aria-label="对话输入">
+    <div class="composer-authority">
+     @if(vm.canConnect){<button type="button" class="meta-control native-connect" (click)="service.dispatch(vm.scope,'connect')">{{vm.connectLabel}}</button>}
+     <button class="meta-control" type="button" disabled [title]="vm.labels.unavailable"><span class="wide">{{vm.labels.permission}}</span><img litIcon class="narrow" src="icons/shield.svg"><img litIcon class="chevron" src="icons/chevron-down.svg"></button>
+     @if(vm.canClose){<button litIconButton class="native-close" iconSrc="icons/close.svg" [label]="vm.closeLabel" (click)="service.dispatch(vm.scope,'close')"></button>}
     </div>
     <div class="composer-body">
      @for(inputScope of [local];track inputScope.epoch){
       <textarea rows="3" maxlength="131072" [ngModel]="vm.draft" (ngModelChange)="service.edit(inputScope,$event)" [readOnly]="vm.readOnly"
         [placeholder]="vm.placeholder" [attr.aria-label]="vm.placeholder" (compositionstart)="service.composition(inputScope,true)" (compositionend)="service.composition(inputScope,false)" (keydown)="service.shortcut(vm.scope,$event)"></textarea>
      }
-     <div class="composer-input-actions"><span class="spacer"></span><button litIconButton [iconSrc]="vm.sendIcon" [label]="vm.sendLabel" [disabled]="!vm.sendEnabled" (click)="service.dispatch(vm.scope,vm.sendOperation)"></button></div>
+     <div class="composer-actions">
+      <button litIconButton iconSrc="icons/at-sign.svg" [label]="vm.labels.context" [title]="vm.labels.unavailable" disabled></button>
+      <button litIconButton iconSrc="icons/add.svg" [label]="vm.labels.attach" [title]="vm.labels.unavailable" disabled></button>
+      @for(mount of [local];track mount.epoch){<lit-capability-popover [scope]="null" [locale]="vm.locale" />}
+      <small class="hint" role="status">{{vm.hint}}</small><span class="spacer"></span>
+      <button litIconButton iconSrc="icons/mic.svg" [label]="vm.labels.voice" [title]="vm.labels.unavailable" disabled></button>
+      <button litIconButton [iconSrc]="vm.sendIcon" [label]="vm.sendLabel" [disabled]="!vm.sendEnabled" (click)="service.dispatch(vm.scope,vm.sendOperation)"></button>
+     </div>
     </div>
-    <div class="composer-toolbar" role="status">{{vm.hint}}</div>
+    <div class="composer-toolbar">
+     <div class="toolbar-left">
+      <button type="button" disabled class="meta-control" [title]="vm.labels.unavailable"><span class="wide">{{vm.labels.model}} —</span><img litIcon class="narrow" src="icons/document.svg"></button>
+      <button type="button" disabled class="meta-control" [title]="vm.labels.unavailable"><span class="wide">{{vm.labels.thinking}} —</span><img litIcon class="narrow" src="icons/research.svg"></button>
+     </div>
+     <span class="toolbar-stats" [title]="vm.usage.detail">{{vm.usage.summary}}</span>
+     <div class="toolbar-right">
+      <span [title]="vm.labels.quota">{{vm.usage.quota}}</span><span [title]="vm.labels.balance">{{vm.usage.balance}}</span>
+      <div class="dropdown" data-native-usage>
+       <button class="ring-button" type="button" [attr.aria-label]="vm.labels.usage" [attr.aria-expanded]="vm.usageOpen" (click)="service.toggleUsage(local)">
+        <span class="context-ring" [class.unreported]="vm.usage.ratio===null" [style.--ratio]="vm.usage.ratio??0"></span>
+       </button>
+       @if(vm.usageOpen){<div class="popup right usage-popup" role="group" [attr.aria-label]="vm.labels.usage"><div>{{vm.labels.usage}}</div><div class="usage-total">{{vm.usage.contextTotal}}</div>
+        <dl>@for(row of vm.usage.contextRows;track row.label){<dt>{{row.label}}</dt><dd>{{row.text}}</dd>}</dl>
+       </div>}
+      </div>
+     </div>
+    </div>
    </section>
   }
  }

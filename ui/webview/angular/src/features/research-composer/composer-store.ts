@@ -52,13 +52,13 @@ function choiceView(s:ResearchSnapshot,field:ChoiceField,enabled:boolean,en:bool
     choices:group?.choices??[],enabled:!!group?.choices.length&&group.selectable!==false,
     detail:field==='model'?(en?'Context window: ':'上下文窗口：')+(s.stats?.context?formatTokens(s.stats.context.size):'—'):undefined};
 }
-function deriveUsage(s:ResearchSnapshot,enabled:boolean,en:boolean){
-  const stat=enabled?s.stats:undefined,context=stat?.context,observed=!stat?s.progress?.execution:undefined;
+export function deriveUsage(s:ResearchSnapshot|undefined,enabled:boolean,en:boolean){
+  const stat=enabled?s?.stats:undefined,context=stat?.context,observed=!stat?s?.progress?.execution:undefined;
   const rounds=stat?.rounds??observed?.linkedPhysicalTurns,tools=stat?.toolCalls??observed?.distinctObservedToolCalls;
   const speed=stat?.currentTps;
   const summary=(en?'Turns ':'轮次 ')+(rounds??'—')+' · '+(en?'Tools ':'工具 ')+(tools??'—')+' · '+(en?'Speed ':'速度 ')+(speed===undefined?'—':speed.toFixed(2))+' TPS';
   const ratio=context&&context.size>0?Math.max(0,Math.min(100,context.used/context.size*100)):null;
-  return {summary,detail:observed?(en?'Archived observed counts, not live totals':'归档观测统计，非实时总量'):(en?'Live statistics; — means unreported':'实时统计；— 表示未报告'),
+  return {summary,detail:observed?(en?'Archived observed counts, not live totals':'归档观测统计，非实时总量'):stat?(en?'Live statistics; — means unreported':'实时统计；— 表示未报告'):(en?'Statistics not yet reported':'当前会话尚未报告统计'),
     quota:stat?.quotaRemainingPercent!==undefined&&stat.quotaRemainingPercent<=100?Math.round(stat.quotaRemainingPercent)+'%':'—%',
     balance:stat?.balance?formatBalance(stat.balance.amount,stat.balance.currency)??'—':'—',
     ratio, contextTotal:context?formatTokens(context.used)+' / '+formatTokens(context.size):'— / —',

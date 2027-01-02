@@ -1,5 +1,6 @@
-import {QuickAssistantController} from './quick-assistant-controller.js';
-import type {QuickAssistantHost,QuickAssistantOperation,QuickAssistantSnapshot} from './quick-assistant-contract.js';
+/** Legacy DOM comparator for explicit regression tests only. Production code uses Angular. */
+import {QuickAssistantController} from '../quick-assistant-controller.js';
+import type {QuickAssistantHost,QuickAssistantOperation,QuickAssistantSnapshot} from '../quick-assistant-contract.js';
 
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{
  const node=document.createElement(tag);node.className=cls;if(text!==undefined)node.textContent=text;return node;

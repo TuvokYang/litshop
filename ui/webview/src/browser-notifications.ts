@@ -57,7 +57,7 @@ export function notificationFocusAfterUpdate(previous:NotificationFocus|undefine
 
 // Native host projection: real window Notify rows only. This code never
 // accepts the original arbitrary native message or an exception string.
-type NativeSeverity='normal'|Severity;
+export type NativeSeverity='normal'|Severity;
 const nativeCodes={
  'native-normal':{zh:'原生操作消息（详情仅在本机通知中显示）。',en:'Native operation notice (details stay in the local notification).',severity:'normal'},
  'native-warning':{zh:'原生操作提示（详情仅在本机通知中显示）。',en:'Native operation warning (details stay in the local notification).',severity:'warning'},

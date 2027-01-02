@@ -16,7 +16,7 @@ import type {CoordinatorSnapshot} from '../../../ui/webview/src/coordinator-pres
 import type {TaskCardDetailReply} from '../../../ui/webview/src/task-card-details';
 import type {EvidenceResponse} from '../../../ui/webview/src/evidence-client';
 import type {HandoffQuery,HandoffNavigation,HandoffDetailQuery,HandoffRow} from '../../../ui/webview/src/handoff-presentation';
-import {decodeBoardEventBatch,type BoardEvent,type BoardEventBatch,type BoardSignal} from '../../../ui/webview/src/research-board-events';
+import {decodeBoardEventBatch,type BoardEvent,type BoardEventBatch,type BoardSignal} from '../../../ui/webview/src/board-event-journal';
 
 /** Narrow host-side port: the actual application client supplies all exact
  * held-view/cursor/response validation. Even its write/launch methods are

@@ -176,7 +176,15 @@ describe('Actual Angular native task composer',()=>{
   const h=testOwner();h.emit('ready');await h.passive(task,snap(task,1));
   TestBed.configureTestingModule({imports:[NativeTaskComposer],providers:[{provide:NATIVE_TASK_OWNER,useValue:h.service},{provide:COMPOSITION_BUFFER_MODE,useValue:true}]});
   const fixture=TestBed.createComponent(NativeTaskComposer),root:HTMLElement=fixture.nativeElement;
+  const retained:ResearchSnapshot={projectId,taskId,revision:8,locale:'en-US',taskTitle:'Actual task',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],
+   progress:{selection:'task',projectTitle:'Research',projectGeneration:'4',taskRevision:'7',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false,execution:{coverage:'observed_only',startedAttempts:1,recordedAttempts:1,archivedPhysicalStarts:3,linkedPhysicalTurns:3,providerTurns:1,observedCallTurns:1,unreportedTurns:1,providerToolCalls:1,nativeToolCalls:1,distinctObservedToolCalls:2}}};
+  fixture.componentRef.setInput('retainedSnapshot',retained);
   fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  expect(root.querySelector('.research-composer-shell')).not.toBeNull();
+  expect(root.querySelector('.toolbar-stats')?.textContent).toContain('Turns 3');
+  expect(root.querySelector('.toolbar-stats')?.textContent).toContain('Tools 2');
+  expect(root.querySelector('.context-ring.unreported')).not.toBeNull();
+  expect(root.querySelector<HTMLButtonElement>('button[aria-label="Add attachment"]')?.disabled).toBe(true);
   const area=root.querySelector<HTMLTextAreaElement>('textarea')!;area.focus();area.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
   h.replaceRead();expect(h.read(offerB)).toBe(true); // no DOM render: old input still has buffered IME
   area.value='中文';area.dispatchEvent(new CompositionEvent('compositionend',{data:'中文',bubbles:true}));
@@ -191,7 +199,7 @@ describe('Actual Angular native task composer',()=>{
   const permit=h.trusted(()=>h.service.captureSelection(chat));expect(permit).toBeDefined();
   area.value='old draft';area.dispatchEvent(new CompositionEvent('compositionend',{data:'old draft',bubbles:true}));
   await h.passive(chat,snap(chat,3));fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
-  const newArea=root.querySelector<HTMLTextAreaElement>('textarea')!;expect(newArea).not.toBe(area);expect(newArea.value).toBe('');
+  const newArea=root.querySelector<HTMLTextAreaElement>('textarea')!;expect(newArea).not.toBe(area);expect(newArea.value).toBe('');expect(root.querySelector('.toolbar-stats')?.textContent).not.toContain('Turns 3');
   area.dispatchEvent(new Event('input',{bubbles:true}));expect(h.service.view().draft).toBe('');
  });
 });

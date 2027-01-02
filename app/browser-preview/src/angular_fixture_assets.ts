@@ -2,7 +2,7 @@
 // own isolated Angular entries; never load a normal or native owner here.
 import path from 'node:path';
 import {lstat,readFile} from 'node:fs/promises';
-import {plainPath} from './assets';
+import {plainPath} from './asset-path';
 import {collectAngularOwnerAssets} from '../../../ui/webview/angular/owner-assets.mjs';
 export async function loadAngularFixtureAssets(root:string,kind:'synthetic'|'independent'){
  const payload=collectAngularOwnerAssets(root),entry=kind+'-agent.html';

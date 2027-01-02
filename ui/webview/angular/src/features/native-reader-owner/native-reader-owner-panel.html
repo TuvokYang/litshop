@@ -11,7 +11,7 @@
  @if(status.error&&!status.busy){<div role="status" class="muted native-reader-owner-status">{{status.locale==='en-US'?'Literature unavailable':'文献暂不可用'}} <button type="button" class="ghost" (click)="store.retry()">{{status.locale==='en-US'?'Retry':'重新加载'}}</button></div>}
  <div class="native-reader-owner-content">
   @for(scope of store.scopes();track scope.epoch){
-   <lit-library-panel [message]="scope.message" (intent)="store.dispatch($event,scope.epoch)">
+   <lit-library-panel [message]="scope.message" [busy]="status.busy" (intent)="store.dispatch($event,scope.epoch)">
     <div library-inspector-extra>
      @if(store.attachments();as attachments){
       <div class="library-reader-documents" role="group" [attr.aria-label]="attachments.label">

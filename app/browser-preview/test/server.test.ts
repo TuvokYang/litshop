@@ -2,54 +2,45 @@ import {test} from 'node:test';
 import {createHash,randomUUID} from 'node:crypto';
 import {spawn,execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath,symlink,readdir} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath,readdir} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import {openPreview,previewScope} from '../src/server';
 import {launchOptions} from '../src/launch_options';
 import {metadataLookupQuery} from '../src/metadata_search';
-import {LiveAssets} from '../src/assets';
 import {LiveAngularAssets} from '../src/angular_assets';
-import {decodeBoardEventBatch} from '../../../ui/webview/src/research-board-events';
+import {decodeBoardEventBatch} from '../../../ui/webview/src/board-event-journal';
 import {BrowserReadHost,parsePreviewSelection} from '../../../ui/webview/src/browser-host';
 const daemon=process.env.LITSHOP_PREVIEW_DAEMON,root=process.env.LITSHOP_PREVIEW_ROOT;
-const assets=path.resolve(__dirname,'../../../ui/webview/dist');
-test('canonical browser modules form a complete explicitly served closure',async()=>{
-  const live=await LiveAssets.open(assets);
-  try{
-    const seen=new Set<string>(),pending=['browser.js'];
-    while(pending.length){
-      const name=pending.pop()!;if(seen.has(name))continue;seen.add(name);
-      const asset=live.get('/'+name);assert(asset,`Missing canonical browser module: ${name}`);
-      assert.equal(asset.type,'text/javascript; charset=utf-8');
-      const source=asset.body.toString('utf8');
-      for(const match of source.matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/([a-zA-Z0-9_-]+\.js)['"]/g))pending.push(match[1]);
-    }
-    for(const name of ['browser-notifications.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','workbench-menu.js','browser-menubar.js','composer-popup.js'])assert(seen.has(name));
-    // Shared Composer imports this contract in the combined native/read shell.
-    assert.equal(live.get('/native-research-contract.js')?.type,'text/javascript; charset=utf-8');
-    assert.equal(live.get('/package.json'),undefined);assert.equal(live.get('/../package.json'),undefined);
-  }finally{await live.close();}
+const angularAssets=process.env.LITSHOP_ANGULAR_ASSETS??path.resolve(__dirname,'../../../ui/webview/angular/dist-preview/browser');
+test('only the actual Angular AOT closure is available to the preview',async()=>{
+  const live=await LiveAngularAssets.open(angularAssets);
+  const entry=live.get('/angular/');assert(entry?.body.toString('utf8').includes('content="read-only-library-preview"'));
+  const seen=new Set<string>(),pending=['main.js'];
+  while(pending.length){
+    const name=pending.pop()!;if(seen.has(name))continue;seen.add(name);
+    const asset=live.get('/angular/'+name);assert(asset,`Missing canonical Angular AOT module: ${name}`);
+    assert.equal(asset.type,'text/javascript; charset=utf-8');
+    const source=asset.body.toString('utf8');
+    for(const match of source.matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/(chunk-[A-Z0-9]{6,32}\.js)['"]/g))pending.push(match[1]!);
+  }
+  assert(seen.size>1,'Actual lazy Angular feature closure must be served');
+  assert.equal(live.get('/angular/styles.css')?.type,'text/css; charset=utf-8');
+  assert.equal(live.get('/angular/icons/lit-unit.svg')?.type,'image/svg+xml');
+  for(const name of ['/browser.html','/browser.js','/research-view.js','/angular/browser.js','/angular/index.html?other=1','/package.json','/../package.json'])assert.equal(live.get(name),undefined);
 });
-test('cold canonical asset closure fails if a required reachable module is missing',async()=>{
-  // Disposable exact copy of the approved build. Never alter live preview
-  // assets or use an arbitrary HTTP/request-supplied path.
+test('cold Angular startup refuses missing required entry and reachable chunk',async()=>{
   const scratch=await realpath(await mkdtemp(path.join(os.tmpdir(),'litshop-preview-closure-')));
   try{
-    const target=path.join(scratch,'dist');
-    await cp(assets,target,{recursive:true});
-    for(const name of ['workbench-menu.js','research-evidence-dialog.js']){
-      const file=path.join(target,name);
-      const bytes=await readFile(file);
-      assert(bytes.length>0);
-      await rm(file);
-      await assert.rejects(LiveAssets.open(target),`Cold startup accepted missing ${name}`);
+    const target=path.join(scratch,'dist');await cp(angularAssets,target,{recursive:true});
+    const chunk=(await readdir(target)).find(name=>/^chunk-[A-Z0-9]{6,32}\.js$/.test(name));assert(chunk);
+    for(const name of ['index.html',chunk]){
+      const file=path.join(target,name),bytes=await readFile(file);assert(bytes.length>0);
+      await rm(file);await assert.rejects(LiveAngularAssets.open(target),`Cold startup accepted missing ${name}`);
       await writeFile(file,bytes);
     }
-    const repaired=await LiveAssets.open(target);
-    try{assert(repaired.get('/workbench-menu.js'));assert(repaired.get('/research-evidence-dialog.js'));}
-    finally{await repaired.close();}
+    const repaired=await LiveAngularAssets.open(target);assert(repaired.get('/angular/main.js'));assert(repaired.get('/angular/'+chunk));
   }finally{await rm(scratch,{recursive:true,force:true});}
 });
 test('managed strict port arguments honor loopback only and fail conflicts',()=>{
@@ -70,7 +61,7 @@ function request(port:number,route:string,method='GET',headers:Record<string,str
   return new Promise<{status:number;headers:http.IncomingHttpHeaders;body:string}>((resolve,reject)=>{const req=http.request({hostname:'127.0.0.1',port,path:route,method,headers});req.on('response',res=>{const chunks:Buffer[]=[];res.on('data',v=>chunks.push(v));res.on('end',()=>resolve({status:res.statusCode!,headers:res.headers,body:Buffer.concat(chunks).toString('utf8')}));});req.on('error',reject);req.end(data);});
 }
 test('actual localhost bridge reads persisted daemon item and task projections; no write or foreign access',{skip:!(daemon&&root)},async()=>{
-  const server=await openPreview({root:root!,daemon:daemon!,assets,port:0,locale:'en-US',visibleOrigin:'http://127.0.0.1:4173'});
+  const server=await openPreview({root:root!,daemon:daemon!,angularAssets,port:0,locale:'en-US',visibleOrigin:'http://127.0.0.1:4173'});
   // Optional native fixture receipt is an assertion source only, never served.
   const receipt=await readFile(path.join(root!,'fixture_receipt.json'),'utf8').then(JSON.parse,()=>undefined);
   const journalReceipt=await readFile(path.join(root!,'fixture.json'),'utf8').then(JSON.parse,()=>undefined);
@@ -79,12 +70,12 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
   const post=(route:string,x:unknown)=>request(port,'/api/preview/'+route,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
   const ok=async(p:Promise<Awaited<ReturnType<typeof request>>>)=>{const r=await p;assert.equal(r.status,200,r.body);assert.equal(r.headers['cache-control'],'no-store');assert.equal(r.headers['access-control-allow-origin'],undefined);assert(!r.body.includes(root!));return JSON.parse(r.body);};
   try{
-    const page=await request(port,'/');assert.equal(page.status,200);assert(page.body.includes('browser.js'));assert(!page.body.includes('preview.js'));assert(page.headers['content-security-policy']?.includes("connect-src 'self'"));
+    const home=await request(port,'/');assert.equal(home.status,302);assert.equal(home.headers.location,'/angular/');const page=await request(port,'/angular/');assert.equal(page.status,200);assert(page.body.includes('content="read-only-library-preview"'));assert(!page.body.includes('browser.js'));assert(page.headers['content-security-policy']?.includes("connect-src 'self'"));assert.equal((await request(port,'/browser.js')).status,404);
     assert.equal((await request(port,'/preview.html')).status,404);assert.equal((await request(port,'/../package.json')).status,404);
     assert.equal((await request(port,'/api/preview/library')).status,403);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,Host:'external.example'})).status,403);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,Origin:'https://external.example'})).status,403);
-    assert.equal((await request(port,'/','GET',{Host:'127.0.0.1:4173'})).status,200);
+    assert.equal((await request(port,'/','GET',{Host:'127.0.0.1:4173'})).status,302);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,Host:'127.0.0.1:4173',Origin:'http://127.0.0.1:4173'})).status,200);
     assert.equal((await request(port,'/api/preview/clear','POST',{...header,Origin:'http://127.0.0.1:4173','Content-Type':'application/json'},'{"view":"library"}')).status,200);
     assert.equal((await request(port,'/api/preview/clear','POST',{...header,Origin:'http://127.0.0.1:4174','Content-Type':'application/json'},'{"view":"library"}')).status,403);
@@ -138,39 +129,40 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
 
 const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
 async function until<T>(read:()=>Promise<T>,ready:(v:T)=>boolean,timeout=20000){const deadline=Date.now()+timeout;while(Date.now()<deadline){const result=await read();if(ready(result))return result;await sleep(100);}throw Error('Asset update did not arrive');}
-test('actual local hot reload: CSS-only and compiled JS publish atomically; same real research lease survives',{skip:!(daemon&&root)},async()=>{
-  const scratch=await realpath(await mkdtemp(path.join(os.tmpdir(),'litshop-hot-reload-test-')));
-  const shared=path.resolve(__dirname,'../../../ui/webview');
-  const compiler=path.resolve(__dirname,'../../vscode/node_modules/typescript/lib/tsc.js');
-  for(const name of ['src','static','tsconfig.json','build.mjs','package.json','package-lock.json'])await cp(path.join(shared,name),path.join(scratch,name),{recursive:true});
-  await symlink(path.join(shared,'node_modules'),path.join(scratch,'node_modules'),'junction');
-  const events:boolean[]=[];
-  const server=await openPreview({root:root!,daemon:daemon!,assets,port:0,watchSource:{root:scratch,compiler,onBuild:v=>events.push(v)}});
-  const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
-  const get=(name:string)=>request(port,'/api/preview/'+name,'GET',header);
-  const post=(name:string,x:unknown)=>request(port,'/api/preview/'+name,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
-  const ok=async(p:Promise<Awaited<ReturnType<typeof request>>>)=>{const r=await p;assert.equal(r.status,200,r.body);return JSON.parse(r.body);};
+test('actual localhost AOT hot reload preserves last good closure and issued research lease',{skip:!(daemon&&root)},async()=>{
+  const scratch=await realpath(await mkdtemp(path.join(os.tmpdir(),'litshop-angular-hot-reload-')));
+  const build=path.join(scratch,'build');await cp(angularAssets,build,{recursive:true});
+  let server:Awaited<ReturnType<typeof openPreview>>|undefined;
   try{
+    server=await openPreview({root:root!,daemon:daemon!,angularAssets:build,port:0});
+    const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
+    const get=(name:string)=>request(port,'/api/preview/'+name,'GET',header);
+    const post=(name:string,x:unknown)=>request(port,'/api/preview/'+name,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
+    const ok=async(p:Promise<Awaited<ReturnType<typeof request>>>)=>{const r=await p;assert.equal(r.status,200,r.body);return JSON.parse(r.body);};
     const initial=await ok(get('assets-version'));assert.match(initial.cssRevision,/^[a-f0-9]{64}$/);assert.match(initial.jsRevision,/^[a-f0-9]{64}$/);
     assert.equal((await request(port,'/api/preview/assets-version')).status,403);
-    assert.equal((await request(port,'/browser.js?v='+initial.jsRevision)).status,404);assert.equal((await request(port,'/preview.css?v='+initial.cssRevision)).status,404);assert.equal((await request(port,'/browser.css?v=../x')).status,404);
+    for(const name of ['/browser.js','/browser.css','/preview.css','/angular/styles.css?v=../x','/angular/main.js?v='+initial.jsRevision])assert.equal((await request(port,name)).status,404);
     const receipt=await readFile(path.join(root!,'fixture_receipt.json'),'utf8').then(JSON.parse,()=>undefined);
     const list=await ok(get('research'));const row=receipt?.project_id?list.projects.find((p:any)=>p.id===receipt.project_id):list.projects[0];assert(row);
     const selected=await ok(post('research/select',{projectId:row.id,generation:row.generation}));assert(selected.snapshot.progress.tasks.length);
-    const css=path.join(scratch,'static','browser.css'),cssSource=await readFile(css,'utf8');
+    // Edit only a disposable copy of the actual AOT output. This exercises
+    // owner asset publication and HTTP, not a fake renderer or compiler.
+    const css=path.join(build,'styles.css'),cssSource=await readFile(css,'utf8');
     await writeFile(css,cssSource+'\n/* HOT_RELOAD_CSS_TEST */\n');
     const v2=await until(()=>ok(get('assets-version')),v=>v.cssRevision!==initial.cssRevision);assert.equal(v2.jsRevision,initial.jsRevision);
-    const newCss=await request(port,'/browser.css?v='+v2.cssRevision);assert.equal(newCss.status,200);assert(newCss.body.includes('HOT_RELOAD_CSS_TEST'));
-    const js=path.join(scratch,'src','browser.ts'),jsSource=await readFile(js,'utf8');
-    await writeFile(js,jsSource+'\nexport const litshopHotReloadProof = "HOT_RELOAD_JS_TEST";\n');
+    const newCss=await request(port,'/angular/styles.css');assert.equal(newCss.status,200);assert(newCss.body.includes('HOT_RELOAD_CSS_TEST'));
+    const js=path.join(build,'main.js'),jsSource=await readFile(js,'utf8');
+    const nextJs=jsSource+'\nexport const litshopHotReloadProof = "HOT_RELOAD_JS_TEST";\n';
+    await writeFile(js,nextJs);
     const v3=await until(()=>ok(get('assets-version')),v=>v.jsRevision!==v2.jsRevision);assert.equal(v3.cssRevision,v2.cssRevision);
-    const newJs=await request(port,'/browser.js');assert.equal(newJs.status,200);assert(newJs.body.includes('HOT_RELOAD_JS_TEST'));
-    const signalCount=events.length;await writeFile(js,jsSource+'\nexport const invalidSyntax = ;\n');
-    await until(async()=>events.length,v=>v>signalCount);assert.equal(events.at(-1),false);assert.deepEqual(await ok(get('assets-version')),v3);assert.equal((await request(port,'/browser.js')).body,newJs.body);
-    // The original issued held project view still accepts its exact task after
-    // both source edits and the failed compile; daemon has not been restarted.
-    const task=selected.snapshot.progress.tasks[0];const after=await ok(post('research/task',{projectId:row.id,taskId:task.id,revision:selected.snapshot.revision}));assert.equal(after.snapshot.taskId,task.id);
-  }finally{await server.close();await rm(scratch,{recursive:true,force:true});}
+    const newJs=await request(port,'/angular/main.js');assert.equal(newJs.status,200);assert(newJs.body.includes('HOT_RELOAD_JS_TEST'));
+    // An incomplete AOT emission must never publish or invalidate the live lease.
+    await writeFile(js,nextJs+'\nimport("./chunk-NOTFOUND.js");\n');
+    assert.deepEqual(await ok(get('assets-version')),v3);assert.equal((await request(port,'/angular/main.js')).body,newJs.body);
+    assert.equal((await request(port,'/angular/chunk-NOTFOUND.js')).status,404);
+    const task=selected.snapshot.progress.tasks[0];
+    const after=await ok(post('research/task',{projectId:row.id,taskId:task.id,revision:selected.snapshot.revision}));assert.equal(after.snapshot.taskId,task.id);
+  }finally{await server?.close();await rm(scratch,{recursive:true,force:true});}
 });
 
 // Independent completed main-actor fixture: optional, never used as frontend
@@ -179,7 +171,7 @@ const coordinatorRoot=process.env.LITSHOP_PREVIEW_COORDINATOR_ROOT;
 test('actual held main Coordinator, own TODO, five assignments and directed board provenance',{skip:!(daemon&&coordinatorRoot)},async()=>{
   const expected=JSON.parse(await readFile(path.join(coordinatorRoot!,'fixture.json'),'utf8'));
   assert(expected.syntheticTestOnly===true&&expected.actualLocalAcp===true&&expected.childrenDispatched===false);
-  const historyEnabled=process.env.LITSHOP_PREVIEW_COORDINATOR_HISTORY==='1';const server=await openPreview({root:coordinatorRoot!,daemon:daemon!,assets,port:0,history:historyEnabled});const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
+  const historyEnabled=process.env.LITSHOP_PREVIEW_COORDINATOR_HISTORY==='1';const server=await openPreview({root:coordinatorRoot!,daemon:daemon!,angularAssets,port:0,history:historyEnabled});const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
   const get=(name:string)=>request(port,'/api/preview/'+name,'GET',header);
   const post=(name:string,x:unknown)=>request(port,'/api/preview/'+name,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
   const ok=async(p:Promise<Awaited<ReturnType<typeof request>>>)=>{const r=await p;assert.equal(r.status,200,r.body);assert(!r.body.includes(coordinatorRoot!));return JSON.parse(r.body)};
@@ -193,18 +185,19 @@ test('actual held main Coordinator, own TODO, five assignments and directed boar
     const tasks=snapshot.progress.tasks;assert.equal(tasks.length,expected.childCount);
     for(const e of expected.children){const t=tasks.find((t:any)=>t.id===e.id);assert(t);assert.equal(t.title,e.title);assert.equal(t.status,e.status);assert.deepEqual([...t.dependencies].sort(),[...e.dependencies].sort());assert.equal(t.actualAgent,undefined);assert(t.assignedRole);assert.equal(t.assignedRole.taskId,t.id)}
     assert.deepEqual(tasks.map((t:any)=>t.assignedRole.role).sort(),['executor','executor','reviewer','verifier','writer']);
-    const {projectBoardProjection}=await import('../../../ui/webview/src/research-board-shell');const {layoutTopologyForViewport}=await import('../../../ui/webview/src/topology-layout');
+    const {projectBoardProjection}=await import('../../../ui/webview/src/board-projection');const {layoutTopologyForViewport}=await import('../../../ui/webview/src/topology-layout');
     const board=projectBoardProjection(project,snapshot,coord)!;assert(board);assert.equal(board.nodes.length,expected.childCount+1);assert.equal(board.nodes.filter(n=>n.coordinator).length,1);assert.equal(board.nodes.find(n=>n.coordinator)?.task,undefined);assert.equal(board.edges.filter(e=>e.kind==='delegation').length,expected.childCount);assert.equal(board.edges.filter(e=>e.kind==='dependency').length,expected.children.reduce((n:number,e:any)=>n+e.dependencies.length,0));
     const graph=layoutTopologyForViewport({nodes:board.nodes.map((n,order)=>({id:n.id,width:256,height:176,order})),edges:board.edges,coordinatorId:board.coordinatorId},{width:798,height:533});assert.equal(graph.edges.filter(e=>e.routed).length,board.edges.length);assert.equal(graph.nodes.find(n=>n.id===board.coordinatorId)?.rank,-1);
-    for(const name of ['copy','refresh','trash','chart']){const icon=await request(port,'/icons/'+name+'.svg');assert.equal(icon.status,200);assert(icon.body.includes('<svg'))}
-    const {taskReference,taskHeaderMetrics}=await import('../../../ui/webview/src/research-view');
-    const ref=taskReference({projectId:project.id,taskId:coord.main.conversationId,taskTitle:coord.main.title},coord);assert(ref&&ref.kind==='coordinator');assert.equal(ref.conversationId,expected.mainConversationId);assert.equal(ref.mainRevision,coord.main.revision);
+    for(const name of ['copy','refresh','trash','chart']){const icon=await request(port,'/angular/icons/'+name+'.svg');assert.equal(icon.status,200);assert(icon.body.includes('<svg'))}
+    const {taskHeaderMetrics}=await import('../../../ui/webview/src/api-statistics-projection');
+    // The Angular conversation spec verifies clipboard projection; this actual fixture validates its exact source identity.
+    assert.notEqual(coord.main.conversationId,project.id);assert.match(coord.main.revision,/^[1-9]\d*$/);
     assert.equal(caps.researchCoordinatorHistory===true,historyEnabled);
     const historyQuery={projectId:project.id,generation:project.generation,revision:snapshot.revision,conversationId:coord.main.conversationId,mainRevision:coord.main.revision};
     if(historyEnabled){const history=await ok(post('research/coordinator-history',historyQuery));assert.equal(history.availability,'available');assert.equal(history.totalTurns,2);assert.equal(history.hasMore,false);assert.deepEqual(history.turns.map((t:any)=>[t.userText,t.assistantText]),[['Direct question','Direct answer without child'],['Organize research','Child pending independent review']]);assert(history.turns.every((t:any)=>t.metrics&&t.endedMs>=t.startedMs));const measured=taskHeaderMetrics({},history);assert(measured.usage.length>0);assert(measured.metrics.some(m=>m.label==='轮次'&&m.value==='2'));assert.match(measured.coverage??'',/2 \/ 2/);assert.equal((await post('research/coordinator-history',{...historyQuery,conversationId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'})).status,409);assert.equal((await post('research/coordinator-history',{...historyQuery,archivePath:'/foreign'})).status,400);assert.equal((await post('research/coordinator-history',{...historyQuery,generation:(BigInt(project.generation)+1n).toString()})).status,409);}
     else assert.equal((await post('research/coordinator-history',historyQuery)).status,503);
     if(caps.researchProgressCoordinatorEvents===true){
-      const {projectBoardEvents}=await import('../../../ui/webview/src/research-board-events');
+      const {projectBoardEvents}=await import('../../../ui/webview/src/board-event-journal');
       const events=await ok(post('research/events',{projectId:project.id,generation:project.generation,revision:snapshot.revision,afterSequence:'0'}));
       assert.equal(events.includesCoordinator,true);const mainRows=events.events.filter((e:any)=>e.kind>=15);assert.equal(mainRows.length,12);assert(mainRows.every((e:any)=>e.taskId===''&&e.coordinatorConversationId===expected.mainConversationId));
       assert.deepEqual(mainRows.map((e:any)=>e.kind).sort((a:number,b:number)=>a-b),[15,16,17,18,19,20,21,21,21,21,21,22]);
@@ -220,14 +213,14 @@ test('actual held main Coordinator, own TODO, five assignments and directed boar
 const completedRoot=process.env.LITSHOP_PREVIEW_COMPLETED_TASK_ROOT;
 test('actual reaped child title metadata becomes the visible graph title without rewriting authored task',{skip:!(daemon&&completedRoot)},async()=>{
  const expected=JSON.parse(await readFile(path.join(completedRoot!,'fixture.json'),'utf8'));assert(expected.syntheticTestOnly===true&&expected.actualLocalAcp===true&&expected.actualChildProcessesReaped===true);
- const server=await openPreview({root:completedRoot!,daemon:daemon!,assets,port:0,history:true});const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
+ const server=await openPreview({root:completedRoot!,daemon:daemon!,angularAssets,port:0,history:true});const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
  const get=(name:string)=>request(port,'/api/preview/'+name,'GET',header),post=(name:string,x:unknown)=>request(port,'/api/preview/'+name,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
  const ok=async(p:Promise<Awaited<ReturnType<typeof request>>>)=>{const r=await p;assert.equal(r.status,200,r.body);return JSON.parse(r.body)};
  try{
   const projects=await ok(get('research')),project=projects.projects.find((p:any)=>p.id===expected.projectId);assert(project);
   const snapshot=(await ok(post('research/select',{projectId:project.id,generation:project.generation}))).snapshot;
   const main=await ok(post('research/coordinator',{projectId:project.id,generation:project.generation,revision:snapshot.revision}));
-  const {projectBoardProjection}=await import('../../../ui/webview/src/research-board-shell');const {taskDisplayTitle}=await import('../../../ui/webview/src/contracts');const {boardCardPresentation}=await import('../../../ui/webview/src/research-board-graph');
+  const {projectBoardProjection}=await import('../../../ui/webview/src/board-projection');const {taskDisplayTitle}=await import('../../../ui/webview/src/contracts');const {boardCardPresentation}=await import('../../../ui/webview/src/board-card-presentation');
   const expectPermanent=expected.permanentTitles===true||process.env.LITSHOP_PREVIEW_EXPECT_PERMANENT_TITLES==='1';
   const board=projectBoardProjection(project,snapshot,main)!;assert.equal(board.nodes.length,6);
   for(const e of expected.children){const task=snapshot.progress.tasks.find((t:any)=>t.id===e.id);assert(task);assert.equal(task.title,e.title);assert.equal(task.status,'completed');assert.equal(task.actualAgent.role,e.role);assert.equal(task.committedSummary.title,e.titleCommitted);assert.equal(task.permanentTitle,expectPermanent?e.titleCommitted:undefined);assert.equal(task.committedSummary.overview,e.summary);assert.equal(taskDisplayTitle(task.title,task.permanentTitle),expectPermanent?e.titleCommitted:e.title);assert.equal(board.nodes.find(n=>n.task?.id===e.id)?.title,expectPermanent?e.titleCommitted:e.title);assert.equal(task.execution.linkedPhysicalTurns,1);assert.equal(boardCardPresentation(task,board,'zh-CN').summary,e.summary)}
@@ -238,7 +231,7 @@ test('actual reaped child title metadata becomes the visible graph title without
       const selected=(await ok(post('research/task',{projectId:project.id,revision:scoped.revision,taskId:child.id}))).snapshot;
       const attempt=selected.progress.attempts.find((a:any)=>a.id===child.run);assert(attempt);
       const query={projectId:project.id,generation:project.generation,revision:selected.revision,taskId:child.id,attemptId:child.run};
-      const history=await ok(post('research/task-history',query));assert.equal(history.availability,'available');assert.equal(history.totalTurns,1);assert.equal(history.turns.length,1);assert.equal(history.taskId,child.id);assert.equal(history.attemptId,child.run);assert.equal(history.turns[0].userText,'Validate method');if(expected.richWriter?.taskId===child.id){const actual=expected.richWriter;assert.equal(actual.run,child.run);assert.equal(createHash('sha256').update(history.turns[0].assistantText).digest('hex'),actual.reportSha256);assert.equal(Buffer.byteLength(history.turns[0].assistantText),actual.utf8Bytes);assert.equal(history.completion.toolName,'complete');assert.equal(history.completion.report,history.turns[0].assistantText);assert.equal(history.completion.duplicateTurnIndex,0);assert.deepEqual(history.completion.actualTiming,{startedMs:actual.completionTiming.startedMs,endedMs:actual.completionTiming.endedMs,elapsedMs:actual.completionTiming.elapsedMs});}else{assert(history.turns[0].assistantText.startsWith('SYNTHETIC-RESULT-'));}assert.equal(history.turns[0].outcome,'completed');assert(history.turns[0].metrics);assert.equal(history.hasMore,false);const {taskReference,taskHeaderMetrics}=await import('../../../ui/webview/src/research-view');const ref=taskReference(selected);assert(ref&&ref.kind==='task');assert.equal(ref.taskId,child.id);assert.equal(ref.title,expectPermanent?child.titleCommitted:child.title);assert.equal(ref.taskRevision,selected.progress.taskRevision);const m=taskHeaderMetrics(selected,history);assert(m.metrics.some(metric=>metric.label==='轮次'&&metric.value==='1'));
+      const history=await ok(post('research/task-history',query));assert.equal(history.availability,'available');assert.equal(history.totalTurns,1);assert.equal(history.turns.length,1);assert.equal(history.taskId,child.id);assert.equal(history.attemptId,child.run);assert.equal(history.turns[0].userText,'Validate method');if(expected.richWriter?.taskId===child.id){const actual=expected.richWriter;assert.equal(actual.run,child.run);assert.equal(createHash('sha256').update(history.turns[0].assistantText).digest('hex'),actual.reportSha256);assert.equal(Buffer.byteLength(history.turns[0].assistantText),actual.utf8Bytes);assert.equal(history.completion.toolName,'complete');assert.equal(history.completion.report,history.turns[0].assistantText);assert.equal(history.completion.duplicateTurnIndex,0);assert.deepEqual(history.completion.actualTiming,{startedMs:actual.completionTiming.startedMs,endedMs:actual.completionTiming.endedMs,elapsedMs:actual.completionTiming.elapsedMs});}else{assert(history.turns[0].assistantText.startsWith('SYNTHETIC-RESULT-'));}assert.equal(history.turns[0].outcome,'completed');assert(history.turns[0].metrics);assert.equal(history.hasMore,false);const {taskHeaderMetrics}=await import('../../../ui/webview/src/api-statistics-projection');assert.equal(selected.progress.selection,'task');assert.equal(selected.taskId,child.id);assert.equal(taskDisplayTitle(selected.taskTitle,selected.progress.permanentTitle),expectPermanent?child.titleCommitted:child.title);assert.match(selected.progress.taskRevision,/^[1-9]\d*$/);const m=taskHeaderMetrics(selected,history);assert(m.metrics.some(metric=>metric.label==='轮次'&&metric.value==='1'));
       const other=expected.children.find((x:any)=>x.id!==child.id);assert.equal((await post('research/task-history',{...query,attemptId:other.run})).status,409);assert.equal((await post('research/task-history',{...query,generation:(BigInt(project.generation)+1n).toString()})).status,409);assert.equal((await post('research/task-history',{...query,claimRevision:'1'})).status,400);
     }
   }
@@ -260,11 +253,11 @@ test('actual marked standalone preview creates one real catalog row, exposes no 
       child.once('exit',code=>{clearTimeout(timer);code===0?resolve():reject(Error('Synthetic fixture creation failed'))});
     });
     await writeFile(path.join(fixture,'.litshop-preview.json'),JSON.stringify({version:1,purpose:'litshop-dev-preview'}));await mkdir(path.join(fixture,'chats'));
-    preview=await openPreview({root:fixture,daemon:daemon!,assets,port:0,independent:'create'});
+    preview=await openPreview({root:fixture,daemon:daemon!,angularAssets,port:0,independent:'create'});
     const get=(route:string)=>request(preview!.port,'/api/preview/'+route,'GET',{'X-Litshop-Preview':'1'});
     const post=(route:string,data:unknown)=>request(preview!.port,'/api/preview/'+route,'POST',{'X-Litshop-Preview':'1',Origin:'http://127.0.0.1:'+preview!.port,'Content-Type':'application/json'},JSON.stringify(data));
     let result=await get('capabilities');assert.equal(result.status,200);const caps=JSON.parse(result.body);assert.equal(caps.independentChatRead,true);assert.equal(caps.independentChatCreate,true);
-    assert.equal((await request(preview.port,'/independent-chat-view.js')).status,200);assert.equal((await request(preview.port,'/native-task-port.js')).status,200);assert.equal((await request(preview.port,'/native-task-transport.js')).status,200);assert.equal((await request(preview.port,'/icons/chat.svg')).status,200);
+    for(const name of ['/independent-chat-view.js','/native-task-port.js','/native-task-transport.js'])assert.equal((await request(preview.port,name)).status,404);assert.equal((await request(preview.port,'/angular/icons/chat.svg')).status,200);assert.equal((await request(preview.port,'/angular/main.js')).status,200);
     assert.deepEqual(JSON.parse((await get('chats')).body),{chats:[],hasMore:false});
     assert.equal((await post('chats/create',{chatId:id,path:'/forbidden'})).status,400);
     result=await post('chats/create',{chatId:id});assert.equal(result.status,200,result.body);const row=JSON.parse(result.body);assert.deepEqual(row,{id,title:'',revision:'1',messageCount:0,workspaceReady:true});
@@ -273,7 +266,7 @@ test('actual marked standalone preview creates one real catalog row, exposes no 
     const history=await post('chats/read',query);assert.equal(history.status,200,history.body);assert.deepEqual(JSON.parse(history.body),{summary:row,chunks:[]});
     assert.equal((await post('chats/read',{...query,revision:'2'})).status,409);
     assert.equal((await post('chats/send',{chatId:id,text:'not admitted'})).status,404);
-    await preview.close();preview=await openPreview({root:fixture,daemon:daemon!,assets,port:0,independent:'read'});
+    await preview.close();preview=await openPreview({root:fixture,daemon:daemon!,angularAssets,port:0,independent:'read'});
     assert.deepEqual(JSON.parse((await get('chats')).body),{chats:[row],hasMore:false});
     const readCaps=JSON.parse((await get('capabilities')).body);assert.equal(readCaps.independentChatRead,true);assert.equal(readCaps.independentChatCreate,undefined);
     assert.equal((await post('chats/create',{chatId:randomUUID()})).status,503);
@@ -285,7 +278,7 @@ test('actual marked standalone preview creates one real catalog row, exposes no 
 const sealedDaemon=process.env.LITSHOP_PREVIEW_SEALED_DAEMON,sealedRoot=process.env.LITSHOP_PREVIEW_SEALED_ROOT,sealedItem=process.env.LITSHOP_PREVIEW_SEALED_ITEM,sealedLookalike=process.env.LITSHOP_PREVIEW_SEALED_LOOKALIKE;
 test('actual preview sealed-result root lists only verified seals and gates continuation and selection',{skip:!(sealedDaemon||sealedRoot||sealedItem||sealedLookalike)},async()=>{
  assert(sealedDaemon&&sealedRoot&&sealedItem&&sealedLookalike,'Incomplete sealed-result preview fixture');
- const server=await openPreview({root:sealedRoot,daemon:sealedDaemon,assets,port:0,locale:'en-US'}),port=server.port,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
+ const server=await openPreview({root:sealedRoot,daemon:sealedDaemon,angularAssets,port:0,locale:'en-US'}),port=server.port,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
  const get=(route:string)=>request(port,'/api/preview/'+route,'GET',header);
  const post=(route:string,x:unknown)=>request(port,'/api/preview/'+route,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
  const ok=async(response:ReturnType<typeof request>)=>{const r=await response;assert.equal(r.status,200,r.body);assert(!r.body.includes(sealedRoot));return JSON.parse(r.body)};
@@ -309,7 +302,7 @@ test('actual preview sealed-result root lists only verified seals and gates cont
 
 const ordinaryPagedRoot=process.env.LITSHOP_PREVIEW_PAGED_ROOT;
 test('actual ordinary library page 65 and 129 can open exact detail, earlier pages and foreign/replayed continuations rejected',{skip:!(daemon&&ordinaryPagedRoot)},async()=>{
- const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,locale:'en-US'});
+ const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,angularAssets,port:0,locale:'en-US'});
  const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
  const get=(name:string)=>request(port,'/api/preview/'+name,'GET',header);
  const post=(name:string,x:unknown)=>request(port,'/api/preview/'+name,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
@@ -339,7 +332,7 @@ test('actual ordinary library page 65 and 129 can open exact detail, earlier pag
 });
 
 test('actual scoped metadata search finds beyond first page; result paging, reset and exact selection retain real authority',{skip:!(daemon&&ordinaryPagedRoot)},async()=>{
- const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,locale:'en-US'});
+ const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,angularAssets,port:0,locale:'en-US'});
  const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
  const get=(name:string)=>request(port,'/api/preview/'+name,'GET',header);
  const post=(name:string,x:unknown)=>request(port,'/api/preview/'+name,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
@@ -373,7 +366,7 @@ test('actual scoped metadata search finds beyond first page; result paging, rese
 });
 
 test('actual browser adapter reopens same search and ordinary page-three after new client instance',{skip:!(daemon&&ordinaryPagedRoot)},async()=>{
- const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,locale:'en-US'});
+ const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,angularAssets,port:0,locale:'en-US'});
  const origin='http://127.0.0.1:'+server.port;
  const transport:typeof fetch=(url,init)=>fetch(origin+String(url),{...init,headers:{...init?.headers,Origin:origin}});
  const client=async()=>{const host=new BrowserReadHost(transport);assert.equal((await host.capabilities()).libraryPageRestore,true);return host};
@@ -425,7 +418,7 @@ test('actual WebView metadata search accepts pasted DOI resolver and prefix, ret
   };
   await seed('中文检索样例甲','10.1234/litshop-fixture');await seed('中文检索样例乙','10.1234/litshop-fixture-extended');
   for(let i=1;i<=65;i++)await seed('DOI page '+String(i).padStart(3,'0'),'10.9876/paged-'+String(i).padStart(3,'0'));
-  server=await openPreview({root:fixture,daemon:daemon!,assets,port:0,locale:'zh-CN'});
+  server=await openPreview({root:fixture,daemon:daemon!,angularAssets,port:0,locale:'zh-CN'});
   const origin='http://127.0.0.1:'+server.port;
   const transport:typeof fetch=(url,init)=>fetch(origin+String(url),{...init,headers:{...init?.headers,Origin:origin}});
   const host=new BrowserReadHost(transport);await host.capabilities();
@@ -469,9 +462,9 @@ test('browser DOI wrapper adapter agrees with the existing actual Rust identifie
  }finally{await rm(fixture,{recursive:true,force:true})}
 });
 
-test('Angular library default assets do not require a legacy renderer or widen preview authority', {skip:!(daemon&&ordinaryPagedRoot&&process.env.LITSHOP_ANGULAR_ASSETS)}, async()=>{
- const angular=process.env.LITSHOP_ANGULAR_ASSETS!;
- const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,angularAssets:angular});
+test('Angular library default assets do not require a legacy renderer or widen preview authority', {skip:!(daemon&&ordinaryPagedRoot)}, async()=>{
+ const angular=angularAssets;
+ const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,angularAssets,port:0});
  try {
   const home=await request(server.port,'/');assert.equal(home.status,302);assert.equal(home.headers.location,'/angular/');
   assert.equal((await request(server.port,'/browser.js')).status,404);
@@ -497,10 +490,10 @@ test('Angular library default assets do not require a legacy renderer or widen p
 });
 
 
-test('actual Angular AOT watch refresh publishes only a complete validated asset closure',{skip:!process.env.LITSHOP_ANGULAR_ASSETS},async()=>{
+test('actual Angular AOT watch refresh publishes only a complete validated asset closure',async()=>{
  const directory=await mkdtemp(path.join(os.tmpdir(),'litshop-angular-live-'));
  try{
-  const root=path.join(directory,'build');await cp(process.env.LITSHOP_ANGULAR_ASSETS!,root,{recursive:true});
+  const root=path.join(directory,'build');await cp(angularAssets,root,{recursive:true});
   const live=await LiveAngularAssets.open(root),original=live.version;
   const originalCss=(await readFile(path.join(root,'styles.css'))).toString('utf8');
   const originalJs=(await readFile(path.join(root,'main.js'))).toString('utf8');

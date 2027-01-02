@@ -34,7 +34,7 @@ try:
             page = browser.new_page(viewport={"width": 360, "height": 580})
             page.goto(base + "/index.html")
             page.evaluate("""async () => {
-              const {QuickAssistantView}=await import('./quick-assistant-view.js');
+              const {QuickAssistantView}=await import('./legacy-test/quick-assistant-view.js');
               const stylesheet=document.createElement('link');
               stylesheet.rel='stylesheet';stylesheet.href='./quick-assistant.css';document.head.append(stylesheet);
               const mount=document.createElement('main');

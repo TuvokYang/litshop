@@ -64,6 +64,21 @@ describe('scoped library through its Angular UI', () => {
     q<HTMLButtonElement>('.library-more').click();
     expect(intents.at(-1)?.command).toEqual({kind:'load_more'});
   });
+  it('keeps the focused row and guards repeat activations during real owner loading; previous is locally revision scoped', async () => {
+    const {fixture,q,intents,element} = await mounted();
+    const old=q<HTMLButtonElement>('.lit-row');old.focus();
+    const previous:number[]=[];fixture.componentInstance.previous.subscribe(n=>previous.push(n));
+    fixture.componentRef.setInput('previousRevision',4);fixture.componentRef.setInput('busy',true);
+    await fixture.whenStable();expect(old.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(old);
+    const back=q<HTMLButtonElement>('.library-previous');old.click();back.click();q<HTMLButtonElement>('.library-next').click();
+    expect(intents).toEqual([]);expect(previous).toEqual([]);
+    fixture.componentRef.setInput('busy',false);await fixture.whenStable();
+    expect(q('.lit-row')).toBe(old);back.click();expect(previous).toEqual([4]);
+    fixture.componentInstance.applyHostMessage(wrap({...page,viewRevision:5}));
+    await fixture.whenStable();expect(element.querySelector('.library-previous')).toBeNull();
+    old.click();expect(intents.at(-1)).toMatchObject({expectedViewRevision:5});
+  });
   it('rejects stale commands after clear and reused revisions and removes unavailable actions', async () => {
     const {fixture,q,intents,element} = await mounted();
     const store = fixture.debugElement.injector.get(LibraryStore);

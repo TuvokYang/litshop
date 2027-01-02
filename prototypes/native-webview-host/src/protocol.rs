@@ -7,7 +7,7 @@ pub const MAX_REPLY: usize = 1024 * 1024;
 pub const MAX_PENDING: usize = 8;
 #[path = "asset_catalog.rs"]
 mod asset_catalog;
-use asset_catalog::role_media_icon;
+use asset_catalog::{role_media_icon,angular_chunk_name};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ReadRoute {
@@ -61,22 +61,20 @@ pub fn classify<'a>(method: &str, path: &'a str, query: Option<&str>,
     }
     if method != "GET" || body_bytes != 0 { return None; }
     let leaf = path.strip_prefix('/')?;
-    // Angular emitted exactly six media aliases. All other nested
-    // routes remain forbidden; the exact compiled-table lookup remains the
-    // final authority in both manifest versions.
-    let leaf_name = if leaf.starts_with("media/") {
-        role_media_icon(leaf)?;
-        leaf.strip_prefix("media/")?
+    // Actual Angular manifest only. No legacy renderer filenames, even
+    // before the final exact compiled-table asset lookup.
+    let admitted = if leaf.starts_with("media/") {
+        role_media_icon(leaf).is_some()
+    } else if let Some(icon)=leaf.strip_prefix("icons/") {
+        icon.strip_suffix(".svg").is_some_and(|stem|!stem.is_empty()
+            &&stem.bytes().all(|b| b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'-'))
     } else {
-        leaf.strip_prefix("icons/").unwrap_or(leaf)
+        matches!(leaf,"browser.html"|"main.js"|"styles.css")||angular_chunk_name(leaf)
     };
-    if leaf_name.is_empty() || leaf_name.contains("..") ||
-        !leaf_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
-        return None;
-    }
+    if !admitted { return None; }
     if let Some(q) = query {
         let hash = q.strip_prefix("v=")?;
-        if !leaf.ends_with(".css") || hash.len() != 64 ||
+        if leaf!="styles.css" || hash.len() != 64 ||
             !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
             return None;
         }
@@ -146,9 +144,14 @@ mod tests {
         for path in ["/../secret", "/icons/../browser.js", "/icons/%2e%2e", "/file:///C:/x", "//browser.html"] {
             assert_eq!(classify("GET",path,None,false,false,0),None);
         }
-        assert_eq!(classify("GET","/browser.css",Some(&format!("v={}","a".repeat(64))),false,false,0),
-                   Some(RequestKind::Asset("browser.css")));
-        assert_eq!(classify("GET","/browser.js",Some("v=x"),false,false,0),None);
+        assert_eq!(classify("GET","/styles.css",Some(&format!("v={}","a".repeat(64))),false,false,0),
+                   Some(RequestKind::Asset("styles.css")));
+        for path in ["/browser.css","/browser.js","/research-view.js","/quick-assistant-history-index.js","/legacy-test/quick-assistant-view.js","/chunk-lowerabc.js","/icons/a.js","/icons/a/b.svg"] {
+            assert_eq!(classify("GET",path,None,false,false,0),None,"{path}");
+        }
+        for path in ["/browser.html","/main.js","/chunk-AB0D1234.js","/styles.css","/icons/agent-writer.svg"] {
+            assert_eq!(classify("GET",path,None,false,false,0),Some(RequestKind::Asset(&path[1..])),"{path}");
+        }
     }
     #[test]
     fn angular_media_paths_are_exact_role_aliases_only() {

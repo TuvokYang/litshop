@@ -7,7 +7,7 @@ import {ApplicationClient,canonicalScope} from '../../vscode/src/rpc';
 import {hostProbe} from '../../vscode/src/host';
 import {localPreviewOrigin} from './launch_options';
 import {metadataLookupQuery} from './metadata_search';
-import {LiveAssets,plainPath,type WatchSource} from './assets';
+import {plainPath} from './asset-path';
 import {LiveAngularAssets} from './angular_assets';
 import {LibraryInspectorModel} from '../../vscode/src/library_inspector_model';
 import {ResearchProgressModel} from '../../vscode/src/research_progress_model';
@@ -18,7 +18,7 @@ import {readCoordinatorSnapshot} from '../../vscode/src/coordinator_progress_mod
 import {decodeEvidenceQuery} from '../../../ui/webview/src/research-evidence-presentation';
 import {decodeHostMessage} from '../../../ui/webview/src/contracts';
 import {decodeTaskCardDetailQuery} from '../../../ui/webview/src/task-card-details';
-import {boardSequence,decodeBoardEventBatch,type BoardEventBatch,type BoardEvent,type BoardSignal} from '../../../ui/webview/src/research-board-events';
+import {boardSequence,decodeBoardEventBatch,type BoardEventBatch,type BoardEvent,type BoardSignal} from '../../../ui/webview/src/board-event-journal';
 import {ResearchEvidenceSelection,IndependentWorkspaceState,type ItemCursor,type SealedResultCursor,type IndependentChatSummary,type ItemSummary,type ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 const marker={version:1,purpose:'litshop-dev-preview'};
@@ -67,12 +67,11 @@ async function body(req:IncomingMessage,maxBody=MAX_BODY){
 }
 function exactRows<T extends {id:string}>(rows:T[]){if(rows.length>64||rows.some(r=>!isUuid(r.id))||new Set(rows.map(r=>r.id)).size!==rows.length)throw unavailable();return new Map(rows.map(r=>[r.id,r]));}
 
-export async function openPreview(options:{root:string;daemon:string;assets:string;port:number;locale?:'en-US'|'zh-CN';visibleOrigin?:string;diagnostics?:boolean;watchSource?:WatchSource;history?:boolean;independent?:IndependentPreviewMode;angularAssets?:string}){
+export async function openPreview(options:{root:string;daemon:string;angularAssets:string;port:number;locale?:'en-US'|'zh-CN';visibleOrigin?:string;diagnostics?:boolean;history?:boolean;independent?:IndependentPreviewMode}){
   const visibleOrigin=localPreviewOrigin(options.visibleOrigin),visibleHost=visibleOrigin?.slice('http://'.length);
-  const angular=options.angularAssets?await LiveAngularAssets.open(options.angularAssets):undefined;
-  const scope=await previewScope(options.root,options.daemon,options.history===true,options.independent),files=angular?undefined:await LiveAssets.open(options.assets,options.watchSource);
-  let client:ApplicationClient;
-  try{client=await ApplicationClient.connect(scope,hostProbe([],false),undefined,15000);}catch(e){await files?.close();throw e;}
+  const angular=await LiveAngularAssets.open(options.angularAssets);
+  const scope=await previewScope(options.root,options.daemon,options.history===true,options.independent);
+  const client=await ApplicationClient.connect(scope,hostProbe([],false),undefined,15000);
   let port=0,closed=false,pending=0,diagnosticCount=0;
   function denied(reason:'transport'|'host'|'fetch-site'|'origin'|'api-header'|'post-origin'):never{
     if(options.diagnostics&&diagnosticCount++<20)process.stderr.write('Preview rejected: '+reason+'\n');
@@ -266,22 +265,21 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       const origin=req.headers.origin,allowedOrigin=origin!==undefined&&(origin==='http://'+host||origin===visibleOrigin);
       if(origin!==undefined&&!allowedOrigin)denied('origin');
       if(!url.startsWith('/api/preview/')){
-        if(angular&&req.method==='GET'&&url==='/'){res.writeHead(302,{'Location':'/angular/'});res.end();return;}
-        // Angular opt-in is a single renderer; do not mix old page scripts
-        // into this real-backend preview. The legacy-only build stays separate.
-        const file=angular?angular.get(url):files?.get(url);if(req.method!=='GET'||!file)throw new Problem(404,'not_found');
+        if(req.method==='GET'&&url==='/'){res.writeHead(302,{'Location':'/angular/'});res.end();return;}
+        // This listener has exactly one renderer; no legacy asset route or fallback.
+        const file=angular.get(url);if(req.method!=='GET'||!file)throw new Problem(404,'not_found');
         res.writeHead(200,{'Content-Type':file.type,'Content-Length':file.body.length});res.end(file.body);return;
       }
       if(req.headers['x-litshop-preview']!=='1')denied('api-header');
       if(req.method==='POST'&&!allowedOrigin)denied('post-origin');
-      if(req.method==='GET'&&url==='/api/preview/assets-version'){if(angular){void angular.refresh().then(()=>json(res,200,angular.version)).catch(reject);}else if(files)json(res,200,files.version);else throw unavailable();return;}
+      if(req.method==='GET'&&url==='/api/preview/assets-version'){void angular.refresh().then(()=>json(res,200,angular.version)).catch(reject);return;}
       if(closed||pending>=MAX_WAITING)throw unavailable();pending++;
       const run=tail.then(async()=>{if(closed||req.destroyed&&!req.complete)throw unavailable();json(res,200,await api(req,url));});tail=run.catch(()=>undefined);
       void run.catch(reject).finally(()=>{pending--;});
     }catch(e){reject(e);}
   });
   server.maxConnections=16;server.keepAliveTimeout=1500;server.headersTimeout=5000;server.maxHeadersCount=64;
-  async function close(){if(closed)return;closed=true;server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await client.dispose();await tail.catch(()=>undefined);await files?.close();}
+  async function close(){if(closed)return;closed=true;server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await client.dispose();await tail.catch(()=>undefined);}
   try{await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(options.port,'127.0.0.1',()=>{server.removeListener('error',reject);resolve();});});const address=server.address();if(!address||typeof address==='string')throw Error('Invalid local preview listener');port=address.port;return {port,close};}
   catch(e){await close();throw e;}
 }

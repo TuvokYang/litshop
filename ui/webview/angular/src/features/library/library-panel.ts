@@ -14,10 +14,15 @@ import { LibraryStore } from './library-store';
 export class LibraryPanel {
   protected readonly store = inject(LibraryStore);
   readonly message = input<LibraryHostMessage | null>(null);
+  readonly busy = input(false);
+  readonly previousRevision = input<number|null>(null);
   constructor() {
     effect(() => { const value = this.message(); if (value) untracked(() => this.store.accept(value)); });
+    effect(() => {const value=this.busy();untracked(()=>this.store.setBusy(value));});
+    effect(() => {const value=this.previousRevision();untracked(()=>this.store.setPreviousRevision(value));});
   }
   readonly intent = outputFromObservable(this.store.intents);
+  readonly previous = outputFromObservable(this.store.backRequests);
   @Input() set iconBase(base: string) { this.store.setIconBase(base); }
   applyHostMessage(raw: unknown): boolean { return this.store.accept(raw); }
 }

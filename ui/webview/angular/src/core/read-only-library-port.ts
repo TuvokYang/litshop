@@ -27,6 +27,9 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
   readonly result = this.resultState.asReadonly();
   private listener?: (message: unknown) => void;
   private page?: LibraryPage;
+  private depth = 0;
+  private readonly previousRevisionState = signal<number|null>(null);
+  readonly previousRevision = this.previousRevisionState.asReadonly();
   private sealed?: SealedResultLibraryPage;
   private caps?: BrowserCapabilities;
   private snapshot?: LibrarySnapshot;
@@ -50,7 +53,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
       void this.openAll();
       return;
     }
-    if (!this.snapshot) return;
+    if (this.state() === 'loading' || !this.snapshot) return;
     const command = matchLibraryIntent(this.snapshot, message);
     if (!command) return;
     switch (command.kind) {
@@ -59,7 +62,10 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
         break;
       case 'load_more': {
         const token = this.page?.nextToken;
-        if (token) void this.work(signal => this.resultState().root ? this.loadSealed(signal, token) : this.loadPage(signal, token, this.page?.query));
+        if (token) {
+          const depth = this.depth + 1, query = this.page?.query;
+          void this.work(signal => this.resultState().root ? this.loadSealed(signal, token, undefined, depth) : this.loadPage(signal, token, query, undefined, depth));
+        }
         break;
       }
       case 'select_item': {
@@ -84,6 +90,36 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     if(this.closed||!this.listener||this.status()!=='ready'||!this.page||!this.snapshot?.selectedItemId)return Promise.resolve();
     const row=this.page.items.find(item=>item.id===this.snapshot?.selectedItemId);
     return row?this.work(signal=>this.select(signal,row)):Promise.resolve();
+  }
+  /** A native continuation is single-use. Reconstruct a previous ordinal only
+   * through the owner's freshly issued pages; never keep or guess old tokens. */
+  previous(expectedRevision: number): boolean {
+    if (this.closed || !this.listener || this.state() === 'loading' ||
+        this.previousRevisionState() !== expectedRevision ||
+        this.snapshot?.viewRevision !== expectedRevision ||
+        this.caps?.libraryPagination !== true || this.depth < 1 || this.depth > 129) return false;
+    const target = this.depth - 1, sealed = this.resultState().root;
+    void this.work(async signal => {
+      this.retire();
+      let page: LibraryPage = sealed ? await this.backend.sealedResults(undefined, signal) : await this.backend.library(signal);
+      if (!this.current(signal)) return;
+      let at=0;
+      while (at<target && page.nextToken) {
+        page = sealed ? await this.backend.sealedResults(page.nextToken, signal) : await this.backend.library(signal, page.nextToken);
+        if (!this.current(signal)) return;
+        at++;
+      }
+      this.page = page;
+      this.depth = at;
+      if (sealed) {
+        const result = page as SealedResultLibraryPage;
+        this.sealed = result;
+        this.resultState.set({root:true,unverified:result.unverified});
+      } else this.resultState.set({root:false});
+      if (page.items[0]) await this.select(signal, page.items[0]);
+      else this.project();
+    });
+    return true;
   }
   capabilities(): BrowserCapabilities | undefined { return this.caps; }
   suspend(): void {
@@ -137,11 +173,13 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
   }
   private retire(): void {
     this.snapshot = undefined;
+    this.depth = 0;
+    this.previousRevisionState.set(null);
     this.page = undefined;
     this.sealed = undefined;
     this.publish({ version: 1, type: 'library.clear' });
   }
-  private async loadPage(signal: AbortSignal, token?: string, query?: string, restore?: {token?: string;itemId?: string}): Promise<void> {
+  private async loadPage(signal: AbortSignal, token?: string, query?: string, restore?: {token?: string;itemId?: string}, depth = 0): Promise<void> {
     // Retire previous page authority synchronously before the real owner
     // advances its cursor. Loading is reported separately, never fake zero.
     this.retire();
@@ -158,18 +196,20 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     if (!page) page = await this.backend.library(signal, token, query);
     if (!this.current(signal)) return;
     this.page = page;
+    this.depth = depth;
     const item = restore?.itemId ? page.items.find(row => row.id === restore.itemId) : restore?.token ? undefined : page.items[0];
     if (item) await this.select(signal, item);
     else this.project();
     if (this.current(signal) && (reset || restore?.itemId && !item)) this.errorState.set('library-reload-reset');
   }
-  private async loadSealed(signal: AbortSignal, token?: string, itemId?: string): Promise<void> {
+  private async loadSealed(signal: AbortSignal, token?: string, itemId?: string, depth = 0): Promise<void> {
     this.retire();
     this.resultState.set({ root: true });
     const page = await this.backend.sealedResults(token, signal);
     if (!this.current(signal)) return;
     this.sealed = page;
     this.page = page;
+    this.depth = depth;
     this.resultState.set({ root: true, unverified: page.unverified });
     const item = itemId ? page.items.find(row => row.id === itemId) : page.items[0];
     if (item) await this.select(signal, item);
@@ -196,6 +236,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     const message = decodeLibraryHostMessage({ version: 1, type: 'library.snapshot', snapshot });
     if (!message) throw Error('Invalid scoped library projection');
     this.snapshot = snapshot;
+    this.previousRevisionState.set(this.caps.libraryPagination === true && this.depth>0 && this.depth<=129 ? snapshot.viewRevision : null);
     this.publish(message);
   }
   private publish(message: LibraryHostMessage): void { this.listener?.(message); }
@@ -204,6 +245,8 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     this.closed = true;
     this.active?.abort();
     this.snapshot = undefined;
+    this.depth = 0;
+    this.previousRevisionState.set(null);
     this.page = undefined;
     this.sealed = undefined;
     this.listener = undefined;

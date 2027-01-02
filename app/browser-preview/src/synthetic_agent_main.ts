@@ -1,7 +1,7 @@
 import path from 'node:path';
 import {writeFile} from 'node:fs/promises';
 import {openSyntheticAgentPreview} from './synthetic_agent_server';
-import {plainPath} from './assets';
+import {plainPath} from './asset-path';
 async function main(){
  if(process.argv.length!==2||process.env.LITSHOP_DEV_SYNTHETIC_AGENT!=='1')throw Error('Explicit synthetic owner opt-in required');
  const executable=process.env.LITSHOP_PREVIEW_DAEMON,fixtureRoot=process.env.LITSHOP_SYNTHETIC_FIXTURE_ROOT,rawPort=process.env.LITSHOP_SYNTHETIC_PORT;

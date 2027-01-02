@@ -98,7 +98,7 @@ test('actual typed synthetic daemon via exact authenticated loopback: connect, s
   // Reopen this exact generated empty fixture via the ordinary *read-only*
   // server, not the synthetic mode. No session endpoint or active capability.
   await writeFile(path.join(fixtureRoot,'.litshop-preview.json'),JSON.stringify({version:1,purpose:'litshop-dev-preview'}),{flag:'wx'});
-  ordinary=await openPreview({root:fixtureRoot,daemon:executable,assets:path.resolve(__dirname,'../../../ui/webview/dist'),angularAssets:path.resolve(__dirname,'../../../ui/webview/angular/dist-preview/browser'),port:0});
+  ordinary=await openPreview({root:fixtureRoot,daemon:executable,angularAssets:path.resolve(__dirname,'../../../ui/webview/angular/dist-preview/browser'),port:0});
   const caps=ok(await request(ordinary.port,'/api/preview/capabilities','GET',{'X-Litshop-Preview':'1'}));assert.equal(caps.readOnly,true);assert(!('syntheticAgentRuntime' in caps));
   assert.equal((await request(ordinary.port,'/api/synthetic-agent/status','GET',headers)).status,404);
   const projects=ok(await request(ordinary.port,'/api/preview/research','GET',{'X-Litshop-Preview':'1'}));assert.equal(projects.projects.length,1);assert.equal(projects.projects[0].id,ended.session.projectId);

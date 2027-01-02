@@ -14,7 +14,7 @@ import { BrowserWorkbenchStore } from './browser-workbench-store';
   imports:[ResearchConversation,HandoffCards,NativeTaskComposer],
   providers:[HandoffEvidenceStore,BrowserHandoffPort,{provide:HANDOFF_EVIDENCE_PORT,useExisting:BrowserHandoffPort},{provide:RESEARCH_COMPOSER_HOST,useExisting:forwardRef(()=>BrowserResearchView)}],
   changeDetection:ChangeDetectionStrategy.OnPush,
-  template:'<lit-research-conversation [snapshot]="snapshot()" [coordinator]="coordinator()" [history]="history()"><lit-handoff-cards conversation-message-extra /></lit-research-conversation><lit-native-task-composer />',
+  template:'<lit-research-conversation [snapshot]="snapshot()" [coordinator]="coordinator()" [history]="history()"><lit-handoff-cards conversation-message-extra /></lit-research-conversation><lit-native-task-composer [retainedSnapshot]="snapshot()" />',
   styles:':host{display:flex;flex-direction:column;min-height:0;min-width:0;flex:1;width:100%;height:100%}lit-research-conversation{flex:1;min-height:0}',
 })
 export class BrowserResearchView{

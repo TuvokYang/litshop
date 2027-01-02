@@ -2,7 +2,7 @@
 // and the existing read-only route marker are published.
 import { lstat, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { plainPath, type Asset } from './assets';
+import { plainPath, type Asset } from './asset-path';
 import { collectAngularOwnerAssets } from '../../../ui/webview/angular/owner-assets.mjs';
 
 export async function angularLibraryAssets(root: string): Promise<ReadonlyMap<string, Asset>> {

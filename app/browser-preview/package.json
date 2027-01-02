@@ -5,7 +5,7 @@
   "scripts": {
     "build": "node build.mjs",
     "dev": "npm run build && node dist/server.cjs",
-    "test": "node build.mjs --legacy-regression && node --test dist/server.test.cjs dist/synthetic-agent.test.cjs dist/independent-agent.test.cjs",
+    "test": "node build.mjs && node --test --test-concurrency=1 dist/server.test.cjs dist/synthetic-agent.test.cjs dist/independent-agent.test.cjs",
     "dev:independent-agent": "npm run build && node dist/independent-agent-server.cjs",
     "dev:synthetic-agent": "npm run build && node dist/synthetic-agent-server.cjs"
   }

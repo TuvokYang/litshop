@@ -1,5 +1,5 @@
 @for (scope of store.scopes(); track scope.epoch) {
-  <div class="shared-library-view" [class]="scope.modeClass" [attr.lang]="scope.locale">
+  <div class="shared-library-view" [class]="scope.modeClass" [attr.lang]="scope.locale" [attr.aria-busy]="store.busy()">
     @if (scope.list; as list) { <section litLibraryList [list]="list"></section> }
     @if (scope.inspector; as inspector) { <aside litLibraryInspector [inspector]="inspector"><ng-content select="[library-inspector-extra]"/></aside> }
   </div>

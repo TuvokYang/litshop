@@ -86,6 +86,7 @@ export class BrowserWorkbenchStore {
  readonly libraryStatus=this.library.status;
  readonly libraryError=this.library.error;
  readonly libraryResult=this.library.result;
+ readonly libraryPrevious=this.library.previousRevision;
  readonly menuAvailability=computed<MenuAvailability>(()=>({revision:this.libraryEpoch()+this.researchEpoch(),actions:this.mode()==='library'?['library','research','inspector']:['library','research']}));
  readonly researchScopes=computed(()=>[{epoch:this.researchEpoch(),message:this.scopedResearch()}]);
  readonly researchMessage=this.scopedResearch.asReadonly();
@@ -288,12 +289,16 @@ export class BrowserWorkbenchStore {
  }
  libraryIntent(intent:LibraryIntent,shownEpoch:number):boolean{
   const message=this.libraryProjection();
-  if(this.closed||this.settingsLease()||this.mode()!=='library'||shownEpoch!==this.libraryEpoch()||message?.type!=='library.snapshot'||this.requestBusy())return false;
+  if(this.closed||this.settingsLease()||this.mode()!=='library'||shownEpoch!==this.libraryEpoch()||message?.type!=='library.snapshot'||this.busy())return false;
   const command=matchLibraryIntent(message.snapshot,intent);if(!command||command.kind==='review_field')return false;
   this.library.send(intent);return true;
  }
- openSealedResults():void{if(this.mode()==='library'&&!this.settingsLease()&&this.caps()?.sealedResearchResultList&&!this.requestBusy())this.library.openSealedResults();}
- openAllLiterature():void{if(this.mode()==='library'&&!this.settingsLease()&&!this.requestBusy())this.library.openAll();}
+ previousLibrary(expectedRevision:number,shownEpoch:number):boolean{
+  return !this.closed&&this.mode()==='library'&&!this.busy()&&shownEpoch===this.libraryEpoch()
+    &&this.library.previous(expectedRevision);
+ }
+ openSealedResults():void{if(this.mode()==='library'&&!this.settingsLease()&&this.caps()?.sealedResearchResultList&&!this.busy())this.library.openSealedResults();}
+ openAllLiterature():void{if(this.mode()==='library'&&!this.settingsLease()&&!this.busy())this.library.openAll();}
 
  private nativeProjectPager():NativeProjectPager|undefined{
   const caps=this.caps() as NativeProjectRead|null;

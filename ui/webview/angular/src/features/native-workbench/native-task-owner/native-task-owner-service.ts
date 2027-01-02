@@ -1,4 +1,5 @@
 import {InjectionToken,computed,signal} from '@angular/core';
+import {deriveUsage} from '../../research-composer/composer-store';
 import {decodeHostMessage,type ResearchSnapshot} from '../../../../../src/contracts.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from '../../../../../src/coordinator-presentation.js';
 import type {StandaloneHistory} from '../../../../../src/chat-history-assembly.js';
@@ -51,6 +52,8 @@ export class NativeTaskOwnerService{
  private readonly selecting=signal(false);
  private readonly enabled=signal(false);
  private readonly locale=signal<Locale>('zh-CN');
+ private readonly retainedResearch=signal<ResearchSnapshot|undefined>(undefined);
+ private readonly usageOpen=signal(false);
  private localEpoch=0;private highest=0;private consumed=0;private destroyed=false;private composing=false;
  private poll?:ReturnType<typeof setTimeout>;private readonly releaseFence:()=>void;
  readonly view=computed(()=>{
@@ -59,7 +62,12 @@ export class NativeTaskOwnerService{
   const busy=this.selecting()||!!this.pendingAction()||!!p&&p.revision<=this.consumed;
   const permitted=current&&!!p&&!busy;
   const local=state?.local??null;
-  return {local,scope:state&&p?{...state.local,selection:state.selection,revision:p.revision}:null,
+  const candidate=this.retainedResearch(),verified=candidate&&state&&same(nativeTaskSelectionFromResearch(candidate),state.selection)?candidate:undefined;
+  // The retained read can report historical observed counts, but never
+  // turns those into live TPS/context/quota or unreported model capabilities.
+  const usage=deriveUsage(verified,false,loc==='en-US');
+  const labels={permission:l(loc,'自动授权','Auto authorize'),context:l(loc,'添加上下文','Add context'),attach:l(loc,'添加附件','Add attachment'),voice:l(loc,'语音输入','Voice input'),usage:l(loc,'上下文与统计','Context and statistics'),model:l(loc,'模型','Model'),thinking:l(loc,'思考','Thinking'),unavailable:l(loc,'当前会话未提供该能力','Not reported for this session'),quota:l(loc,'额度','Quota'),balance:l(loc,'余额','Balance')};
+  return {locale:loc,usage,usageOpen:this.usageOpen(),labels,local,scope:state&&p?{...state.local,selection:state.selection,revision:p.revision}:null,
    visible:!!state,readOnly:!state?.inputSeen||!this.enabled()||state.physicalEpoch!==this.transport.epoch(),draft:d.text,busy,canConnect:permitted&&p!.canConnect,canClose:permitted&&p!.canClose,
    canSend:permitted&&p!.canSend&&validNativeTaskInput(d.text,state!.selection.kind),canStop:permitted&&p!.canStop,
    hint:state&&this.uncertain().has(state.local.actor)?l(loc,'操作结果未确认，请核对记录','Outcome unconfirmed; check history'):busy?l(loc,'等待状态更新','Waiting for status'):!p?l(loc,'当前未连接','Not connected'):p.canSend?l(loc,'Ctrl+Enter 发送','Ctrl+Enter Send'):'',
@@ -77,6 +85,12 @@ export class NativeTaskOwnerService{
   });
  }
  setLocale(locale:Locale):void{this.locale.set(locale);}
+ setRetainedResearch(raw:ResearchSnapshot|null):void{
+  const m=raw&&decodeHostMessage({version:1,type:'research.snapshot',snapshot:raw});
+  this.retainedResearch.set(m&&m.type==='research.snapshot'?m.snapshot:undefined);
+ }
+ toggleUsage(expected:LocalScope):void{if(this.selection()&&sameLocal(this.selection()!.local,expected))this.usageOpen.update(v=>!v);}
+ closeUsage():void{this.usageOpen.set(false);}
  epoch():number|undefined{return this.destroyed?undefined:this.transport.epoch();}
  pending():boolean{return !this.destroyed&&(this.transport.pending()||this.selecting()||!!this.pendingAction());}
  captureSelection(hint:NativeTaskSelectionHint):object|undefined{
@@ -89,7 +103,7 @@ export class NativeTaskOwnerService{
  }
  private writeDraft(key:string,draft:Draft):void{this.drafts.update(old=>{const next=new Map(old);next.set(key,draft);while(next.size>128){const first=next.keys().next().value as string;if(first===key)break;next.delete(first);}return next;});}
  private setUncertain(key:string,on:boolean):void{this.uncertain.update(old=>{const next=new Set(old);if(on){next.add(key);while(next.size>128){const first=next.values().next().value as string;if(first===key)break;next.delete(first);}}else next.delete(key);return next;});}
- private newEpoch(){this.localEpoch++;this.composing=false;}
+ private newEpoch(){this.localEpoch++;this.composing=false;this.usageOpen.set(false);}
  private bind(selection:NativeTaskSelection,physicalEpoch:number,current:()=>boolean):SelectionState{
   const old=this.selection(),key=actor(selection),sameActor=old?.local.actor===key&&old.physicalEpoch===physicalEpoch;
   if(!sameActor)this.newEpoch();

@@ -97,6 +97,18 @@ export class LibraryStore {
   private readonly iconBase = signal(defaultIconBase);
   private readonly sent = new Subject<LibraryIntent>();
   private readonly menu = signal(false);
+  private readonly busyState = signal(false);
+  private readonly previousRevision = signal<number|null>(null);
+  private readonly backSent = new Subject<number>();
+  readonly busy = this.busyState.asReadonly();
+  readonly backRequests = this.backSent.asObservable();
+  readonly backAvailable = computed(() => this.state()?.viewRevision !== undefined && this.previousRevision() === this.state()?.viewRevision);
+  readonly backLabel = computed(() => this.state()?.locale==='en-US'?'Previous page':'上一页');
+  setBusy(value:boolean):void { this.busyState.set(value); if(value)this.menu.set(false); }
+  setPreviousRevision(value:number|null):void { this.previousRevision.set(value); }
+  previous(from:LibrarySnapshot):void{
+    if(!this.busy()&&this.state()===from&&this.previousRevision()===from.viewRevision) this.backSent.next(from.viewRevision);
+  }
   private nextRequest = 0;
 
   readonly intents = this.sent.asObservable();
@@ -147,14 +159,14 @@ export class LibraryStore {
   }
 
   toggleMenu(from: LibrarySnapshot): void {
-    if (this.state() === from && writableFields(from).some(c => c.action === 'add')) this.menu.update(v => !v);
+    if (!this.busy() && this.state() === from && writableFields(from).some(c => c.action === 'add')) this.menu.update(v => !v);
   }
 
   closeMenu(): void { this.menu.set(false); }
 
   dispatch(action: PresentedLibraryCommand): void {
     // Reject even an old detached control with a reused revision after library.clear.
-    if (this.state() !== action.from) return;
+    if (this.busy() || this.state() !== action.from) return;
     const intent: LibraryIntent = {
       version: 1, type: 'library.intent', expectedViewRevision: action.from.viewRevision,
       requestId: 'library-' + (++this.nextRequest), command: action.command,

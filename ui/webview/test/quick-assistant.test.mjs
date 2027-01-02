@@ -55,7 +55,7 @@ class DomNode{
 const all=n=>n.children.flatMap(c=>[c,...all(c)]);
 const label=(n,name)=>all(n).find(c=>c.getAttribute('aria-label')===name);
 test('unmounted assistant view renders only host conversation and exact current actions',async()=>{
- const {QuickAssistantView}=await import('../dist/quick-assistant-view.js');
+ const {QuickAssistantView}=await import('../dist/legacy-test/quick-assistant-view.js');
  const old=globalThis.document;globalThis.document={activeElement:null,createElement:t=>new DomNode(t)};
  try{
   const mount=new DomNode('main'),outgoing=[],view=new QuickAssistantView(mount,{binding,dispatch:i=>outgoing.push(i)});
