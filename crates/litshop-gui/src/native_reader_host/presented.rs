@@ -3,6 +3,8 @@
 //! No dependence on Workbench.item: that may be an unrelated native row.
 use super::*;
 use litshop_rpc::native_webview_library::{NativeLibrarySelectionReceipt,AdmittedNativeLibrarySelection};
+const MAX_SNAPSHOT:usize=512*1024;
+const MAX_REPLY:usize=1024*1024;
 
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
@@ -87,8 +89,6 @@ fn verify_target(target:&Target,m:&UnitManifest)->Result<()>{
 /// typed selected-row receipt (not its JSON echo) is the authority. Bounds
 /// match the existing native response/LibraryView snapshot limits.
 fn bind_projection_to_reply(receipt:&NativeLibrarySelectionReceipt,projection:&NativePresentedReaderSnapshot,bytes:&[u8])->Result<Vec<u8>>{
-    const MAX_SNAPSHOT:usize=512*1024;
-    const MAX_REPLY:usize=1024*1024;
     ensure!(!bytes.is_empty()&&bytes.len()<=MAX_REPLY&&projection.item_id==receipt.item_id()
         &&projection.item_revision==receipt.item_revision().to_string(),"Native reader response changed");
     let mut message:serde_json::Value=serde_json::from_slice(bytes)?;
