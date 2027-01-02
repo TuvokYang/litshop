@@ -1,6 +1,6 @@
 import {computed, Injectable, signal} from '@angular/core';
-import {boardCardPresentation, boardCoordinatorPresentation, type BoardCardPresentation} from '../../../../src/research-board-graph.js';
-import type {BoardGraphProjection} from '../../../../src/research-board-shell.js';
+import {boardCardPresentation, boardCoordinatorPresentation, type BoardCardPresentation} from '../../../../src/board-card-presentation.js';
+import type {BoardGraphProjection} from '../../../../src/board-projection.js';
 import {layoutTopologyForViewport, topologyFitScale, type PositionedTopologyNode, type TopologyLayout} from '../../../../src/topology-layout.js';
 
 export type BoardLocale = 'zh-CN' | 'en-US';

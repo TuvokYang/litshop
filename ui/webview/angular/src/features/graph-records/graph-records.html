@@ -1,0 +1,52 @@
+@if(store.view();as vm){
+ @if(vm.visible){
+  <button litIconButton iconSrc="icons/chain.svg" [label]="vm.title" class="graph-records-trigger" (click)="store.open(vm.exact)"></button>
+ }
+ <lit-modal [open]="vm.open" (openChange)="store.close()" [title]="vm.title" [closeLabel]="vm.close" [centerX]="centerX()" size="regular" [showApply]="false" [showCancel]="false" [showFooter]="false">
+   @if(vm.data;as data){
+    <div class="graph-tabs" role="tablist">
+     @for(tab of vm.tabs;track tab.key){<button type="button" role="tab" [attr.aria-selected]="vm.tab===tab.key" (click)="store.select(vm.exact,tab.key)">{{tab.label}}</button>}
+    </div>
+    <div class="graph-content" role="tabpanel">
+     @switch(vm.tab){
+      @case('scope'){
+       @for(row of data.scopeRows;track $index){<div class="graph-row"><span>{{row.label}}</span><span class="graph-value">{{row.value}}</span></div>}
+      }
+      @case('proposals'){
+       @for(proposal of data.proposals;track proposal.key){<article class="graph-proposal">@for(row of proposal.rows;track $index){<div class="graph-row"><span>{{row.label}}</span><span class="graph-value">{{row.value}}</span></div>}</article>}
+       @if(data.proposals.length){<small class="muted">{{vm.proposalNote}}</small>}@else{<small class="muted">{{vm.noProposals}}</small>}
+      }
+      @case('pins'){
+       @for(pin of data.pins;track pin.key){<div class="graph-row"><span>{{pin.title}}</span><span class="graph-value">{{pin.label}}</span></div>}
+       @if(!data.pins.length){<small class="muted">{{vm.noPins}}</small>}
+       @if(data.partial){<small class="muted">{{vm.partial}}</small>}
+      }
+      @case('relations'){
+       <section class="relations">
+        <div class="relation-title">{{vm.dependency}}</div>
+        @for(link of data.dependencies;track link.key){
+         <article class="relation-record"><div>{{link.title}}</div>
+          @for(dep of link.dependencies;track $index){<span class="graph-value">{{dep}}</span>}
+          @if(link.unresolved){<small>{{link.unresolved}}</small>}
+          @for(blocker of link.blockedBy;track $index){<small>{{vm.blocked}} {{blocker}}</small>}
+          @if(link.unloaded){<small>{{link.unloaded}}</small>}
+         </article>
+        }
+        @if(data.delegates.length){<div class="relation-title">{{vm.delegation}}</div>}
+        @for(d of data.delegates;track d.key){<div class="graph-row"><span>{{d.source}} → {{d.target}}</span><span class="graph-value">{{d.role}}</span></div>}
+        @if(!data.dependencies.length&&!data.delegates.length){<small class="muted">{{vm.noDependencies}}</small>}
+        @if(data.relationPartial){<small class="muted">{{vm.partial}}</small>}
+       </section>
+       <section class="relations">
+        <div class="relation-title">{{vm.signalTitle}}</div>
+        <small class="muted">{{vm.signalNote}}</small>
+        @for(r of data.signals;track r.key){<article class="relation-record"><div>{{r.source}} → {{r.target}}</div><span class="graph-value">{{r.route}}</span><small>{{r.revision}} · {{r.turn}} · {{r.time}}</small></article>}
+        @if(!data.signals.length){<small class="muted">{{vm.noSignals}}</small>}
+        @if(data.signalsPartial){<small class="muted">{{vm.signalPartial}}</small>}
+       </section>
+      }
+     }
+    </div>
+   }
+ </lit-modal>
+}

@@ -1,6 +1,6 @@
 import {TestBed} from '@angular/core/testing';
 import {afterEach, describe, expect, it} from 'vitest';
-import type {BoardGraphProjection} from '../../../../src/research-board-shell.js';
+import type {BoardGraphProjection} from '../../../../src/board-projection.js';
 import {ResearchGraphStore,type BoardSelection} from './research-graph-store.js';
 import {ResearchGraph} from './research-graph.js';
 

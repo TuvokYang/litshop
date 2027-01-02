@@ -4,10 +4,14 @@ import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from '../../../../sr
 import {decodeTaskHistory,decodeCoordinatorHistory,type TaskHistorySnapshot,type CoordinatorHistorySnapshot} from '../../../../src/coordinator-history-presentation.js';
 import {HandoffEvidenceStore,type HandoffEvidenceIntent} from '../handoff-evidence';
 import {decodeHandoffHistory,sameHandoffQuery} from '../../../../src/handoff-presentation.js';
+import {TaskCardDetailClient} from '../../../../src/task-card-client.js';
+import {decodeTaskCardDetailQuery,type TaskCardDetailRequest,type TaskCardDetailQuery} from '../../../../src/task-card-details.js';
+import {projectBoardProjection} from '../../../../src/board-projection.js';
+import type {BoardSelection} from '../research-board/research-graph-store';
 import {canComposeCommand} from '../research-composer/composer-store';
 
 export type CoordinatorSelection={version:1;type:'research.coordinator.select';projectId:string;viewRevision:number;conversationId:string;mainRevision:string};
-export type ResearchOwnerIntent=CommandEnvelope|CoordinatorSelection|HandoffEvidenceIntent|{version:1;type:'research.ready'};
+export type ResearchOwnerIntent=CommandEnvelope|CoordinatorSelection|HandoffEvidenceIntent|TaskCardDetailRequest|{version:1;type:'research.ready'};
 export interface ResearchOwnerPort {
   send(intent:ResearchOwnerIntent):void|boolean;
   subscribe?(receiver:(message:unknown)=>void):()=>void;
@@ -58,6 +62,17 @@ export class ResearchPanelOwner {
  private readonly handoff=inject(HandoffEvidenceStore,{optional:true});
  private readonly state=signal<ResearchOwnerScope|null>(null);
  private readonly connectedState=signal(!!this.port);
+ private readonly cardDetails=new TaskCardDetailClient(request=>{if(!this.port||this.destroyed||this.port.send(request)===false)throw Error('Task card owner unavailable');});
+ readonly detailLoader=(query:TaskCardDetailQuery,signal:AbortSignal)=>{
+  const q=decodeTaskCardDetailQuery(query),board=this.board(),task=q&&board?.nodes.find(n=>n.task?.id===q.taskId)?.task;
+  if(!q||!board||!task||q.projectId!==board.projectId||q.generation!==board.generation||q.revision!==board.revision||q.taskRevision!==task.taskRevision)return Promise.resolve(undefined);
+  return this.cardDetails.load(q,signal);
+ };
+ readonly board=computed(()=>{
+  const current=this.state(),s=current?.snapshot,p=s?.progress;
+  if(!s||p?.selection!=='project'||!p.projectGeneration||!p.projectTitle)return undefined;
+  return projectBoardProjection({id:s.projectId,generation:p.projectGeneration,name:p.projectTitle},s,current?.offer??undefined);
+ });
  readonly connected=this.connectedState.asReadonly();
  readonly scopes=computed(()=>{const current=this.state();return current?[current]:[];});
  private epoch=0;private sequence=0;private started=false;private destroyed=false;
@@ -71,9 +86,9 @@ export class ResearchPanelOwner {
    if(unsubscribe)this.destroyRef.onDestroy(unsubscribe);
    try{if(this.port.send({version:1,type:'research.ready'})===false)this.connectedState.set(false);}catch{this.connectedState.set(false);}
  }
- private reset(){this.handoff?.clear();this.epoch++;this.state.set(null);this.submissionReceipts.clear();this.localSequences.clear();this.currentOfferRequested=undefined;}
+ private reset(){this.cardDetails.cancel();this.handoff?.clear();this.epoch++;this.state.set(null);this.submissionReceipts.clear();this.localSequences.clear();this.currentOfferRequested=undefined;}
  private replace(scope:Omit<ResearchOwnerScope,'epoch'>):void{
-   this.epoch++;this.submissionReceipts.clear();this.localSequences.clear();this.currentOfferRequested=undefined;
+   this.cardDetails.cancel();this.epoch++;this.submissionReceipts.clear();this.localSequences.clear();this.currentOfferRequested=undefined;
    this.state.set({...scope,epoch:this.epoch});
  }
  receive(value:unknown):boolean{
@@ -82,6 +97,7 @@ export class ResearchPanelOwner {
    // postMessage delivery; later mutations by the caller cannot rewrite the view.
    let raw:Record<string,unknown>;
    try{raw=structuredClone(value);}catch{return false;}
+   if(this.cardDetails.receive(raw))return true;
    if(raw.type==='research.clear'){
      if(!only(raw,['version','type']))return false;this.reset();return true;
    }
@@ -102,7 +118,7 @@ export class ResearchPanelOwner {
        if(binding)this.submissionReceipts.delete(result.requestId);
      }
      const scope={projectId:s.projectId,taskId:s.taskId,generation:nextGen,revision:s.revision,snapshot:s,coordinator:null,history:null,offer:null};
-     if(same&&old){this.currentOfferRequested=undefined;this.state.set({...scope,epoch:old.epoch});}else this.replace(scope);
+     if(same&&old){this.cardDetails.cancel();this.currentOfferRequested=undefined;this.state.set({...scope,epoch:old.epoch});}else this.replace(scope);
      this.handoff?.bindSnapshot(s);
      return true;
    }
@@ -145,6 +161,14 @@ export class ResearchPanelOwner {
    }
    return this.handoff?.receive(raw)??false;
  }
+ selectBoard(epoch:number,selection:BoardSelection):boolean{
+   const current=this.state(),board=this.board();if(!current||!board||current.epoch!==epoch)return false;
+   if(selection.kind==='coordinator')return board.coordinatorId==='coordinator:'+selection.id&&this.selectCoordinator(epoch,board.revision);
+   if(!board.canSelectTask||!board.nodes.some(node=>node.task?.id===selection.id))return false;
+   const intent:CommandEnvelope={version:1,type:'research.intent',projectId:board.projectId,taskId:board.projectId,expectedRevision:board.revision,requestId:'board-'+(++this.boardSequence),command:{kind:'select_task',taskId:selection.id}};
+   return this.dispatch(epoch,intent);
+ }
+ private boardSequence=0;
  selectCoordinator(epoch:number,expectedRevision:number):boolean{
    const c=this.state(),offer=c?.offer,main=offer?.main;
    if(!this.port||!c||!offer||!main||this.destroyed||c.epoch!==epoch||expectedRevision!==c.revision||offer.viewRevision!==c.revision||offer.generation!==c.generation||offer.projectId!==c.projectId||this.currentOfferRequested)return false;

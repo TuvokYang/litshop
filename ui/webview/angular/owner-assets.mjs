@@ -17,8 +17,8 @@ function plain(target,directory=false){
  * reviewed icon registry bytes. */
 export function collectAngularOwnerAssets(root){
  plain(root,true);
- const names=readdirSync(root),icons=readdirSync(path.join(root,'icons'));
  plain(path.join(root,'icons'),true);
+ const names=readdirSync(root),icons=readdirSync(path.join(root,'icons'));
  if(icons.length>256||icons.some(n=>!glyph.test(n)))throw Error('Invalid Angular icons');
  const chunks=names.filter(n=>chunk.test(n));
  if(chunks.length>48)throw Error('Angular chunk bound exceeded');

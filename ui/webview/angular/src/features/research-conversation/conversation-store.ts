@@ -5,8 +5,9 @@ import { decodeHostMessage, formatTokens, isWorkspaceFileRef, metadataRevision, 
  type TodoRow, type Statistics, type EffectiveWork, type Role, type TaskState } from '../../../../src/contracts.js';
 import { decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapshot,type TaskHistorySnapshot,type CoordinatorHistoryTurn,type TaskCompletionSnapshot,type HistoryMetrics } from '../../../../src/coordinator-history-presentation.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from '../../../../src/coordinator-presentation.js';
-import {graphRevisionLabel} from '../../../../src/research-graph-records.js';
+import {graphRevisionLabel} from '../../../../src/graph-record-labels.js';
 import {RESEARCH_COMPOSER_HOST} from '../research-composer/composer-store';
+import {projectApiStatistics} from '../api-statistics/api-statistics-store';
 import {projectMessageBlocks,type MessageBlock} from './message-blocks';
 
 type History=TaskHistorySnapshot|CoordinatorHistorySnapshot;
@@ -150,6 +151,7 @@ export class ResearchConversationStore{
       if(!s.messages.some(m=>m.kind==='report'&&m.text===receipt.report))messages.push(completionView(receipt,en));
     }
     const usage=observed(s,en,h);
+    const apiStatistics=projectApiStatistics(s,h,coordinator,en?'en-US':'zh-CN');
     const ref=structuredTaskReference(s,coordinator,title,role);
     return {scope,en,header:{title,authored:title!==s.taskTitle?s.taskTitle:undefined,icon:role?'agent-'+role:undefined,role:role?roles[role][en?1:0]:undefined,
         status:s.status?taskStates[s.status][en?1:0]:undefined,summary,fullSummary:overview,expanded:this.summaryOpen(),graph:graphRevisionLabel(s.progress?.graphPin,s.progress?.actualAgent?.graphRevision,s.progress?.projectGeneration??''),
@@ -162,7 +164,7 @@ export class ResearchConversationStore{
       attempts:(s.progress?.attempts??[]).map((attempt,i)=>({id:attempt.id,title:attempt.actualAgent?.name??choose(en,'执行记录 ','Attempt ')+(i+1),state:attempt.status,status:taskStates[attempt.status][en?1:0],
         work:workText(attempt.effectiveWork,en),timing:parts([field(choose(en,'开始','Start'),time(attempt.times.startedMs,en)),field(choose(en,'结束','End'),time(attempt.times.endedMs,en)),field(choose(en,'轮次','Turns'),attempt.execution?.linkedPhysicalTurns),field(choose(en,'工具','Tools'),attempt.execution?.distinctObservedToolCalls)]).join('  ·  ')})),
       artifacts:(s.artifacts??[]).map(a=>artifactView(s,a,!!this.host)),
-      stats:{rows:usage.rows,turns:(h?.turns??[]).map(t=>({id:t.index,started:time(t.startedMs,en),ended:time(t.endedMs,en),statistics:recordedStats(t.metrics,en).join('  ·  ')})),more:!!h?.hasMore},
+      apiStatistics,
     };
   });
   private exact(expected:Scope):ConversationSnapshot|null{

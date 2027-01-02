@@ -2,8 +2,8 @@ import {Component,signal} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {BoardHoverDetailComponent,BoardHoverAnchorDirective} from './hover-detail.component.js';
-import type {BoardGraphProjection} from '../../../../../src/research-board-shell.js';
-import type {TaskCardDetailLoader} from '../../../../../src/task-card-hover.js';
+import type {BoardGraphProjection} from '../../../../../src/board-projection.js';
+import type {TaskCardDetailLoader} from '../../../../../src/task-card-details.js';
 import type {TaskCardDetail,TaskCardDetailQuery} from '../../../../../src/task-card-details.js';
 
 const project='11111111-1111-1111-1111-111111111111',task='22222222-2222-2222-2222-222222222222',other='33333333-3333-3333-3333-333333333333',main='44444444-4444-4444-4444-444444444444',todo='55555555-5555-5555-5555-555555555555';

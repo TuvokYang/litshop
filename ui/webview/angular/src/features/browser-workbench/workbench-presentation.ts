@@ -1,8 +1,9 @@
-import { computed, Injectable, inject, signal } from '@angular/core';
+import { computed, Injectable, inject, signal, effect, untracked } from '@angular/core';
 import type { CommandEnvelope, ResearchSnapshot } from '../../../../src/contracts.js';
-import { projectBoardProjection } from '../../../../src/research-board-shell.js';
+import { projectBoardProjection } from '../../../../src/board-projection.js';
 import type { BoardSelection } from '../research-board/research-graph-store';
 import type { MenuAction, MenuAvailability } from '../../shared/workbench-chrome/menubar-store';
+import {NATIVE_CHROME_OWNER} from '../native-workbench/native-chrome-owner';
 import { BrowserWorkbenchStore } from './browser-workbench-store';
 
 /** UI projection and exact event routing for one read-only workbench scope.
@@ -11,6 +12,12 @@ import { BrowserWorkbenchStore } from './browser-workbench-store';
 export class WorkbenchPresentation {
   private readonly workbench = inject(BrowserWorkbenchStore);
   private readonly inspector = signal(true);
+  private readonly nativeChrome=inject(NATIVE_CHROME_OWNER,{optional:true});
+  constructor(){
+    this.nativeChrome?.start({local:{'show-library':()=>void this.workbench.switchMode('library'),'show-research':()=>void this.workbench.switchMode('research'),'toggle-inspector':()=>this.inspector.update(v=>!v),'agent-settings':()=>{}},settingsReadable:()=>false,independentCreated:()=>void this.workbench.refresh()});
+    effect(()=>{const locale=this.workbench.locale();untracked(()=>this.nativeChrome?.setLocale(locale));});
+  }
+  readonly nativeMenu=computed(()=>{const native=this.nativeChrome;if(!native)return undefined;native.changed();return native.present(this.workbench.mode(),this.workbench.locale());});
   readonly inspectorVisible = this.inspector.asReadonly();
   readonly rail = computed(() => {
     const english = this.workbench.locale() === 'en-US', mode = this.workbench.mode();

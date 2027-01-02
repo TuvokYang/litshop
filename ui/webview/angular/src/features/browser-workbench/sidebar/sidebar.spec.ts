@@ -174,6 +174,23 @@ describe('WorkbenchSidebarComponent actual interaction', () => {
     button('新建对话').click();
     expect(fixture.componentInstance.messages.at(-1)).toEqual({ epoch: 5, kind: 'create-chat' });
   });
+  it('shows exact native current-page controls only for a native paging projection and replaces the visible index', async () => {
+    expect(root.querySelector('.browser-project-pages')).toBeNull();
+    const caps={...capabilities,researchPagination:true as const};
+    fixture.componentInstance.data.set({...projection(),capabilities:caps,projectPaging:{depth:0,nextToken:'native-cursor'}});
+    await settle();
+    const buttons=()=>Array.from(root.querySelectorAll<HTMLButtonElement>('.browser-project-pages button'));
+    expect(buttons().map(b=>b.textContent?.trim())).toEqual(['下一页']);
+    buttons()[0]!.click();
+    expect(fixture.componentInstance.messages.at(-1)).toEqual({epoch:5,kind:'more-projects',cursor:'native-cursor',depth:0});
+    fixture.componentInstance.data.set({...projection(),epoch:6,capabilities:caps,projectPage:{projects:[second],hasMore:false},project:undefined,projectSnapshot:undefined,coordinator:undefined,selectedTask:undefined,projectPaging:{depth:1}});
+    await settle();
+    expect(buttons().map(b=>b.textContent?.trim())).toEqual(['上一页']);
+    expect(root.querySelector('button[aria-label="研究 A"]')).toBeNull();
+    expect(button('研究 B')).not.toBeNull();
+    buttons()[0]!.click();
+    expect(fixture.componentInstance.messages.at(-1)).toEqual({epoch:6,kind:'previous-projects',depth:1});
+  });
   it('uses horizontal native separator, bounds pointer and keyboard changes, and keeps actual section ratio through poll', async () => {
     const splitter = root.querySelector<HTMLElement>('[role="separator"]')!;
     expect(splitter.getAttribute('aria-orientation')).toBe('horizontal');

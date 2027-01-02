@@ -39,6 +39,16 @@
           @if (view.moreTaskRecords) {
             <small class="browser-truncated" [title]="view.t.moreTasks" [attr.aria-label]="view.t.moreTasks">…</small>
           }
+          @if (view.previousProjects || view.moreProjects) {
+            <div class="browser-project-pages">
+              @if (view.previousProjects) {
+                <button type="button" class="browser-more-chats ghost" [disabled]="view.busy" (click)="emit(store.invoke(view.previousProjects))">{{view.t.previousProjects}}</button>
+              }
+              @if (view.moreProjects) {
+                <button type="button" class="browser-more-chats ghost" [disabled]="view.busy" (click)="emit(store.invoke(view.moreProjects))">{{view.t.nextProjects}}</button>
+              }
+            </div>
+          }
           @if (view.moreProjectRecords) {
             <small class="browser-truncated" [title]="view.t.moreProjects" [attr.aria-label]="view.t.moreProjects">…</small>
           }

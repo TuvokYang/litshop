@@ -1,5 +1,6 @@
 import {ChangeDetectionStrategy,Component,input,output,inject,Injectable,computed,signal,effect} from '@angular/core';
 import {Icon,IconButton} from '../../shared/icon/icon';
+import {NativeTaskComposer} from '../native-workbench/native-task-owner';
 import {MessageBody} from '../../shared/message-content/message-body';
 import {projectMessageBlocks} from '../../shared/message-content/message-blocks';
 import type {StandaloneHistory} from '../../../../src/chat-history-assembly.js';
@@ -15,7 +16,7 @@ export class BrowserChatHistoryStore{
  setHistory(value:StandaloneHistory|null):void{this.history.set(value);}
 }
 @Component({
- selector:'lit-browser-chat-history',standalone:true,imports:[Icon,IconButton,MessageBody],
+ selector:'lit-browser-chat-history',standalone:true,imports:[Icon,IconButton,MessageBody,NativeTaskComposer],
  providers:[BrowserChatHistoryStore],changeDetection:ChangeDetectionStrategy.OnPush,
  templateUrl:'./browser-chat-history.html',
  styles:':host{display:flex;flex:1;min-height:0;min-width:0;height:100%;width:100%}',

@@ -3,7 +3,7 @@
  * browser parser, DOM sanitizer bypass, URL resolver, or script execution. */
 import katex from 'katex';
 import {parseFragment,type DefaultTreeAdapterTypes as T} from 'parse5';
-import {checkedInlinePng} from '../../../../../src/rich-content.js';
+import {checkedInlinePng} from '../../../../../src/rich-png.js';
 
 const SVG='http://www.w3.org/2000/svg',MATH='http://www.w3.org/1998/Math/MathML';
 const MAX_TEXT=256*1024,MAX_NODES=4000,MAX_DEPTH=48,MAX_FORMULA=8192,MAX_SVG=64*1024,MAX_SPECIALS=32;

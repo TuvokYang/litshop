@@ -12,6 +12,7 @@ export interface SidebarProjection {
   readonly locale: 'zh-CN' | 'en-US';
   readonly capabilities?: BrowserCapabilities;
   readonly projectPage?: ProjectPage;
+  readonly projectPaging?: { readonly depth:number; readonly nextToken?:string };
   readonly project?: ResearchProject;
   readonly projectSnapshot?: ResearchSnapshot;
   readonly coordinator?: CoordinatorSnapshot;
@@ -28,6 +29,8 @@ export type SidebarIntent = Base & (
   | { kind: 'library-all' }
   | { kind: 'library-results' }
   | { kind: 'select-project'; project: ResearchProject }
+  | { kind: 'more-projects'; cursor:string; depth:number }
+  | { kind: 'previous-projects'; depth:number }
   | { kind: 'select-coordinator'; project: ResearchProject; conversationId: string; coordinatorRevision: string; viewRevision: number }
   | { kind: 'select-task'; project: ResearchProject; taskId: string; viewRevision: number; taskRevision?: string }
   | { kind: 'select-chat'; chat: IndependentChatSummary }
@@ -67,13 +70,13 @@ export const SIDEBAR_GLYPH = new InjectionToken<(name: string) => string>('Sideb
 
 const labels = (en: boolean) => en ? {
   library: 'Library', all: 'My Library', results: 'Research results', research: 'Research', chats: 'Chats',
-  newChat: 'New conversation', moreChats: 'More conversations', moreRecords: 'More conversations exist',
+  newChat: 'New conversation', moreChats: 'More conversations', moreRecords: 'More conversations exist', nextProjects:'Next page', previousProjects:'Previous page',
   moreTasks: 'Only loaded tasks are shown', moreProjects: 'Only loaded research is shown',
   unverified: 'Unverified candidates: ', assigned: 'Assigned ', original: 'Original task: ',
   expand: 'Expand', collapse: 'Collapse', split: 'Research and conversations height',
 } : {
   library: '文献', all: '我的文献', results: '研究成果', research: '研究', chats: '对话',
-  newChat: '新建对话', moreChats: '更多对话', moreRecords: '还有更多记录',
+  newChat: '新建对话', moreChats: '更多对话', moreRecords: '还有更多记录', nextProjects:'下一页', previousProjects:'上一页',
   moreTasks: '仅显示已加载任务', moreProjects: '仅显示已加载研究',
   unverified: '本页未核验成果：', assigned: '已分派 ', original: '原始任务：',
   expand: '展开', collapse: '折叠', split: '研究与对话分区高度',
@@ -188,14 +191,17 @@ export class BrowserSidebarStore {
       && p.projectSnapshot.taskId === activeProject.id && p.projectSnapshot.progress?.selection === 'project'
       && (p.projectSnapshot.progress.projectGeneration === undefined || p.projectSnapshot.progress.projectGeneration === activeProject.generation)
       ? p.projectSnapshot : undefined;
+    const paging=p.mode==='research'&&(caps as (BrowserCapabilities&{researchPagination?:true})|undefined)?.researchPagination===true?p.projectPaging:undefined;
+    const moreProjects=paging&&paging.depth<128&&p.projectPage?.hasMore&&paging.nextToken?{...base,kind:'more-projects' as const,cursor:paging.nextToken,depth:paging.depth}:undefined;
+    const previousProjects=paging&&paging.depth>0?{...base,kind:'previous-projects' as const,depth:paging.depth}:undefined;
     const moreTasks = !!(this.expanded() && activeSnapshot?.progress?.hasMoreTasks && caps?.researchProgress);
     const createChat = hasChats && caps?.independentChatCreate ? { ...base, kind: 'create-chat' as const } : undefined;
     const moreChats = hasChats && p.chatPage?.hasMore && p.chatPage.nextBefore
       ? { ...base, kind: 'more-chats' as const, cursor: p.chatPage.nextBefore } : undefined;
     return {
       t, mode: p.mode, busy: !!p.busy, libraryOpen, researchOpen, chatsOpen,
-      library, research, chats, hasChats, createChat, moreChats,
-      moreTaskRecords: moreTasks, moreProjectRecords: !!p.projectPage?.hasMore,
+      library, research, chats, hasChats, createChat, moreChats,moreProjects,previousProjects,
+      moreTaskRecords: moreTasks, moreProjectRecords: !!p.projectPage?.hasMore&&!moreProjects,
       moreChatRecords: hasChats && !!p.chatPage?.hasMore && !moreChats,
       unverified: caps?.sealedResearchResultList && p.resultRoot && p.resultUnverified
         ? t.unverified + p.resultUnverified : '',
@@ -274,7 +280,7 @@ export class BrowserSidebarStore {
   invoke(intent: SidebarIntent | undefined): SidebarIntent | undefined {
     const view = this.view();
     if (!view || view.busy || !intent) return;
-    const current = intent.kind === 'create-chat' ? view.createChat : intent.kind === 'more-chats' ? view.moreChats : undefined;
+    const current = intent.kind === 'create-chat' ? view.createChat : intent.kind === 'more-chats' ? view.moreChats : intent.kind==='more-projects'?view.moreProjects:intent.kind==='previous-projects'?view.previousProjects:undefined;
     return sameIntent(intent, current) ? current : undefined;
   }
 

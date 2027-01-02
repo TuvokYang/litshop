@@ -4,6 +4,7 @@
 import type {TodoRow} from './contracts.js';
 export interface TaskCardDetailQuery {projectId:string;generation:string;revision:number;taskId:string;taskRevision?:string}
 export interface TaskCardDetail {projectId:string;generation:string;revision:number;taskId:string;taskRevision:string;total:number;hasMore:boolean;todos:TodoRow[]}
+export type TaskCardDetailLoader=(query:TaskCardDetailQuery,signal:AbortSignal)=>Promise<TaskCardDetail|undefined>;
 export interface TaskCardDetailRequest {version:1;type:'research.task-card-details.request';requestId:string;query:TaskCardDetailQuery}
 export interface TaskCardDetailReply {version:1;type:'research.task-card-details.response';requestId:string;detail:TaskCardDetail}
 const record=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);

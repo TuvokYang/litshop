@@ -1,3 +1,5 @@
+import {NATIVE_TASK_OWNER,nativeTaskSelectionFromResearch,nativeTaskSelectionFromCoordinator,nativeTaskSelectionFromChat,type NativeTaskSelectionHint,type NativeTaskSelection,type NativeTaskRefreshReason} from '../native-workbench/native-task-owner';
+import {NativeTaskRefreshBus} from '../native-workbench/native-task-refresh';
 import { Subject } from 'rxjs';
 import type { SidebarProjection, SidebarIntent } from './sidebar/sidebar-store';
 import type { MenuAvailability } from '../../shared/workbench-chrome/menubar-store';
@@ -8,7 +10,7 @@ import { parsePreviewSelection, previewErrorCategory, type BrowserCapabilities, 
 import { decodeLibraryHostMessage, matchLibraryIntent, type LibraryHostMessage, type LibraryIntent } from '../../../../src/library-contracts.js';
 import type { TaskCardDetailQuery } from '../../../../src/task-card-details.js';
 import type { EvidenceQuery } from '../../../../src/research-evidence-presentation.js';
-import { boardSequence } from '../../../../src/research-board-events.js';
+import { boardSequence } from '../../../../src/board-event-journal.js';
 import type { CommandEnvelope, HostMessage, ResearchSnapshot } from '../../../../src/contracts.js';
 import type { CoordinatorSnapshot } from '../../../../src/coordinator-presentation.js';
 import type { CoordinatorHistorySnapshot, TaskHistorySnapshot } from '../../../../src/coordinator-history-presentation.js';
@@ -16,6 +18,11 @@ import { appendStandaloneHistory, type StandaloneHistory } from '../../../../src
 import { matchHandoffNavigation, matchHandoffDetail, type HandoffHistory, type HandoffQuery, type HandoffNavigation, type HandoffDetailQuery } from '../../../../src/handoff-presentation.js';
 import type { NotificationCategory, NotificationSource } from '../../../../src/browser-notifications.js';
 
+type ProjectIndexPage=ProjectPage&{readonly nextToken?:string};
+type NativeProjectRead=BrowserCapabilities&{readonly researchPagination?:true};
+interface NativeProjectPager {
+ projectsPage(token:string,signal:AbortSignal):Promise<ProjectIndexPage>;
+}
 export type BrowserMode='library'|'research';
 export type BrowserResearchView='none'|'board'|'task'|'coordinator'|'chat';
 export interface BrowserSelectionStorage {getItem(key:string):string|null;setItem(key:string,value:string):void;removeItem(key:string):void;}
@@ -30,6 +37,10 @@ const selectionKey='litshop-preview-selection-v1';
 @Injectable()
 export class BrowserWorkbenchStore {
  private readonly backend=inject(BROWSER_READ_HOST);
+ private readonly nativeTask=inject(NATIVE_TASK_OWNER,{optional:true});
+ private readonly nativeRefresh=inject(NativeTaskRefreshBus,{optional:true});
+ private refreshWanted=false;
+ private refreshTimer?:ReturnType<typeof setTimeout>;
  private readonly library=inject(ReadOnlyLibraryPort);
  private readonly storage=inject(BROWSER_SELECTION_STORAGE);
  private readonly lifetime=inject(DestroyRef);
@@ -40,7 +51,11 @@ export class BrowserWorkbenchStore {
  private readonly libraryEpoch=signal(0);
  private readonly libraryProjection=signal<LibraryHostMessage|null>(null);
  private readonly researchEpoch=signal(0);
- private readonly projectPage=signal<ProjectPage|null>(null);
+ private mountedResearchKey:string|undefined;
+ private readonly projectPage=signal<ProjectIndexPage|null>(null);
+ private readonly projectDepth=signal(0);
+ private readonly projectIndexEpoch=signal(0);
+ private projectPageAuthority=false;
  private readonly selectedProject=signal<ResearchProject|null>(null);
  private readonly scopedProject=signal<ResearchSnapshot|null>(null);
  private readonly selectedTask=signal<ResearchSnapshot|null>(null);
@@ -64,7 +79,7 @@ export class BrowserWorkbenchStore {
 
  readonly mode=this.liveMode.asReadonly();
  readonly caps=this.capabilities.asReadonly();
- readonly busy=computed(()=>this.requestBusy()||this.mode()==='library'&&this.library.status()==='loading');
+ readonly busy=computed(()=>this.requestBusy()||!!this.nativeTask?.pending()||this.mode()==='library'&&this.library.status()==='loading');
  readonly locale=this.currentLocale.asReadonly();
  readonly libraryScopes=computed(()=>[{epoch:this.libraryEpoch(),message:this.libraryProjection()}]);
  readonly libraryStatus=this.library.status;
@@ -75,6 +90,7 @@ export class BrowserWorkbenchStore {
  readonly researchMessage=this.scopedResearch.asReadonly();
  readonly researchView=this.selectedResearchView.asReadonly();
  readonly projects=this.projectPage.asReadonly();
+ readonly projectPageDepth=this.projectDepth.asReadonly();
  readonly project=this.selectedProject.asReadonly();
  readonly projectSnapshot=this.scopedProject.asReadonly();
  readonly taskSnapshot=this.selectedTask.asReadonly();
@@ -91,8 +107,9 @@ export class BrowserWorkbenchStore {
   // but this workbench intentionally exposes only read capabilities.
   const readonlyCaps=actual?{...actual,independentChatCreate:undefined}:undefined;
   const result=this.libraryResult();
-  return {epoch:this.libraryEpoch()+this.researchEpoch(),mode:this.mode(),locale:this.locale(),
+  return {epoch:this.libraryEpoch()+this.researchEpoch()+this.projectIndexEpoch(),mode:this.mode(),locale:this.locale(),
    capabilities:readonlyCaps,projectPage:this.projects()??undefined,project:this.project()??undefined,
+   projectPaging:this.nativeProjectPager()?{depth:this.projectDepth(),nextToken:this.projectDepth()<128?this.projects()?.nextToken:undefined}:undefined,
    projectSnapshot:this.projectSnapshot()??undefined,coordinator:this.coordinator()??undefined,
    selectedTask:this.taskSnapshot()?.taskId,coordinatorSelected:this.researchView()==='coordinator',
    chatPage:this.chats()??undefined,selectedChat:this.chatHistory()?.summary,resultRoot:result.root,
@@ -104,6 +121,8 @@ export class BrowserWorkbenchStore {
   switch(intent.kind){
    case 'library-all':if(this.mode()!=='library')return false;this.openAllLiterature();return true;
    case 'library-results':if(this.mode()!=='library'||!shown.capabilities?.sealedResearchResultList)return false;this.openSealedResults();return true;
+   case 'more-projects':if(intent.depth!==shown.projectPaging?.depth||intent.cursor!==shown.projectPaging?.nextToken)return false;void this.nextProjects(intent.cursor,intent.depth);return true;
+   case 'previous-projects':if(intent.depth!==shown.projectPaging?.depth||intent.depth<=0)return false;void this.previousProjects(intent.depth);return true;
    case 'select-project':if(!shown.projectPage?.projects.includes(intent.project))return false;void this.selectProject(intent.project);return true;
    case 'select-task':{
     const task=shown.projectSnapshot?.progress?.tasks?.find(t=>t.id===intent.taskId);
@@ -123,7 +142,8 @@ export class BrowserWorkbenchStore {
 
  constructor(){
   const unbind=this.library.subscribe(raw=>this.receiveLibrary(raw));
-  this.lifetime.onDestroy(()=>{this.closed=true;this.active?.abort();this.stopBoardPoll();unbind();this.notificationOutput.complete();});
+  const native=this.nativeRefresh?.events.subscribe(reason=>this.requestNativeRefresh(reason));
+  this.lifetime.onDestroy(()=>{this.closed=true;this.active?.abort();this.stopBoardPoll();if(this.refreshTimer)clearTimeout(this.refreshTimer);native?.unsubscribe();unbind();this.notificationOutput.complete();});
   effect(()=>{
    const error=this.mode()==='library'?this.library.error():null;
    if(error&&error!==this.previousPortError)this.record(error,'library');
@@ -164,24 +184,77 @@ export class BrowserWorkbenchStore {
  }
 
  private current(controller:AbortController):boolean{return !this.closed&&this.active===controller&&!controller.signal.aborted;}
- private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>):Promise<void>{
-  if(this.closed)return;
+ private selectedNative():NativeTaskSelection|undefined{
+  if(!this.nativeTask||this.mode()!=='research')return;
+  const task=this.taskSnapshot(),coordinator=this.coordinator(),history=this.chatHistory();
+  if(this.researchView()==='task'&&task)return nativeTaskSelectionFromResearch(task);
+  if(this.researchView()==='coordinator'&&coordinator)return nativeTaskSelectionFromCoordinator(coordinator);
+  if(this.researchView()==='chat'&&history)return nativeTaskSelectionFromChat(history);
+ }
+ private captureNative(hint:NativeTaskSelectionHint,explicit:boolean){
+  return {epoch:this.nativeTask?.epoch(),permit:explicit?this.nativeTask?.captureSelection(hint):undefined};
+ }
+ private async presentNative(c:AbortController,epoch:number|undefined,permit?:object):Promise<void>{
+  const selection=this.selectedNative();
+  if(!this.nativeTask||!this.current(c))return;
+  if(!selection){this.nativeTask.unbind();return;}
+  const key=JSON.stringify(selection);
+  this.nativeTask.setLocale(this.locale());
+  await this.nativeTask.presentVerified(epoch,selection,permit,()=>this.current(c)&&JSON.stringify(this.selectedNative())===key);
+ }
+ private async refreshNativeChat(id:string):Promise<void>{
+  if(this.mode()!=='research'||this.researchView()!=='chat'||this.chatHistory()?.summary.id!==id)return;
+  return this.work(async(signal,c)=>{
+   const rows:IndependentChatSummary[]=[];let before:string|undefined,selected:IndependentChatSummary|undefined,page:IndependentChatPage|undefined;
+   for(let depth=0;depth<8;depth++){
+    page=await this.backend.independentChats(before,signal);if(!this.current(c))return;
+    for(const row of page.chats){if(rows.some(r=>r.id===row.id)||rows.length>=256)throw Error('Invalid conversation page');rows.push(row);}
+    selected=rows.find(row=>row.id===id);if(selected||!page.nextBefore)break;
+    if(page.nextBefore===before)throw Error('Invalid conversation cursor');before=page.nextBefore;
+   }
+   if(!page||!this.current(c))return;
+   this.chatPage.set({...page,chats:rows});
+   if(!selected||!selected.workspaceReady){this.retireResearch();return;}
+   await this.openChat(selected,signal,c);
+  });
+ }
+ private requestNativeRefresh(reason:NativeTaskRefreshReason):void{
+  if(this.closed||!this.nativeTask)return;
+  if(reason==='ready')this.projectPageAuthority=false;
+  this.refreshWanted=true;this.scheduleNativeRefresh();
+ }
+ private scheduleNativeRefresh():void{
+  if(this.closed||!this.refreshWanted||this.refreshTimer!==undefined)return;
+  this.refreshTimer=setTimeout(()=>{
+   this.refreshTimer=undefined;if(this.closed)return;
+   if(this.busy()){this.scheduleNativeRefresh();return;}
+   this.refreshWanted=false;
+   const actor=this.selectedNative();if(!actor)return;
+   if(actor.kind==='task')void this.selectTask(actor.taskId,false);
+   else if(actor.kind==='coordinator')void this.selectCoordinator(false);
+   else void this.refreshNativeChat(actor.chatId);
+  },120);
+ }
+ private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>,activation?:{epoch:number|undefined;permit?:object}):Promise<void>{
+  if(this.closed||this.nativeTask?.pending())return;
+  const epoch=activation?.epoch??this.nativeTask?.epoch();
   this.stopBoardPoll();this.active?.abort();const c=this.active=new AbortController(),source=this.mode();
   this.requestBusy.set(true);
-  try{await operation(c.signal,c);}catch(error){if(this.current(c))this.record(previewErrorCategory(error),source);}
-  finally{if(this.current(c))this.requestBusy.set(false);}
+  try{await operation(c.signal,c);if(this.current(c))await this.presentNative(c,epoch,activation?.permit);}catch(error){if(this.current(c))this.record(previewErrorCategory(error),source);}
+  finally{if(this.current(c))this.requestBusy.set(false);this.scheduleNativeRefresh();}
  }
  private retireResearch():void{
+  this.mountedResearchKey=undefined;
   this.researchEpoch.update(n=>n+1);this.scopedResearch.set({version:1,type:'research.clear'});
   this.selectedProject.set(null);this.scopedProject.set(null);this.selectedTask.set(null);this.selectedResearchView.set('none');
   this.coordinatorScope.set(null);this.coordinatorRecord.set(null);this.taskRecord.set(null);this.handoffRecord.set(null);this.chatRecord.set(null);
  }
  async start():Promise<void>{if(this.started||this.closed)return;this.started=true;const saved=this.savedSelection();await this.switchMode(saved?.mode??'library',saved);}
- async switchMode(mode:BrowserMode,restore?:PreviewSelection):Promise<void>{
-  if(this.closed)return;
+ async switchMode(mode:BrowserMode,restore?:PreviewSelection,restoreDepth=0):Promise<void>{
+  if(this.closed||this.nativeTask?.pending()||this.nativeTask&&!this.nativeTask.unbind())return;
   const previous=this.openedMode;this.openedMode=mode;
   this.stopBoardPoll();this.active?.abort();this.library.suspend();this.libraryEpoch.update(n=>n+1);this.libraryProjection.set(null);
-  this.retireResearch();this.projectPage.set(null);this.chatPage.set(null);this.capabilities.set(null);this.liveMode.set(mode);
+  this.retireResearch();this.projectPage.set(null);this.projectDepth.set(0);this.projectPageAuthority=false;this.chatPage.set(null);this.capabilities.set(null);this.liveMode.set(mode);
   await this.work(async(signal,c)=>{
    if(previous&&previous!==mode)await this.backend.clear(previous,signal);
    if(!this.current(c))return;
@@ -195,7 +268,9 @@ export class BrowserWorkbenchStore {
     }
     return;
    }
-   const projects=await this.backend.projects(signal);if(!this.current(c))return;this.projectPage.set(projects);
+   const located=await this.readProjectOrdinal(this.nativeProjectPager()?restoreDepth:0,signal,()=>this.current(c));if(!located||!this.current(c))return;
+   this.commitIndexPage(located.page,located.depth,true);
+   const projects=located.page;
    if(caps.independentChatRead){const chats=await this.backend.independentChats(undefined,signal);if(!this.current(c))return;this.chatPage.set(chats);}
    if(restore?.mode==='research'){
     const chat=restore.chatId&&this.chatPage()?.chats.find(r=>r.id===restore.chatId);
@@ -219,7 +294,74 @@ export class BrowserWorkbenchStore {
  openSealedResults():void{if(this.mode()==='library'&&this.caps()?.sealedResearchResultList&&!this.requestBusy())this.library.openSealedResults();}
  openAllLiterature():void{if(this.mode()==='library'&&!this.requestBusy())this.library.openAll();}
 
+ private nativeProjectPager():NativeProjectPager|undefined{
+  const caps=this.caps() as NativeProjectRead|null;
+  // Normal BrowserReadHost strips the private capability and offers no
+  // projectsPage method. Only the admitted native subtype can paginate here.
+  const owner=this.backend as typeof this.backend&Partial<NativeProjectPager>;
+  return caps?.researchPagination===true&&typeof owner.projectsPage==='function'?{projectsPage:(token,signal)=>owner.projectsPage!(token,signal)}:undefined;
+ }
+ private async readProjectOrdinal(depth:number,signal:AbortSignal,valid:()=>boolean):Promise<{page:ProjectIndexPage;depth:number}|undefined>{
+  const pager=this.nativeProjectPager();
+  if(!Number.isSafeInteger(depth)||depth<0||depth>128||depth>0&&!pager||!valid())return;
+  this.projectPageAuthority=false;
+  let page:ProjectIndexPage=await this.backend.projects(signal),at=0;if(!valid())return;
+  while(at<depth&&page.nextToken){
+   if(!pager)return;
+   page=await pager.projectsPage(page.nextToken,signal);if(!valid())return;
+   at++;
+  }
+  return {page,depth:at};
+ }
+ /** Keep exact unchanged row identity, but never keep an old continuation
+  * token after a fresh actual native page is issued. */
+ private commitIndexPage(page:ProjectIndexPage,depth:number,explicit=false):ProjectIndexPage{
+  const prior=this.projectPage();
+  const projects=page.projects.map(row=>prior?.projects.find(old=>old.id===row.id&&old.generation===row.generation&&old.name===row.name)??row);
+  const same=prior&&prior.hasMore===page.hasMore&&prior.nextToken===page.nextToken&&projects.length===prior.projects.length&&!projects.some((row,i)=>row!==prior.projects[i]);
+  const next=same?prior:{...page,projects};
+  this.projectPage.set(next);this.projectDepth.set(depth);this.projectPageAuthority=true;
+  if(explicit)this.projectIndexEpoch.update(n=>n+1);
+  return next;
+ }
+ private async nextProjects(cursor:string,depth:number):Promise<void>{
+  const pager=this.nativeProjectPager(),prior=this.projectPage();
+  if(this.mode()!=='research'||!pager||!prior||depth!==this.projectDepth()||depth>=128||prior.nextToken!==cursor)return;
+  await this.work(async(signal,c)=>{
+   let issued=prior;
+   // An in-flight observer may already have consumed the previous page's
+   // cursor while the old DOM was visible. Reissue this ordinal to obtain
+   // a new token before advancing, never transmit the old DOM token.
+   if(!this.projectPageAuthority){
+    const fresh=await this.readProjectOrdinal(depth,signal,()=>this.current(c));if(!fresh||!this.current(c)||fresh.depth!==depth)throw Error('Research page unavailable');
+    issued=fresh.page;if(!issued.nextToken){this.commitPageNavigation(issued,depth);return;}
+   }
+   if(!issued.nextToken)throw Error('Research page unavailable');
+   this.projectPageAuthority=false;
+   const page=await pager.projectsPage(issued.nextToken,signal);if(!this.current(c))return;
+   this.commitPageNavigation(page,depth+1);
+  });
+ }
+ private async previousProjects(depth:number):Promise<void>{
+  if(this.mode()!=='research'||!this.nativeProjectPager()||depth!==this.projectDepth()||depth<=0)return;
+  await this.work(async(signal,c)=>{
+   const fresh=await this.readProjectOrdinal(depth-1,signal,()=>this.current(c));if(!fresh||!this.current(c))return;
+   this.commitPageNavigation(fresh.page,fresh.depth);
+  });
+ }
+ private commitPageNavigation(page:ProjectIndexPage,depth:number):void{
+  this.commitIndexPage(page,depth,true);
+  // A new project index page retires the former research scope. The
+  // independent conversation view belongs to a different scope; preserve it.
+  if(this.researchView()!=='chat')this.retireResearch();
+  this.rememberSelection();
+ }
  private async fetchProject(project:ResearchProject,signal:AbortSignal,c:AbortController):Promise<{scoped:ResearchSnapshot;coordinator:CoordinatorSnapshot|null}|undefined>{
+  if(this.nativeProjectPager()&&!this.projectPageAuthority){
+   const depth=this.projectDepth(),fresh=await this.readProjectOrdinal(depth,signal,()=>this.current(c));if(!fresh||!this.current(c))return;
+   if(fresh.depth!==depth||!fresh.page.projects.some(p=>p.id===project.id&&p.generation===project.generation&&p.name===project.name))throw Error('Research page changed');
+   this.commitIndexPage(fresh.page,depth);
+  }
   const scoped=await this.backend.selectProject(project,signal);if(!this.current(c))return;
   let coordinator:CoordinatorSnapshot|null=null;
   if(this.caps()?.researchCoordinatorProgress){coordinator=await this.backend.coordinator(project,scoped,signal);if(!this.current(c))return;}
@@ -236,7 +378,10 @@ export class BrowserWorkbenchStore {
   const scope=await this.fetchProject(project,signal,c);if(scope&&this.current(c))this.publishBoard(project,scope);
  }
  private publishResearch(snapshot:ResearchSnapshot,view:'board'|'task'|'coordinator'):void{
-  this.researchEpoch.update(n=>n+1);
+  // Preserve the actual Angular input DOM for the same logical task across
+  // owner history refreshes. Only changing view/actor/generation retires it.
+  const key=JSON.stringify([view,snapshot.projectId,snapshot.progress?.projectGeneration??null,view==='coordinator'?this.coordinator()?.main?.conversationId:snapshot.taskId]);
+  if(this.mountedResearchKey!==key){this.mountedResearchKey=key;this.researchEpoch.update(n=>n+1);}
   if(snapshot.locale)this.currentLocale.set(snapshot.locale);
   this.scopedResearch.set({version:1,type:'research.snapshot',snapshot});
   this.selectedResearchView.set(view);this.rememberSelection();
@@ -256,12 +401,13 @@ export class BrowserWorkbenchStore {
   }
   if(this.current(c)&&this.taskSnapshot()===snapshot)await this.loadHandoffs({projectId:project.id,generation:project.generation,viewRevision:snapshot.revision,participant:{kind:'task',id:taskId}},signal,c);
  }
- selectTask(id:string):Promise<void>{
+ selectTask(id:string,explicit=true):Promise<void>{
   const p=this.project(),prior=this.projectSnapshot();
   if(this.mode()!=='research'||!p||!prior?.progress?.canSelectTask||!prior.progress.tasks?.some(t=>t.id===id))return Promise.resolve();
+  const activation=this.captureNative({kind:'task',projectId:p.id,generation:p.generation,taskId:id},explicit);
   return this.work(async(signal,c)=>{const scope=await this.fetchProject(p,signal,c);if(!scope||!this.current(c))return;
    if(scope.scoped.progress?.canSelectTask&&scope.scoped.progress.tasks?.some(t=>t.id===id))await this.openTask(p,scope.scoped,scope.coordinator,id,signal,c);else this.publishBoard(p,scope);
-  });
+  },activation);
  }
  researchIntent(intent:CommandEnvelope,shownEpoch:number):boolean{
   const p=this.project(),s=this.projectSnapshot(),command=intent.command;
@@ -276,12 +422,13 @@ export class BrowserWorkbenchStore {
   this.publishResearch(s,'coordinator');
   await this.loadHandoffs({projectId:p.id,generation:p.generation,viewRevision:s.revision,participant:{kind:'coordinator',id}},signal,c);
  }
- selectCoordinator():Promise<void>{
+ selectCoordinator(explicit=true):Promise<void>{
   const p=this.project(),id=this.coordinator()?.main?.conversationId;
   if(this.mode()!=='research'||!p||!id)return Promise.resolve();
+  const activation=this.captureNative({kind:'coordinator',projectId:p.id,generation:p.generation,conversationId:id},explicit);
   return this.work(async(signal,c)=>{const scope=await this.fetchProject(p,signal,c);if(!scope||!this.current(c))return;
    if(scope.coordinator?.main?.conversationId===id)await this.openCoordinator(p,scope.scoped,scope.coordinator,id,signal,c);else this.publishBoard(p,scope);
-  });
+  },activation);
  }
  private async loadHandoffs(query:HandoffQuery,signal:AbortSignal,c:AbortController):Promise<void>{
   if(!this.caps()?.researchHandoffHistory)return;
@@ -294,9 +441,9 @@ export class BrowserWorkbenchStore {
  }
  async detailHandoff(query:HandoffDetailQuery){
   const h=this.handoffs(),q=h&&matchHandoffDetail(h,query);if(!h||!q||this.busy())return;
-  try{const detail=await this.backend.handoffDetail(h,q,this.active?.signal);return this.handoffs()===h?detail:undefined;}catch{return undefined;}
+  try{const active=this.active,epoch=this.nativeTask?.epoch(),detail=await this.backend.handoffDetail(h,q,active?.signal);if(this.handoffs()!==h)return; if(active&&this.current(active))await this.presentNative(active,epoch);return this.handoffs()===h?detail:undefined;}catch{return undefined;}
  }
- private stopBoardPoll():void {this.boardPoll?.abort();this.boardPoll=undefined;this.boardReadReady=false;}
+ private stopBoardPoll():void {if(this.boardPoll)this.projectPageAuthority=false;this.boardPoll?.abort();this.boardPoll=undefined;this.boardReadReady=false;}
 
  /** Refresh the real journal scope in place. Observer requests never claim
   * the foreground busy flag or change the mounted view/epoch. An explicit
@@ -305,24 +452,19 @@ export class BrowserWorkbenchStore {
  async pollBoard():Promise<boolean>{
   const a=this.boardAuthority(false);
   if(!a||this.boardPoll||!this.caps()?.researchProgress)return false;
-  const c=this.boardPoll=new AbortController();this.boardReadReady=false;
+  const c=this.boardPoll=new AbortController(),depth=this.projectDepth();this.boardReadReady=false;
   const valid=()=>this.boardPoll===c&&!c.signal.aborted&&this.current(a.c)&&this.mode()==='research'&&
    this.researchView()==='board'&&this.project()===a.project&&this.projectSnapshot()===a.snapshot&&!this.requestBusy();
   try{
-   const page=await this.backend.projects(c.signal);if(!valid())return false;
+   const fresh=await this.readProjectOrdinal(depth,c.signal,valid);if(!fresh||!valid()||fresh.depth!==depth)return false;const page=fresh.page;
    const row=page.projects.find(p=>p.id===a.project.id&&p.generation===a.project.generation);
    if(!row)return false; // no implicit transition to another generation
    const snapshot=await this.backend.selectProject(row,c.signal);if(!valid())return false;
    if(snapshot.revision<a.snapshot.revision||(snapshot.progress?.projectGeneration!==undefined&&snapshot.progress.projectGeneration!==row.generation))return false;
    let coordinator:CoordinatorSnapshot|null=null;
    if(this.caps()?.researchCoordinatorProgress){coordinator=await this.backend.coordinator(row,snapshot,c.signal);if(!valid())return false;}
-   const previousPage=this.projectPage();
-   // Maintain identity of unchanged rows, including their opaque selection
-   // handles. The validated fresh page may add, rename or remove other rows.
-   const projects=page.projects.map(p=>previousPage?.projects.find(old=>old.id===p.id&&old.generation===p.generation&&old.name===p.name)??p);
-   if(!previousPage||page.hasMore!==previousPage.hasMore||projects.length!==previousPage.projects.length||
-    projects.some((p,i)=>p!==previousPage.projects[i]))this.projectPage.set({...page,projects});
-   const retained=projects.find(p=>p.id===row.id&&p.generation===row.generation)!;
+   const committed=this.commitIndexPage(page,depth);
+   const retained=committed.projects.find(p=>p.id===row.id&&p.generation===row.generation)!;
    this.selectedProject.set(retained);
    if(snapshot.revision!==a.snapshot.revision){
     this.scopedProject.set(snapshot);
@@ -361,9 +503,10 @@ export class BrowserWorkbenchStore {
   const page=await this.backend.independentHistory(row,undefined,signal);if(!this.current(c))return;
   const assembled=appendStandaloneHistory(undefined,page);this.retireResearch();this.chatRecord.set(assembled);this.selectedResearchView.set('chat');this.rememberSelection();
  }
- selectChat(row:IndependentChatSummary):Promise<void>{
+ selectChat(row:IndependentChatSummary,explicit=true):Promise<void>{
   if(this.mode()!=='research'||!this.caps()?.independentChatRead||!this.chatPage()?.chats.includes(row))return Promise.resolve();
-  return this.work((signal,c)=>this.openChat(row,signal,c));
+  const activation=this.captureNative({kind:'independent',chatId:row.id},explicit);
+  return this.work((signal,c)=>this.openChat(row,signal,c),activation);
  }
  loadMoreChats():Promise<void>{
   const prior=this.chatPage(),cursor=prior?.nextBefore;if(this.mode()!=='research'||!prior||!cursor)return Promise.resolve();
@@ -376,6 +519,11 @@ export class BrowserWorkbenchStore {
   return this.work(async(signal,c)=>{const page=await this.backend.independentHistory(h.summary,h.next,signal);if(this.current(c)&&this.chatHistory()===h)this.chatRecord.set(appendStandaloneHistory(h,page));});
  }
  async refresh():Promise<void>{
-  const selection=this.currentSelection();await this.switchMode(this.mode(),selection);
+  const actor=this.selectedNative();if(actor){
+   if(actor.kind==='task')return this.selectTask(actor.taskId,false);
+   if(actor.kind==='coordinator')return this.selectCoordinator(false);
+   return this.refreshNativeChat(actor.chatId);
+  }
+  const selection=this.currentSelection(),depth=this.projectDepth();await this.switchMode(this.mode(),selection,depth);
  }
 }

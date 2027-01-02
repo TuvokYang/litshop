@@ -6,7 +6,7 @@ async function main(){
  if(process.argv.length!==2||process.env.LITSHOP_DEV_SYNTHETIC_AGENT!=='1')throw Error('Explicit synthetic owner opt-in required');
  const executable=process.env.LITSHOP_PREVIEW_DAEMON,fixtureRoot=process.env.LITSHOP_SYNTHETIC_FIXTURE_ROOT,rawPort=process.env.LITSHOP_SYNTHETIC_PORT;
  if(!executable||!fixtureRoot||!rawPort||!(/^[1-9][0-9]{0,4}$/.test(rawPort))||Number(rawPort)>65535)throw Error('Explicit synthetic-only startup configuration required');
- const preview=await openSyntheticAgentPreview({executable,fixtureRoot,assets:path.resolve(__dirname,'../../../ui/webview/dist'),port:Number(rawPort)});
+ const preview=await openSyntheticAgentPreview({executable,fixtureRoot,assets:path.resolve(__dirname,'../../../ui/webview/angular/dist-owners/synthetic-fixture/browser'),port:Number(rawPort)});
  try{
   // Private generated fixture only. Never put the token in stdout, an HTTP
   // URL query, a normal preview page or a user-facing chat log.

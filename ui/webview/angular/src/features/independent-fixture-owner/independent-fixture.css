@@ -1,0 +1,5 @@
+.independent-fixture-mark{display:flex;justify-content:space-between;align-items:center;width:calc(100% - 24px);max-width:780px;gap:12px;color:var(--muted,#666);font-size:12px;min-height:24px;flex:none}
+.independent-chat .conversation-pane,.independent-chat .composer-shell{max-width:780px;width:calc(100% - 24px);box-sizing:border-box}
+.independent-chat .conversation{display:flex;flex-direction:column;flex:1}
+.independent-chat .message.api-result{width:90%;max-width:90%}
+.independent-chat .message.human{max-width:70%}

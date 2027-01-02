@@ -1,67 +1,17 @@
 /** API usage of the selected task. This view never synthesizes historical
  * points from current session/account counters. Its callers own scope & RPC. */
-import type {CoordinatorHistoryTurn, HistoryMetrics} from './coordinator-history-presentation.js';
+import type {CoordinatorHistoryTurn} from './coordinator-history-presentation.js';
 import {formatTokens} from './contracts.js';
 
-type Range = 'hour' | 'day';
-type Series = 'input'|'output'|'total'|'readCache'|'writeCache'|'hit'|'tpm'|'rpm';
-type Values = Partial<Record<Series,number>>;
-export interface ApiHistoryBin {start:number;end:number;turns:number;values:Values}
+import {binApiHistory,series,tokens,rates,finite,type Range,type Series} from './api-statistics-projection.js';
+export {binApiHistory} from './api-statistics-projection.js';
+export type {ApiHistoryBin} from './api-statistics-projection.js';
+
 export interface ApiStatisticsOptions {
   turns:readonly CoordinatorHistoryTurn[]; hasMore?:boolean;
   summaryRows?:readonly {label:string;value:string}[];
   onClose:()=>void;onRefresh?:()=>void;locale?:'zh-CN'|'en-US';
 }
-const series:{[K in Series]:[string,string]}={
-  total:['Token 总数','Total tokens'],input:['输入','Input'],output:['输出','Output'],readCache:['缓存读取','Cache read'],
-  writeCache:['缓存写入','Cache write'],hit:['缓存命中率','Cache hit'],tpm:['TPM','TPM'],rpm:['RPM','RPM']
-};
-const tokens:Series[]=['input','output','readCache','writeCache','hit','total'],rates:Series[]=['tpm','rpm'];
-const finite=(n:unknown):n is number=>typeof n==='number'&&Number.isFinite(n)&&n>=0;
-const count=(n:unknown):n is number=>finite(n)&&Number.isSafeInteger(n);
-type Metrics=HistoryMetrics & {tokenBasis?:string;elapsedMs?:number};
-function metrics(turn:CoordinatorHistoryTurn):Metrics|undefined{return turn.metrics}
-function validTokens(m:Metrics|undefined){return m&&m.tokenBasis!=='unreported'&&m.tokenBasis!=='legacy_response_unknown_scope'}
-function total(rows:readonly CoordinatorHistoryTurn[],get:(t:CoordinatorHistoryTurn)=>number|undefined){
-  let sum=0;for(const row of rows){const v=get(row);if(!count(v)||!count(sum+v))return undefined;sum+=v}return sum;
-}
-function values(rows:readonly CoordinatorHistoryTurn[]):Values{
-  if(!rows.length)return {};
-  const sum=(k:'inputTotal'|'write'|'readCache'|'writeCache')=>total(rows,r=>{const m=metrics(r);return validTokens(m)?m?.[k]:undefined});
-  const input=sum('inputTotal'),output=sum('write'),cache=sum('readCache'),writes=sum('writeCache');
-  const v:Values={input,output,readCache:cache,writeCache:writes};
-  // Ratios aggregate denominators rather than averaging percentages.
-  if(input!==undefined&&input>0&&cache!==undefined&&cache<=input)v.hit=100*cache/input;
-  else if(rows.length===1){const m=metrics(rows[0]!);if(validTokens(m)&&finite(m?.cacheHitPercent)&&m.cacheHitPercent<=100)v.hit=m.cacheHitPercent}
-  // These are observed rates during turns, not bucket totals divided by an
-  // arbitrary 5 minutes/2 hours of idle time, nor account rate limits.
-  const wall=total(rows,r=>{const m=metrics(r);const dt=m?.elapsedMs??((r.endedMs??NaN)-r.startedMs);return dt>0?dt:undefined});
-  if(wall&&input!==undefined&&output!==undefined&&count(input+output)&&rows.every(r=>['provider_turn','observed_model_calls'].includes(metrics(r)?.tokenBasis??'')))
-    v.tpm=(input+output)*60000/wall;
-  if(input!==undefined&&output!==undefined&&count(input+output))v.total=input+output;
-  // Only count reported model calls where the provider adapter observed the
-  // denominator. Unobserved calls (0 with no RPM) are not zero traffic.
-  if(rows.every(r=>{const m=metrics(r);return m&&count(m.observedModelCalls)&&m.observedModelCalls>0&&finite(m.rpm)&&m.rpm>0})){
-    const calls=total(rows,r=>metrics(r)?.observedModelCalls);
-    const minutes=rows.reduce((n,r)=>n+metrics(r)!.observedModelCalls/metrics(r)!.rpm!,0);
-    if(calls!==undefined&&minutes>0&&Number.isFinite(minutes))v.rpm=calls/minutes;
-  }
-  return v;
-}
-/** Window anchored to last observed completion (not the clock at reload).
- * 24 hourly or 30 daily nonoverlapping buckets; incomplete history remains labelled.
- * No turns, or an unreported component within a bucket, yields a gap. */
-export function binApiHistory(turns:readonly CoordinatorHistoryTurn[],range:Range):ApiHistoryBin[]{
-  const ended=turns.filter(t=>count(t.endedMs)&&t.endedMs>0&&t.endedMs<=8640000000000000&&t.endedMs>=t.startedMs);
-  if(!ended.length)return [];
-  const step=range==='day'?86400000:3600000,periods=range==='day'?30:24;
-  const latest=ended.reduce((n,t)=>Math.max(n,t.endedMs!),0);
-  const start=(Math.floor(latest/step)-periods+1)*step;
-  const groups:CoordinatorHistoryTurn[][]=Array.from({length:periods},()=>[]);
-  for(const t of ended){const i=Math.floor((t.endedMs!-start)/step);if(i>=0&&i<periods)groups[i]!.push(t)}
-  return groups.map((rs,i)=>({start:start+i*step,end:start+(i+1)*step,turns:rs.length,values:values(rs)}));
-}
-
 const make=<K extends keyof HTMLElementTagNameMap>(tag:K,cls?:string,txt?:string)=>{
   const e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e
 };

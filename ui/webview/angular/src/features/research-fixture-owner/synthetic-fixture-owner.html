@@ -1,0 +1,11 @@
+<aside class="fixture-mark synthetic-agent-mark">
+ <span>合成 ACP 验收 · 非真实模型</span>
+ <span id="agent-phase" role="status">{{store.status()}}</span>
+ <button type="button" id="agent-close" class="ghost" [disabled]="!store.canClose()" (click)="store.close()">关闭</button>
+</aside>
+<main id="workspace" class="synthetic-workspace">
+ @if(store.snapshot();as snapshot){
+  <lit-research-conversation [snapshot]="snapshot"/>
+  <div class="synthetic-input" [attr.inert]="store.retired()?'':null"><lit-research-composer [snapshot]="snapshot"/></div>
+ }
+</main>

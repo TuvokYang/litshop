@@ -159,3 +159,7 @@ export function projectLive(input:Omit<ProjectionInput,'stage'>,elapsed:number,p
  const drop:DropGeometry={eventKey:append.eventKey,left:x-w/2,top:y-h/2,width:w,height:h,opacity,textOpacity,phase,fontSize:13,iconSize:15,stripPercent,inkPercent:100,iconOpacity:1,shapeRadius,stripInset};
  return {...old,drop,motion:phase};
 }
+
+/** plane = OUTER trapezoid viewport rect (excluding safety gap), metric
+ * offsets locate actual scrolling content relative to that outer rect. */
+export interface ConveyorMeasurement {height:number;metrics:PlaneMetrics;plane:StreamRect}

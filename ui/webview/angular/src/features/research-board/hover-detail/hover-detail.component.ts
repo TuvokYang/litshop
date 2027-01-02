@@ -1,6 +1,6 @@
 import {afterRenderEffect,ChangeDetectionStrategy,Component,Directive,ElementRef,effect,inject,input,viewChild,untracked,type OnDestroy} from '@angular/core';
-import type {BoardGraphProjection} from '../../../../../src/research-board-shell.js';
-import type {TaskCardDetailLoader} from '../../../../../src/task-card-hover.js';
+import type {BoardGraphProjection} from '../../../../../src/board-projection.js';
+import type {TaskCardDetailLoader} from '../../../../../src/task-card-details.js';
 import {BoardHoverDetailStore,type BoardHoverContext} from './hover-detail-store.js';
 
 @Component({

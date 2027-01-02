@@ -1,8 +1,10 @@
 <dialog
   #native
   class="lit-modal"
+  [class.api-statistics]="size()==='statistics'"
   [attr.data-size]="size()"
   [style.--lit-modal-center-x]="resolvedCenterX()"
+  [style.--lit-modal-center-y]="resolvedCenterY()"
   [attr.aria-label]="title()"
   [attr.aria-describedby]="describedBy()"
   [attr.aria-busy]="busy() ? 'true' : null"

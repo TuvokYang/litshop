@@ -1,11 +1,9 @@
 import {installAngularOwner} from './angular_owner_package';
 import * as vscode from 'vscode';
-import {randomBytes} from 'node:crypto';
 import {canonicalNativeIndependentLaunch,NativeIndependentAgentClient,type NativeIndependentLaunch} from './native_independent_agent';
 import {NativeIndependentBridge} from './native_independent_bridge';
 import {RpcProblem,type Scope} from './rpc';
 import type {NativeIndependentLaunchDetails} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
-const escape=(s:string)=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
 /** Real native ordinary chat. Native file pickers, exact review and auth method
  * selectors; untrusted provider text cannot supply paths or commands. */
 export class NativeIndependentPanel implements vscode.Disposable{
@@ -79,12 +77,9 @@ export class NativeIndependentPanel implements vscode.Disposable{
    });
    const subscriptions=[view.webview.onDidReceiveMessage(raw=>{if(this.current?.bridge===bridge&&vscode.workspace.isTrusted)void bridge.receive(raw)}),view.onDidDispose(()=>{if(this.current?.panel===view)this.close()})];
    this.current={panel:view,client:owned,bridge,subscriptions};owned.onClose(()=>{if(this.current?.client===owned)bridge.unavailable()});
-   const nonce=randomBytes(24).toString('base64'),source=view.webview.cspSource;
-   const asset=(name:string)=>escape(view.webview.asWebviewUri(vscode.Uri.joinPath(root,name)).toString());
-   const policy=`default-src 'none'; connect-src 'none'; img-src ${source}; style-src ${source} 'unsafe-inline'; frame-src 'none'; script-src ${source} 'nonce-${nonce}';`;
    const angular=await installAngularOwner(view.webview,root,'independent',locale,()=>alive()&&this.current?.client===owned);
    if(angular==='retired')return;
-   if(angular==='absent')view.webview.html=`<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escape(policy)}">${['gallery.css','research.css','rich-content.css','api-statistics.css','browser.css','native-independent.css'].map(f=>`<link rel="stylesheet" href="${asset(f)}">`).join('')}<title>Litshop</title></head><body class="native-independent-body"><main id="workspace"></main><script type="module" nonce="${nonce}" src="${asset('native-independent-index.js')}"></script></body></html>`;
+
   }catch(e){if(this.current?.client===client)this.close();else{panel?.dispose();await client?.dispose()}if(alive())throw e}
   finally{if(this.opening===cancel)this.opening=undefined;if(!this.current||this.current.client!==client)await client?.dispose();}
  }

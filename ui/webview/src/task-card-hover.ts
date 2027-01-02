@@ -1,5 +1,5 @@
-import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery} from './task-card-details.js';
-export type TaskCardDetailLoader=(query:TaskCardDetailQuery,signal:AbortSignal)=>Promise<TaskCardDetail|undefined>;
+import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery,type TaskCardDetailLoader} from './task-card-details.js';
+export type {TaskCardDetailLoader} from './task-card-details.js';
 const same=(a:TaskCardDetailQuery|undefined,b:TaskCardDetailQuery)=>!!a&&a.projectId===b.projectId&&a.generation===b.generation&&a.revision===b.revision&&a.taskId===b.taskId&&a.taskRevision===b.taskRevision;
 let nextId=0;
 /** One lazy, cancellable owner-hover at a time. A successful exact response

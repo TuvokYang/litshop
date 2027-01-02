@@ -1,7 +1,7 @@
 // Preserve the actual toolbar controls across mode changes and dismissal.
 // Menu entry availability is evaluated from the host's current projection.
-export type MenuEntry={zh:string;en:string;action?:'library'|'research'|'inspector'|'agent-settings'};
-export type Menu={zh:string;en:string;entries:MenuEntry[]};
+import type {Menu,MenuEntry} from './workbench-menu-contract.js';
+export type {Menu,MenuEntry} from './workbench-menu-contract.js';
 export class BrowserMenubar{
  private index?:number;
  private drops:HTMLElement[]=[];

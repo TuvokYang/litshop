@@ -37,6 +37,7 @@
               "../static/browser.css",
               "../static/projected-conveyor.css",
               "../static/rich-content.css",
+              "../static/api-statistics.css",
               "src/styles.css"
             ],
             "aot": true
@@ -122,6 +123,33 @@
               },
               "outputPath": "dist-owners/native-reader-owner",
               "tsConfig": "tsconfig.owners.json"
+            },
+            "native-workbench-owner": {
+              "browser": "src/entries/native-workbench.ts",
+              "index": {
+                "input": "src/entries/native-workbench.html",
+                "output": "browser.html"
+              },
+              "outputPath": "dist-owners/native-workbench-owner",
+              "tsConfig": "tsconfig.owners.json"
+            },
+            "synthetic-fixture": {
+              "browser": "src/features/research-fixture-owner/entry.ts",
+              "index": {
+                "input": "src/features/research-fixture-owner/entry.html",
+                "output": "synthetic-agent.html"
+              },
+              "outputPath": "dist-owners/synthetic-fixture",
+              "tsConfig": "tsconfig.fixtures.json"
+            },
+            "independent-fixture": {
+              "browser": "src/entries/independent-fixture.ts",
+              "index": {
+                "input": "src/entries/independent-fixture.html",
+                "output": "independent-agent.html"
+              },
+              "outputPath": "dist-owners/independent-fixture",
+              "tsConfig": "tsconfig.fixtures.json"
             }
           },
           "defaultConfiguration": "production"

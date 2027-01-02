@@ -1,9 +1,9 @@
 import {afterNextRender, ChangeDetectionStrategy, Component, DestroyRef, effect, ElementRef, inject, input, output, untracked, viewChild} from '@angular/core';
-import type {BoardGraphProjection} from '../../../../src/research-board-shell.js';
-import type {BoardStreamRecord} from '../../../../src/research-board-events.js';
+import type {BoardGraphProjection} from '../../../../src/board-projection.js';
+import type {BoardStreamRecord} from '../../../../src/board-event-journal.js';
 import {BoardSignalOverlayComponent} from './signal-overlay';
 import {BoardHoverDetailComponent,BoardHoverAnchorDirective} from './hover-detail';
-import type {TaskCardDetailLoader} from '../../../../src/task-card-hover.js';
+import type {TaskCardDetailLoader} from '../../../../src/task-card-details.js';
 import {ResearchBoardCard} from './research-board-card.js';
 import {ResearchGraphStore,type BoardCardView,type BoardSelection,type BoardLocale} from './research-graph-store.js';
 

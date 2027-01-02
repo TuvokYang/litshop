@@ -8,7 +8,7 @@
   --lit-modal-render-width: min(var(--lit-modal-width), calc(100vw - 24px));
   position: fixed;
   inset: auto;
-  top: 50%;
+  top: var(--lit-modal-center-y, 50%);
   left: clamp(calc(12px + var(--lit-modal-render-width) / 2), var(--lit-modal-center-x, 50vw), calc(100vw - 12px - var(--lit-modal-render-width) / 2));
   transform: translate(-50%, -50%);
   margin: 0;
@@ -144,3 +144,30 @@
   cursor: default;
   opacity: .5;
 }
+
+/* Exact original API dialog variant. Other modal sizes/header/footer remain
+   untouched. Chart rules are provided by static/api-statistics.css. */
+.lit-modal[data-size='statistics'] {
+  --lit-modal-width: 590px;
+  --lit-modal-height: 530px;
+  height: fit-content;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px 12px;
+  text-align: left;
+  line-height: 1.4;
+  font-family: ui-monospace,SFMono-Regular,Consolas,monospace,system-ui;
+  font-size: 13px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.lit-modal[data-size='statistics'][open] { display: block; }
+.lit-modal[data-size='statistics']::backdrop { background: rgb(20 22 26 / 26%); }
+.lit-modal[data-size='statistics'] .lit-modal-header {
+  height: auto; min-height: 0; padding: 0; gap: 8px;
+  background: transparent; justify-content: space-between;
+}
+.lit-modal[data-size='statistics'] .lit-modal-title { font-size: 16px; font-weight: 400; }
+.lit-modal[data-size='statistics'] .lit-modal-close { width: 28px; min-height:26px; padding: 2px; border-radius:3px; }
+.lit-modal[data-size='statistics'] .lit-modal-close svg { width: 16px; height: 16px; }
+.lit-modal[data-size='statistics'] .lit-modal-body { overflow: visible; padding: 0; }

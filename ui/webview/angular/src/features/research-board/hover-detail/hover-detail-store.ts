@@ -1,9 +1,9 @@
 import {DestroyRef,inject,Injectable,signal} from '@angular/core';
-import type {BoardGraphProjection,BoardNodeInput} from '../../../../../src/research-board-shell.js';
-import {boardCardPresentation,boardCoordinatorPresentation} from '../../../../../src/research-board-graph.js';
+import type {BoardGraphProjection,BoardNodeInput} from '../../../../../src/board-projection.js';
+import {boardCardPresentation,boardCoordinatorPresentation} from '../../../../../src/board-card-presentation.js';
 import {decodeCoordinatorSnapshot} from '../../../../../src/coordinator-presentation.js';
 import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail} from '../../../../../src/task-card-details.js';
-import type {TaskCardDetailLoader} from '../../../../../src/task-card-hover.js';
+import type {TaskCardDetailLoader} from '../../../../../src/task-card-details.js';
 import {taskDisplayTitle,type TodoRow} from '../../../../../src/contracts.js';
 
 type Locale='zh-CN'|'en-US';

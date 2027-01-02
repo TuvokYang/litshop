@@ -1,0 +1,21 @@
+@if(owner;as service){
+ @if(service.view();as vm){
+  @if(vm.visible&&vm.local;as local){
+   <section class="native-task-composer">
+    <div class="native-composer-actions">
+     @if(vm.canConnect){<button type="button" (click)="service.dispatch(vm.scope,'connect')">{{vm.connectLabel}}</button>}
+     <span class="spacer"></span>
+     @if(vm.canClose){<button litIconButton iconSrc="icons/close.svg" [label]="vm.closeLabel" (click)="service.dispatch(vm.scope,'close')"></button>}
+    </div>
+    <div class="composer-body">
+     @for(inputScope of [local];track inputScope.epoch){
+      <textarea rows="3" maxlength="131072" [ngModel]="vm.draft" (ngModelChange)="service.edit(inputScope,$event)" [readOnly]="vm.readOnly"
+        [placeholder]="vm.placeholder" [attr.aria-label]="vm.placeholder" (compositionstart)="service.composition(inputScope,true)" (compositionend)="service.composition(inputScope,false)" (keydown)="service.shortcut(vm.scope,$event)"></textarea>
+     }
+     <div class="composer-input-actions"><span class="spacer"></span><button litIconButton [iconSrc]="vm.sendIcon" [label]="vm.sendLabel" [disabled]="!vm.sendEnabled" (click)="service.dispatch(vm.scope,vm.sendOperation)"></button></div>
+    </div>
+    <div class="composer-toolbar" role="status">{{vm.hint}}</div>
+   </section>
+  }
+ }
+}

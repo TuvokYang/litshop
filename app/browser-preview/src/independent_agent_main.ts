@@ -6,7 +6,7 @@ async function main(){
  if(process.argv.length!==2||process.env.LITSHOP_DEV_INDEPENDENT_AGENT!=='1')throw Error('Explicit standalone fixture owner opt-in required');
  const executable=process.env.LITSHOP_PREVIEW_DAEMON,fixtureRoot=process.env.LITSHOP_INDEPENDENT_FIXTURE_ROOT,rawPort=process.env.LITSHOP_INDEPENDENT_PORT;
  if(!executable||!fixtureRoot||!rawPort||!(/^[1-9][0-9]{0,4}$/.test(rawPort))||Number(rawPort)>65535)throw Error('Explicit standalone fixture-only startup configuration required');
- const preview=await openIndependentAgentPreview({executable,fixtureRoot,assets:path.resolve(__dirname,'../../../ui/webview/dist'),port:Number(rawPort)});
+ const preview=await openIndependentAgentPreview({executable,fixtureRoot,assets:path.resolve(__dirname,'../../../ui/webview/angular/dist-owners/independent-fixture/browser'),port:Number(rawPort)});
  try{
   // Private generated fixture only. Never put the token in stdout, an HTTP
   // URL query, a normal preview page or a user-facing chat log.

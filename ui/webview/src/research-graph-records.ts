@@ -3,9 +3,8 @@
 import type {GraphControlSummary,ProgressTaskRow,Role} from './contracts.js';
 import {taskDisplayTitle} from './contracts.js';
 const roles:Record<Role,string>={coordinator:'协调器',executor:'执行器',verifier:'验证器',reviewer:'审查器',writer:'写作',researcher:'研究器'};
-export function graphRevisionLabel(pin:{projectGeneration:string;graphRevision:string}|undefined,actual:string|undefined,generation:string){
- const out:string[]=[];if(pin)out.push((pin.projectGeneration===generation?'固定':'旧代固定')+' v'+pin.graphRevision);if(actual)out.push('实际 v'+actual);return out.join(' / ');
-}
+import {graphRevisionLabel} from './graph-record-labels.js';
+export {graphRevisionLabel} from './graph-record-labels.js';
 export function createGraphRecordsDialog(doc:Document,scope:GraphControlSummary,tasks:readonly ProgressTaskRow[],generation:string,partial:boolean){
  const node=<K extends keyof HTMLElementTagNameMap>(tag:K,css='',text='')=>{const e=doc.createElement(tag);e.className=css;e.textContent=text;return e;};
  const dialog=node('dialog','graph-records-dialog'),header=node('header','graph-records-header'),title=node('span','','研究图记录'),close=node('button','graph-records-close','×');close.type='button';close.setAttribute('aria-label','关闭');

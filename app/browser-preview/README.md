@@ -2,7 +2,7 @@
 
 Development-only localhost bridge for the canonical shared Webview components. This is **not** a network API or a new production backend. It starts one real read-only `litshopd` child through the existing typed, framed Protobuf client. The frontend receives actual bounded library and persisted research progress projections, never fixture JavaScript or fabricated transcripts. Writes, Agent actions, arbitrary file opens and provider credentials are not exposed.
 
-Use an isolated development fixture (never your regular user library). Explicitly prepare a canonical directory with a real initialized `library/`, optional real `studies/` and `.litshop-preview.json` containing exactly `{"version":1,"purpose":"litshop-dev-preview"}`. Keep the fixture independent from normal library storage. The repository's locked `app/vscode` dependencies and shared WebView renderer dependencies are local; install once with `npm --prefix app/vscode ci --ignore-scripts` and `npm --prefix ui/webview ci --ignore-scripts`.
+Use an isolated development fixture (never your regular user library). Explicitly prepare a canonical directory with a real initialized `library/`, optional real `studies/` and `.litshop-preview.json` containing exactly `{"version":1,"purpose":"litshop-dev-preview"}`. Keep the fixture independent from normal library storage. The repository's locked `app/vscode` dependencies and shared WebView renderer dependencies are local; install once with `npm --prefix app/vscode ci --ignore-scripts` and `npm --prefix ui/webview ci --ignore-scripts` and `npm --prefix ui/webview/angular ci --ignore-scripts`.
 
 ```bash
 LITSHOP_PREVIEW_DAEMON=/absolute/build/litshopd \
@@ -18,7 +18,7 @@ The source can also run its same-process HTTP + genuine daemon verification usin
 
 ## Live local asset reload
 
-The dev process watches only the official shared `ui/webview/src`, `static` and icon source directories plus `tsconfig.json`, `build.mjs` and `package-lock.json`. CSS-only edits atomically replace the validated static snapshot; TypeScript edits are compiled and bundled by the locked local builder into a temporary output directory and published as one successful bounded production closure. A failed compile preserves the previous bundle without touching the real daemon. The same-origin `GET /api/preview/assets-version` requires the normal preview header and reports only two opaque SHA-256 versions. Fixed CSS assets accept only the `?v=<64hex>` cache-busting query; arbitrary query, path and fixture assets remain denied. The browser checks for these revisions and refreshes CSS or reloads the real page as appropriate; no WebSocket, network listener or daemon restart is involved.
+Set `LITSHOP_PREVIEW_ANGULAR_WATCH=1` to run the pinned Angular AOT watch builder. The bridge serves the last complete bounded asset closure; partial or failed builds retain the previous valid snapshot. The same-origin `GET /api/preview/assets-version` reports opaque SHA-256 versions. The Angular page reloads when a complete new revision is available. No remote listener or daemon restart is involved.
 
 ### Metadata lookup and reload
 
@@ -114,15 +114,14 @@ HOME, registry, catalog and workspace under it. Do not point it at existing
 owner storage. A real Windows or commercial ACP connection still requires
 the native owner approval/launch path, not this development fixture.
 
-## Angular migration preview (explicit local opt-in)
+## Angular preview (default)
 
 Install the pinned Angular dependencies and run
 `npm --prefix ui/webview/angular run build:preview` from the repository root.
-Build this preview server, set `LITSHOP_PREVIEW_ANGULAR=1` in the same existing
-development preview command, and open `/angular/`. The server publishes the
+Build this preview server and open `/angular/` (the root redirects automatically). The server publishes the
 bounded `dist-preview/browser` entry and its exactly reachable generated lazy
 chunks, along with the existing SVG registry. The page receives an exact
-read-only-owner marker. In the Angular opt-in mode, the root redirects to /angular/; old renderer
+read-only-owner marker. The root redirects to /angular/; old renderer
 resources are not served. Existing local origin / fixture restrictions remain in place. The Angular route assembles real scoped library and research
 board/history views; it does not admit native PDF/HTML file-reader, arbitrary
 files, or live model sessions.

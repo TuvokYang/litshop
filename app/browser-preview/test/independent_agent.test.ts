@@ -8,7 +8,7 @@ import {mkdtemp,realpath,rm,lstat,readdir,mkdir,writeFile,readFile} from 'node:f
 import {openIndependentAgentPreview,loadIndependentPreviewAssets} from '../src/independent_agent_server';
 import {verifyIndependentFixtureLaunch} from '../../vscode/src/independent_agent_client';
 import {decodeIndependentFixtureControl,decodeIndependentFixtureView,type IndependentFixtureView,type IndependentFixtureControl} from '../../../ui/webview/src/independent-agent-contract';
-const daemon=process.env.LITSHOP_PREVIEW_TEST_DAEMON,assets=path.resolve(__dirname,'../../../ui/webview/dist');
+const daemon=process.env.LITSHOP_PREVIEW_TEST_DAEMON,assets=path.resolve(__dirname,'../../../ui/webview/angular/dist-owners/independent-fixture/browser');
 const pause=(ms:number)=>new Promise(r=>setTimeout(r,ms));
 test('ordinary fixture wire rejects unscoped fields and noncanonical input',()=>{
  const v={viewId:randomUUID(),operation:'send',text:'中文'};
@@ -16,12 +16,12 @@ test('ordinary fixture wire rejects unscoped fields and noncanonical input',()=>
  for(const bad of [{...v,profileId:randomUUID()},{...v,argv:['run']},{...v,text:'测'.repeat(1366)},{...v,operation:'stop'},{...v,text:'\u0001'},{...v,viewId:'not-an-id'}])assert.equal(decodeIndependentFixtureControl(bad),undefined);
 });
 test('Independent preview loads the exact complete ESM asset closure without unrelated files',async()=>{
- const loaded=await loadIndependentPreviewAssets(assets),seen=new Set<string>(),pending=['independent-agent-preview.js'];
+ const loaded=await loadIndependentPreviewAssets(assets),seen=new Set<string>(),pending=['main.js'];
  while(pending.length){const name=pending.pop()!;if(seen.has(name))continue;seen.add(name);
   const asset=loaded.get('/'+name);assert(asset,'Missing module '+name);assert.equal(asset.type,'text/javascript; charset=utf-8');
-  for(const match of asset.bytes.toString('utf8').matchAll(/(?:from|import)\s*['"]\.\/([A-Za-z0-9_-]+\.js)['"]/g))pending.push(match[1]);
+  for(const match of asset.bytes.toString('utf8').matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/(chunk-[A-Z0-9]{6,32}\.js)['"]/g))pending.push(match[1]);
  }
- assert(seen.has('composer-popup.js')&&seen.has('research-evidence-dialog.js'));assert(!loaded.has('/package.json')&&!loaded.has('/browser.js'));
+ assert(seen.has('main.js')&&seen.size>1);assert(!loaded.has('/package.json')&&!loaded.has('/browser.js'));
 });
 function request(port:number,route:string,method='GET',headers:Record<string,string>={},data?:string){
  return new Promise<{status:number;headers:http.IncomingHttpHeaders;body:string}>((resolve,reject)=>{const req=http.request({hostname:'127.0.0.1',port,path:route,method,headers},res=>{const chunks:Buffer[]=[];res.on('data',b=>chunks.push(b));res.on('end',()=>resolve({status:res.statusCode!,headers:res.headers,body:Buffer.concat(chunks).toString('utf8')}))});req.on('error',reject);req.end(data)})
@@ -39,10 +39,10 @@ test('real ordinary ACP via private HTTP: send, stop, close, reopen normalized h
   const status=async()=>{const v=decodeIndependentFixtureView(ok(await get()));assert(v);return v};
   const until=async(pred:(s:IndependentFixtureView)=>boolean)=>{for(let i=0;i<200;i++){const v=await status();if(pred(v))return v;assert.notEqual(v.phase,'failed');await pause(25)}throw Error('Fixture actor deadline')};
   const control=(v:IndependentFixtureView,operation:IndependentFixtureControl['operation'],text?:string):IndependentFixtureControl=>({viewId:v.viewId,operation,...(text!==undefined?{text}:{})});
-  const page=await request(port,'/');assert.equal(page.status,200);assert(page.body.includes('非真实模型')&&page.body.includes('independent-agent-preview.js'));assert(!page.body.includes(token));
+  const page=await request(port,'/');assert.equal(page.status,200);assert(page.body.includes('非真实模型')&&page.body.includes('main.js'));assert(!page.body.includes(token));
   // Resolve the real browser ESM closure through the actual HTTP asset ACL,
   // including imports of the shared conversation/Markdown components.
-  const seen=new Set<string>();const visit=async(name:string)=>{if(seen.has(name))return;seen.add(name);const asset=await request(port,'/'+name);assert.equal(asset.status,200,name);assert(asset.headers['content-type']?.includes('javascript'));for(const match of asset.body.matchAll(/(?:from|import)\s*['"]\.\/([A-Za-z0-9_-]+\.js)['"]/g))await visit(match[1])};await visit('independent-agent-preview.js');assert(seen.has('independent-chat-view.js')&&seen.has('rich-content.js'));
+  const seen=new Set<string>();const visit=async(name:string)=>{if(seen.has(name))return;seen.add(name);const asset=await request(port,'/'+name);assert.equal(asset.status,200,name);assert(asset.headers['content-type']?.includes('javascript'));for(const match of asset.body.matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/(chunk-[A-Z0-9]{6,32}\.js)['"]/g))await visit(match[1])};await visit('main.js');assert(seen.has('main.js')&&seen.size>1);
   assert.equal((await request(port,'/api/independent-agent/status')).status,403);
   assert.equal((await request(port,'/api/independent-agent/status','GET',{...headers,Host:'evil.example'})).status,403);
   assert.equal((await request(port,'/api/independent-agent/status','GET',{...headers,'Sec-Fetch-Site':'cross-site'})).status,403);

@@ -1,5 +1,6 @@
 import {computed, Injectable, signal} from '@angular/core';
-import type {Menu,MenuEntry} from '../../../../src/browser-menubar.js';
+import type {NativeMenuAvailability,WorkbenchMenuAction} from '../../features/native-workbench/native-chrome-owner';
+import type {Menu,MenuEntry} from '../../../../src/workbench-menu-contract.js';
 
 export type ChromeLocale='zh-CN'|'en-US';
 export type MenuAction=NonNullable<MenuEntry['action']>;
@@ -18,17 +19,28 @@ const menus:readonly Menu[]=[
 export class MenubarStore{
   private language=signal<ChromeLocale>('zh-CN');
   private authority=signal<MenuAvailability|undefined>(undefined);
+  private nativeAuthority=signal<NativeMenuAvailability|undefined>(undefined);
   private index=signal<number|undefined>(undefined);
   private focus=signal<MenuFocus|undefined>(undefined);
   readonly open=this.index.asReadonly();
   readonly focusRequest=this.focus.asReadonly();
   readonly menus=computed(()=>{
-    const en=this.language()==='en-US',authority=this.authority();
-    return menus.map((menu,index)=>({index,title:en?menu.en:menu.zh,entries:menu.entries.map((entry,index)=>({index,label:en?entry.en:entry.zh,action:entry.action,disabled:!entry.action||!authority?.actions.includes(entry.action)}))}));
+    const en=this.language()==='en-US',authority=this.authority(),native=this.nativeAuthority();
+    if(native)return native.sections.map((section,index)=>({index,title:section.label,entries:section.groups.flatMap((group,g)=>group.map((row,i)=>({label:row.label,action:undefined,nativeAction:row.action,disabled:!row.enabled,groupStart:g>0&&i===0}))).map((row,index)=>({...row,index}))}));
+    return menus.map((menu,index)=>({index,title:en?menu.en:menu.zh,entries:menu.entries.map((entry,index)=>({index,label:en?entry.en:entry.zh,action:entry.action,nativeAction:undefined,groupStart:false,disabled:!entry.action||!authority?.actions.includes(entry.action)}))}));
   });
-  update(locale:ChromeLocale,authority:MenuAvailability,restore:boolean):void{
-    if(this.authority()!==authority||this.language()!==locale)this.close(restore);
-    this.authority.set(authority);this.language.set(locale);
+  update(locale:ChromeLocale,authority:MenuAvailability,restore:boolean,native?:NativeMenuAvailability):void{
+    const oldNative=this.nativeAuthority();
+    if(this.language()!==locale||!!oldNative!==!!native||!native&&this.authority()!==authority)this.close(restore);
+    // Real owner capability is asynchronous: keep the open native menu when
+    // only availability changes, never retain an old action grant.
+    this.authority.set(authority);this.nativeAuthority.set(native);this.language.set(locale);
+    const opened=this.index();if(native&&opened!==undefined&&!this.menus()[opened])this.close(restore);
+  }
+  activateNative(menu:number,index:number,current:NativeMenuAvailability):WorkbenchMenuAction|undefined{
+    const row=this.menus()[menu]?.entries[index];
+    if(this.index()!==menu||this.nativeAuthority()!==current||!row?.nativeAction||row.disabled||!current.actions.includes(row.nativeAction))return;
+    this.close(true);return row.nativeAction;
   }
   toggle(menu:number):void{if(this.index()===menu)this.close(true);else this.show(menu);}
   show(menu:number,edge:'first'|'last'='first'):void{
@@ -44,7 +56,7 @@ export class MenubarStore{
   triggerKey(menu:number,key:string):boolean{
     if(key==='ArrowDown'||key==='ArrowUp')this.show(menu,key==='ArrowUp'?'last':'first');
     else if(key==='ArrowRight'||key==='ArrowLeft'){
-      const next=(menu+(key==='ArrowRight'?1:menus.length-1))%menus.length;
+      const next=(menu+(key==='ArrowRight'?1:this.menus().length-1))%this.menus().length;
       if(this.index()!==undefined)this.show(next);else this.focus.set({menu:next});
     }else return false;
     return true;

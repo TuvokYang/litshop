@@ -4,6 +4,7 @@ import { BrowserChatHistory } from './browser-chat-history';
 import { WorkbenchLayoutComponent } from '../../shared/workbench-layout';
 import { WorkbenchMenubar } from '../../shared/workbench-chrome/workbench-menubar';
 import { WorkbenchNotifications } from '../../shared/workbench-chrome/workbench-notifications';
+import {NativeReaderChoices} from '../native-reader/native-reader-choices';
 import { LibraryPanel } from '../library/library-panel';
 import { ReadOnlyLibraryPort } from '../../core/read-only-library-port';
 import { BrowserWorkbenchStore } from './browser-workbench-store';
@@ -17,7 +18,7 @@ import { BrowserResearchView } from './browser-research-view';
   standalone:true,
   changeDetection:ChangeDetectionStrategy.OnPush,
   providers:[ReadOnlyLibraryPort,BrowserWorkbenchStore,WorkbenchPresentation],
-  imports:[Icon,IconButton,BrowserChatHistory,WorkbenchLayoutComponent,WorkbenchMenubar,WorkbenchNotifications,WorkbenchSidebarComponent,LibraryPanel,BrowserBoardPanel,BrowserResearchView],
+  imports:[Icon,IconButton,BrowserChatHistory,WorkbenchLayoutComponent,WorkbenchMenubar,WorkbenchNotifications,WorkbenchSidebarComponent,LibraryPanel,NativeReaderChoices,BrowserBoardPanel,BrowserResearchView],
   templateUrl:'./browser-workbench.html',
   styleUrl:'./browser-workbench.css',
 })

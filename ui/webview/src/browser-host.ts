@@ -5,7 +5,7 @@ import {decodeLibraryHostMessage,isItemRevision,type LibraryHostMessage,type Lib
 import {decodeHostMessage,type HostMessage,type ResearchSnapshot} from './contracts.js';
 import {decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapshot,type TaskHistorySnapshot} from './coordinator-history-presentation.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from './coordinator-presentation.js';
-import {boardSequence,decodeBoardEventBatch,type BoardEventBatch} from './research-board-events.js';
+import {boardSequence,decodeBoardEventBatch,type BoardEventBatch} from './board-event-journal.js';
 import {decodeHandoffHistory,decodeHandoffDetail,sameHandoffQuery,matchHandoffDetail,type HandoffHistory,type HandoffQuery,type HandoffDetailQuery} from './handoff-presentation.js';
 import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery} from './task-card-details.js';
 export interface BrowserCapabilities {version:1;readOnly:true;library:true;libraryMetadataSearch?:true;libraryPageRestore?:true;researchProgress:boolean;sealedResearchResultList?:true;independentChatRead?:true;independentChatCreate?:true;researchProgressEvents?:true;researchTaskDetails?:true;researchCoordinatorProgress?:true;researchCoordinatorHistory?:true;researchTaskHistory?:true;researchHandoffHistory?:true;researchBoardSignals?:true;researchEvidence?:true;researchProgressCoordinatorEvents?:true}

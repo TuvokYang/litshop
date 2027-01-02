@@ -1,7 +1,7 @@
 import {TestBed} from '@angular/core/testing';
 import {afterEach,describe,expect,it} from 'vitest';
-import type {BoardGraphProjection} from '../../../../../src/research-board-shell.js';
-import type {BoardEventBatch,BoardStreamRecord} from '../../../../../src/research-board-events.js';
+import type {BoardGraphProjection} from '../../../../../src/board-projection.js';
+import type {BoardEventBatch,BoardStreamRecord} from '../../../../../src/board-event-journal.js';
 import type {ActualSource,FrameDriver} from '../../../../../src/two-phase-conveyor.js';
 import {RESERVE_MS,ROLL_MS} from '../../../../../src/two-phase-conveyor.js';
 import {EVENT_TRACK_DRIVER,EVENT_TRACK_SOURCE,EventTrackStore} from './event-track-store.js';

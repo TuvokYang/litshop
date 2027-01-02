@@ -25,3 +25,41 @@ export async function angularLibraryAssets(root: string): Promise<ReadonlyMap<st
   files.set('/angular/index.html',asset);files.set('/angular/',asset);
   return files;
 }
+
+/** Last known valid AOT snapshot. Refresh only the reviewed build directory
+ * when an actual build changed its entry/main/style output. Partial writes
+ * retain the previous complete asset graph. */
+import {createHash} from 'node:crypto';
+type AngularVersion={version:1;cssRevision:string;jsRevision:string};
+function angularVersion(files:ReadonlyMap<string,Asset>):AngularVersion{
+ const css=createHash('sha256'),other=createHash('sha256');
+ for(const [name,asset] of [...files].sort(([a],[b])=>a.localeCompare(b))){
+  if(name==='/angular/')continue;
+  (name.endsWith('.css')?css:other).update(name+'\0'+asset.body.length+'\0').update(asset.body);
+ }
+ return {version:1,cssRevision:css.digest('hex'),jsRevision:other.digest('hex')};
+}
+export class LiveAngularAssets{
+ private updating?:Promise<void>;
+ private constructor(private readonly root:string,private files:ReadonlyMap<string,Asset>,private stamp:string,private current:AngularVersion){}
+ private static async fingerprint(root:string){
+  return (await Promise.all(['index.html','main.js','styles.css'].map(async name=>{const file=await plainPath(path.join(root,name),'file'),s=await lstat(file);return s.mtimeMs+':'+s.size;}))).join('/');
+ }
+ static async open(root:string){
+  const stamp=await this.fingerprint(root),files=await angularLibraryAssets(root);
+  if(stamp!==await this.fingerprint(root))throw Error('Angular build changed during startup');
+  return new LiveAngularAssets(root,files,stamp,angularVersion(files));
+ }
+ get(name:string){return this.files.get(name);}
+ get version(){return this.current;}
+ async refresh(){
+  if(this.updating)return this.updating;
+  const job=(async()=>{try{
+   const stamp=await LiveAngularAssets.fingerprint(this.root);if(stamp===this.stamp)return;
+   const files=await angularLibraryAssets(this.root);
+   if(stamp!==await LiveAngularAssets.fingerprint(this.root))return;
+   this.files=files;this.current=angularVersion(files);this.stamp=stamp;
+  }catch{/* AOT watch still writing or failed: retain the complete last snapshot. */}})();
+  this.updating=job;try{await job;}finally{if(this.updating===job)this.updating=undefined;}
+ }
+}

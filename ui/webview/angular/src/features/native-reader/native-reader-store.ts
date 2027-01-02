@@ -72,6 +72,11 @@ export class NativeReaderStore {
   const ticket=Object.freeze({serial:++this.serial,ownerEpoch:this.ready()?this.ownerEpoch():-1,row:Object.freeze({...row}),requireSealed:snapshot.resultListing===true});
   this.read=ticket;return ticket;
  }
+ /** An aborted/failed native read may retire only its own ticket. A late
+  * failure must not hide the newer selected-row choices. */
+ retireSelection(ticket:ReaderSelectionTicket):void{
+  if(this.read===ticket)this.invalidateBeforeRead();
+ }
  /** Accept only the actual reply for the still-held physical read request.
   * Return existing metadata format so no ordinary LibraryView validator or
   * renderer ever needs to trust the private native extension. */

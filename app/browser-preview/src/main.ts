@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {spawn} from 'node:child_process';
 import {openPreview} from './server';
 import {launchOptions} from './launch_options';
 async function main(){
@@ -9,11 +10,13 @@ async function main(){
   const independent=process.env.LITSHOP_PREVIEW_INDEPENDENT_CHATS;
   if(independent!==undefined&&independent!=='read'&&independent!=='create')throw Error('Invalid reviewed standalone chat opt-in');
   const shared=path.resolve(__dirname,'../../../ui/webview');
-  const angular=process.env.LITSHOP_PREVIEW_ANGULAR;
-  if(angular!==undefined&&angular!=='0'&&angular!=='1')throw Error('Invalid Angular preview opt-in');
-  const compiler=path.resolve(__dirname,'../../vscode/node_modules/typescript/lib/tsc.js');
-  const preview=await openPreview({daemon,root,history:history==='1',independent,assets:path.join(shared,'dist'),...(angular==='1'?{angularAssets:path.join(shared,'angular/dist-preview/browser')}:{}),watchSource:{root:shared,compiler,onBuild:ok=>{if(!ok)process.stderr.write('Preview assets kept last successful version.\n');}},port,visibleOrigin,diagnostics:process.env.LITSHOP_PREVIEW_DIAGNOSTICS==='1',locale:process.env.LITSHOP_PREVIEW_LOCALE==='en-US'?'en-US':'zh-CN'});
+  const angular=process.env.LITSHOP_PREVIEW_ANGULAR;if(angular!==undefined&&angular!=='1')throw Error('Angular is the only interactive preview renderer');
+  const angularRoot=path.join(shared,'angular');
+  const preview=await openPreview({daemon,root,history:history==='1',independent,assets:path.join(shared,'dist'),angularAssets:path.join(angularRoot,'dist-preview/browser'),port,visibleOrigin,diagnostics:process.env.LITSHOP_PREVIEW_DIAGNOSTICS==='1',locale:process.env.LITSHOP_PREVIEW_LOCALE==='en-US'?'en-US':'zh-CN'});
+  const watch=process.env.LITSHOP_PREVIEW_ANGULAR_WATCH;
+  const builder=watch==='1'?spawn(process.execPath,[path.join(angularRoot,'node_modules/@angular/cli/bin/ng.js'),'build','--configuration','production,workbench-preview','--watch','--progress=false'],{cwd:angularRoot,stdio:'inherit'}):undefined;
+  builder?.on('error',()=>process.stderr.write('Angular watch unavailable; keeping last successful build.\n'));
   process.stdout.write(`Litshop development preview: http://127.0.0.1:${preview.port}\n`);
-  const stop=()=>{void preview.close().then(()=>process.exit(0),()=>process.exit(1));};process.once('SIGINT',stop);process.once('SIGTERM',stop);
+  const stop=()=>{builder?.kill();void preview.close().then(()=>process.exit(0),()=>process.exit(1));};process.once('SIGINT',stop);process.once('SIGTERM',stop);
 }
 void main().catch(()=>{console.error('Litshop preview unavailable. Check explicit marked development fixture, daemon and built browser assets.');process.exitCode=1;});

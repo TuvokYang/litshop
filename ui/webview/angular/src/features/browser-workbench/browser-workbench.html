@@ -1,7 +1,7 @@
 <lit-workbench-layout [mode]="workbench.mode()" [surface]="presentation.surface()" [hasInspector]="false">
   <div workbench-header class="angular-workbench-header">
     <div class="browser-mark"><img litIcon class="browser-glyph" src="icons/app-mark.svg"></div>
-    <lit-workbench-menubar [locale]="workbench.locale()" [availability]="presentation.menu()" (activated)="presentation.menuAction($event)" />
+    <lit-workbench-menubar [locale]="workbench.locale()" [availability]="presentation.menu()" [nativeAvailability]="presentation.nativeMenu()" (activated)="presentation.menuAction($event)" />
   </div>
   <div workbench-rail class="angular-workbench-rail" aria-label="工作台">
     @for(item of presentation.rail();track item.mode){
@@ -14,7 +14,7 @@
   <div workbench-main class="browser-content angular-workbench-main" [class.angular-inspector-hidden]="!presentation.inspectorVisible()">
     @if(workbench.mode()==='library'){
       @for(scope of workbench.libraryScopes();track scope.epoch){
-        <lit-library-panel [message]="scope.message" (intent)="workbench.libraryIntent($event,scope.epoch)" />
+        <lit-library-panel [message]="scope.message" (intent)="workbench.libraryIntent($event,scope.epoch)"><lit-native-reader-choices library-inspector-extra [locale]="workbench.locale()" /></lit-library-panel>
       }
     }@else {
       @switch(workbench.researchView()){

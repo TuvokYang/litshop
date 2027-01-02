@@ -1,8 +1,8 @@
 import { DestroyRef, Injectable, inject, signal } from '@angular/core';
-import { projectBoardEvents, type BoardEventBatch, type BoardStreamRecord } from '../../../../src/research-board-events.js';
-import { projectBoardProjection, type BoardGraphProjection } from '../../../../src/research-board-shell.js';
+import { projectBoardEvents, type BoardEventBatch, type BoardStreamRecord } from '../../../../src/board-event-journal.js';
+import { projectBoardProjection, type BoardGraphProjection } from '../../../../src/board-projection.js';
 import type { ActualSource, StreamRect } from '../../../../src/two-phase-conveyor.js';
-import type {TaskCardDetailLoader} from '../../../../src/task-card-hover.js';
+import type {TaskCardDetailLoader} from '../../../../src/task-card-details.js';
 import { BrowserWorkbenchStore } from './browser-workbench-store';
 
 const rect = (value: DOMRect): StreamRect => ({left:value.left,top:value.top,width:value.width,height:value.height});
@@ -16,6 +16,10 @@ export class BoardPanelService {
   private readonly lifetime=inject(DestroyRef);
   private readonly measure=signal(0);
   readonly availableHeight=this.measure.asReadonly();
+  private readonly eventBatch=signal<BoardEventBatch|null>(null);
+  readonly events=this.eventBatch.asReadonly();
+  readonly snapshot=this.owner.projectSnapshot;
+  readonly coordinator=this.owner.coordinator;
   readonly detailLoader:TaskCardDetailLoader=(query,signal)=>this.owner.taskCardDetails(query,signal);
   private closed=false;
   private timer?:ReturnType<typeof setTimeout>;
@@ -82,7 +86,7 @@ export class BoardPanelService {
             }).catch(()=>{}).finally(()=>{this.pendingVisuals--;});
           }
         }
-        this.accepted=true;this.cursor=batch.highWaterSequence;
+        this.eventBatch.set(batch);this.accepted=true;this.cursor=batch.highWaterSequence;
       }
       later();
     };

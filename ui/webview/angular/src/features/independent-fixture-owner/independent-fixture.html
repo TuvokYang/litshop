@@ -1,0 +1,34 @@
+@if(store.view();as vm){
+ <section class="research-view mock-chat independent-chat">
+   <div class="independent-fixture-mark"><span>独立 ACP 验收 · 非真实模型</span><span id="agent-phase" role="status">{{vm.phase}}</span></div>
+   <header class="independent-chat-header">
+    <img litIcon src="icons/chat.svg" class="glyph"><span class="independent-chat-title">{{vm.title}}</span>
+    @if(vm.scope){
+      <span class="independent-chat-workspace"><img litIcon src="icons/folder.svg" class="glyph"><span>{{vm.workspace}}</span></span>
+      <button litIconButton class="iconbtn ghost" iconSrc="icons/refresh.svg" iconClass="glyph" label="刷新对话记录" [disabled]="!vm.canRefresh" (click)="store.refresh(vm.scope)"></button>
+      <button type="button" class="ghost" [disabled]="!vm.canConnectOrClose" (click)="store.dispatch(vm.scope,vm.connectionOperation)">{{vm.connectionLabel}}</button>
+    }
+   </header>
+   <div class="conversation-pane">
+    <div #conversation class="conversation" role="log" (scroll)="store.recordScroll(conversation)">
+      @if(!vm.messages.length&&!vm.live){
+       <div class="empty-chat"><span class="chat-symbol"><img litIcon src="icons/chat.svg" class="glyph"></span><div class="independent-chat-empty-title">{{vm.title}}</div><p>{{vm.ready?'还没有对话记录':vm.phase}}</p></div>
+      }
+      @for(message of vm.messages;track message.messageIndex){
+        <article class="message" [class.human]="message.human" [class.api-result]="!message.human" [attr.aria-label]="message.human?'用户消息':'API 回复'">
+          <lit-message-body class="message-body" [blocks]="message.blocks"></lit-message-body>
+        </article>
+      }
+      @if(vm.live;as live){<article class="message api-result" aria-label="正在回复"><lit-message-body class="message-body" [blocks]="live"></lit-message-body></article>}
+    </div>
+   </div>
+   <div class="composer-shell" [class.independent-chat-unavailable]="!vm.scope">
+    <div class="composer">
+      <textarea rows="3" aria-label="对话输入" placeholder="输入消息" maxlength="4096" [disabled]="!vm.scope" [readOnly]="vm.readOnly" [ngModel]="vm.draft" (ngModelChange)="store.editDraft($event)"
+       (compositionstart)="store.composition(true)" (compositionend)="store.composition(false)" (keydown)="store.keydown(vm.scope,$event)"></textarea>
+      <div class="composer-input-actions"><span class="composer-hint">{{vm.hint}}</span><span class="spacer"></span><button litIconButton class="iconbtn ghost" iconClass="glyph" [iconSrc]="vm.sendIcon" [label]="vm.sendLabel" [disabled]="!vm.canSend" (click)="store.dispatch(vm.scope,vm.operation)"></button></div>
+    </div>
+    <div class="composer-toolbar">@if(vm.feedback){<span class="independent-chat-feedback" role="status">{{vm.feedback}}</span>}</div>
+   </div>
+ </section>
+}

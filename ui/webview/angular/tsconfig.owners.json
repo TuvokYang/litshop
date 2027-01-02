@@ -10,7 +10,8 @@
     "src/entries/independent.ts",
     "src/entries/native-research.ts",
     "src/entries/quick-history.ts",
-    "src/entries/native-reader.ts"
+    "src/entries/native-reader.ts",
+    "src/entries/native-workbench.ts"
   ],
   "include": [
     "src/**/*.d.ts"

@@ -2,8 +2,8 @@ import { DOCUMENT } from '@angular/common';
 import {
   ChangeDetectionStrategy, Component, DestroyRef, afterNextRender, effect, inject, input, signal, untracked,
 } from '@angular/core';
-import type { BoardGraphProjection } from '../../../../../src/research-board-shell.js';
-import type { BoardStreamRecord } from '../../../../../src/research-board-events.js';
+import type { BoardGraphProjection } from '../../../../../src/board-projection.js';
+import type { BoardStreamRecord } from '../../../../../src/board-event-journal.js';
 import type { TopologyLayout } from '../../../../../src/topology-layout.js';
 import { SignalOverlayStore } from './signal-overlay-store';
 

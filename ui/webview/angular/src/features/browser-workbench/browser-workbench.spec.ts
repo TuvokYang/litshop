@@ -77,7 +77,9 @@ describe.skipIf(!research)('Actual Angular workbench research shell',()=>{
    const card=[...(graph?.querySelectorAll<HTMLButtonElement>('[data-board-node]')??[])].find(b=>b.dataset['boardNode']==='task:'+task!.id);
    expect(card).toBeDefined();card!.click();
    await wait(()=>store.researchView()==='task'&&store.taskSnapshot()?.taskId===task!.id);
-   expect(root.querySelector('lit-browser-research-view')).not.toBeNull();
+   const retainedTaskView=root.querySelector('lit-browser-research-view');expect(retainedTaskView).not.toBeNull();
+   await store.selectTask(task!.id,false);await wait(()=>store.researchView()==='task'&&store.taskSnapshot()?.taskId===task!.id);
+   expect(root.querySelector('lit-browser-research-view')).toBe(retainedTaskView);
    expect(root.querySelector('textarea')).toBeNull(); // this actual daemon is read-only
   }finally{fixture.destroy();width.mockRestore();height.mockRestore();}
  },30000);

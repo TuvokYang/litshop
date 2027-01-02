@@ -5,16 +5,17 @@ import { ResearchConversation } from '../research-conversation';
 import {HandoffCards,HandoffEvidenceStore,HANDOFF_EVIDENCE_PORT} from '../handoff-evidence';
 import {decodeCoordinatorSnapshot} from '../../../../src/coordinator-presentation.js';
 import {BrowserHandoffPort} from './browser-handoff-port';
+import {NativeTaskComposer} from '../native-workbench/native-task-owner';
 import { BrowserWorkbenchStore } from './browser-workbench-store';
 
 @Component({
   selector:'lit-browser-research-view',
   standalone:true,
-  imports:[ResearchConversation,HandoffCards],
+  imports:[ResearchConversation,HandoffCards,NativeTaskComposer],
   providers:[HandoffEvidenceStore,BrowserHandoffPort,{provide:HANDOFF_EVIDENCE_PORT,useExisting:BrowserHandoffPort},{provide:RESEARCH_COMPOSER_HOST,useExisting:forwardRef(()=>BrowserResearchView)}],
   changeDetection:ChangeDetectionStrategy.OnPush,
-  template:'<lit-research-conversation [snapshot]="snapshot()" [coordinator]="coordinator()" [history]="history()"><lit-handoff-cards conversation-message-extra /></lit-research-conversation>',
-  styles:':host{display:flex;min-height:0;min-width:0;flex:1;width:100%;height:100%}lit-research-conversation{flex:1;min-height:0}',
+  template:'<lit-research-conversation [snapshot]="snapshot()" [coordinator]="coordinator()" [history]="history()"><lit-handoff-cards conversation-message-extra /></lit-research-conversation><lit-native-task-composer />',
+  styles:':host{display:flex;flex-direction:column;min-height:0;min-width:0;flex:1;width:100%;height:100%}lit-research-conversation{flex:1;min-height:0}',
 })
 export class BrowserResearchView{
   readonly epoch=input.required<number>();

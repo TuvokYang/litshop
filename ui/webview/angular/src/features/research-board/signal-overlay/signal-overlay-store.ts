@@ -1,7 +1,7 @@
 import { DOCUMENT } from '@angular/common';
 import { DestroyRef, Injectable, InjectionToken, inject, signal } from '@angular/core';
-import { boardSequence, type BoardSignalVisual, type BoardStreamRecord } from '../../../../../src/research-board-events.js';
-import type { BoardGraphProjection } from '../../../../../src/research-board-shell.js';
+import { boardSequence, type BoardSignalVisual, type BoardStreamRecord } from '../../../../../src/board-event-journal.js';
+import type { BoardGraphProjection } from '../../../../../src/board-projection.js';
 import { decodeHandoffRoute } from '../../../../../src/handoff-presentation.js';
 import { routeTopologyEdge, type TopologyLayout } from '../../../../../src/topology-layout.js';
 import { sampleSignalPath, signalBubble, type SignalBubble } from './signal-path';

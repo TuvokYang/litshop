@@ -1,22 +1,23 @@
+@let vm=store.view();
 <span class="spacer"></span>
-@let transient=store.transient();
+@let transient=vm.transient;
 <span class="browser-status" role="status" [hidden]="!transient" [attr.data-severity]="transient?.severity">{{transient?.text}}</span>
-<button litIconButton class="browser-notification" iconClass="browser-glyph" [iconSrc]="store.icon()" [label]="store.copy().title"
-        [attr.data-severity]="store.badge()" [attr.aria-expanded]="store.open()" (click)="store.toggle()"></button>
-@if(store.open()){
- <div class="browser-notification-history" role="region" [attr.aria-label]="store.copy().history">
+<button litIconButton class="browser-notification" iconClass="browser-glyph" [iconSrc]="vm.icon" [label]="vm.label" [disabled]="!vm.available||vm.pending"
+        [attr.data-severity]="vm.badge" [attr.aria-expanded]="vm.open" (click)="store.toggle($event)"></button>
+@if(vm.open){
+ <div class="browser-notification-history" role="region" [attr.aria-label]="vm.copy.history">
   <div class="browser-notification-header">
    <img litIcon src="icons/bell.svg" class="browser-glyph">
-   <span class="browser-notification-title">{{store.copy().title}} ({{store.rows().length}})</span>
+   <span class="browser-notification-title">{{vm.copy.title}} ({{vm.rows.length}})</span>
    <button litIconButton class="browser-notification-action" iconClass="browser-glyph" iconSrc="icons/bell-off.svg"
-           data-notification-action="mute" [label]="store.muted()?store.copy().unmute:store.copy().mute" [attr.aria-pressed]="store.muted()" (click)="store.mute()"></button>
+           data-notification-action="mute" [label]="vm.muted?vm.copy.unmute:vm.copy.mute" [attr.aria-pressed]="vm.muted" [disabled]="vm.pending" (click)="store.mute($event)"></button>
    <button litIconButton class="browser-notification-action" iconClass="browser-glyph" iconSrc="icons/trash.svg" data-notification-action="clear"
-           [label]="store.copy().clear" [disabled]="!store.rows().length" (click)="clear()"></button>
+           [label]="vm.copy.clear" [disabled]="!vm.rows.length||vm.pending" (click)="clear($event)"></button>
    <button litIconButton class="browser-notification-action" iconClass="browser-glyph" iconSrc="icons/close.svg" data-notification-action="close"
-           [label]="store.copy().close" (click)="store.hide(true)"></button>
+           [label]="vm.copy.close" [disabled]="vm.pending" (click)="store.toggle($event,true)"></button>
   </div>
   <div class="browser-notification-list">
-   @for(row of store.rows();track row.id){
+   @for(row of vm.rows;track row.id){
     <div class="browser-notification-row">
      <span class="browser-notification-severity" [attr.data-severity]="row.severity" aria-hidden="true"></span>
      <div class="browser-notification-details">
@@ -24,9 +25,9 @@
       <div class="browser-notification-meta"><span>{{row.source}}</span><time>{{row.time}}</time></div>
      </div>
      <button litIconButton class="browser-notification-action" iconClass="browser-glyph" iconSrc="icons/close.svg"
-       data-notification-action="remove" [attr.data-notification-row]="row.id" [label]="store.copy().remove" (click)="remove(row.id)"></button>
+       data-notification-action="remove" [attr.data-notification-row]="row.id" [label]="vm.copy.remove" [disabled]="vm.pending" (click)="remove(row.id,$event)"></button>
     </div>
-   }@empty{<span class="browser-notification-empty">{{store.copy().empty}}</span>}
+   }@empty{<span class="browser-notification-empty">{{vm.copy.empty}}</span>}
   </div>
  </div>
 }

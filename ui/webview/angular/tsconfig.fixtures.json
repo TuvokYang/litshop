@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "outDir": "./dist/out-tsc/fixtures"
+  },
+  "files": [
+    "src/features/research-fixture-owner/entry.ts",
+    "src/entries/independent-fixture.ts"
+  ],
+  "include": [
+    "src/**/*.d.ts"
+  ],
+  "exclude": [
+    "src/**/*.spec.ts"
+  ]
+}

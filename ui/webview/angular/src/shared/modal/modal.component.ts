@@ -15,7 +15,7 @@ import {
 } from '@angular/core';
 
 export type ModalCloseReason = 'apply' | 'cancel' | 'close' | 'escape' | 'backdrop' | 'external';
-export type ModalSize = 'compact' | 'regular' | 'wide';
+export type ModalSize = 'compact' | 'regular' | 'wide' | 'statistics';
 
 /**
  * Modal shell, not an application service. A parent owns its transaction and
@@ -46,6 +46,12 @@ export class ModalComponent {
   readonly resolvedCenterX = computed(() => {
     const x = this.centerX();
     return x !== null && Number.isFinite(x) ? x + 'px' : null;
+  });
+  /** Optional measured vertical center for an anchored modal. Default unchanged. */
+  readonly centerY = input<number | null>(null);
+  readonly resolvedCenterY = computed(() => {
+    const y = this.centerY();
+    return y !== null && Number.isFinite(y) ? y + 'px' : null;
   });
   readonly describedBy = input<string | null>(null);
   readonly closeLabel = input('关闭');

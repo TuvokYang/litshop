@@ -37,59 +37,28 @@ test('unavailable read-only task bridge responds only to exact ready; all intent
 
 import {readFile,readdir} from 'node:fs/promises';
 import path from 'node:path';
-test('actual packaged shared production component is loaded; fixture and separate visual are absent',async()=>{
-  const root=path.join(__dirname,'webview');
-  const assets=await readdir(root);
-  const migrationOwners=process.env.LITSHOP_TEST_ANGULAR_OWNERS==='1'?['library','research','settings','independent','native-research','quick-history']:[];
-  const legacyAssets=['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','chat-history-assembly.js','composer-popup.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','evidence-client.js','gallery.css','handoff-card.js','handoff-client.js','handoff-presentation.js','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','native-research-contract.js','native-research-index.js','native-research.css','projected-conveyor.js','projected-scrollbar.js','quick-assistant-history-contract.js','quick-assistant-history-index.js','quick-assistant-history.css','research-board-events.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js','two-phase-conveyor.js'];
-  assert.deepEqual(assets.sort(),[...legacyAssets,...migrationOwners.map(name=>'angular-'+name)].sort());
-  if(migrationOwners.length){
-   const {collectAngularOwnerAssets}=await import('../../../ui/webview/angular/owner-assets.mjs');
-   const source=path.resolve(__dirname,'../../../ui/webview/angular');
-   for(const owner of migrationOwners){
-    const folder=path.join(root,'angular-'+owner);
-    assert.equal(await readFile(path.join(folder,'owner.json'),'utf8'),JSON.stringify({version:1,owner}));
-    const expected=collectAngularOwnerAssets(path.join(source,owner==='library'?'dist/browser':'dist-owners/'+owner+'-owner/browser'));
-    for(const [name,bytes] of expected)assert((await readFile(path.join(folder,name))).equals(bytes),owner+' '+name);
-    const names=await readdir(folder);
-    assert.deepEqual(names.sort(),[...new Set([...expected.keys()].map(name=>name.split('/')[0])),'owner.json'].sort());
-   }
+test('every production package is an exact Angular owner; no legacy or fixture renderer',async()=>{
+ const root=path.join(__dirname,'webview'),owners=['library','research','settings','independent','native-research','quick-history'] as const;
+ assert.deepEqual((await readdir(root)).sort(),owners.map(name=>'angular-'+name).sort());
+ const {collectAngularOwnerAssets}=await import('../../../ui/webview/angular/owner-assets.mjs');
+ const source=path.resolve(__dirname,'../../../ui/webview/angular');
+ const handshake={library:'library.ready',research:'research.ready',settings:'agent.settings.ready',independent:'nativeChat.ready','native-research':'nativeResearch.ready','quick-history':'quickAssistant.archiveReady'};
+ for(const owner of owners){
+  const folder=path.join(root,'angular-'+owner);
+  assert.equal(await readFile(path.join(folder,'owner.json'),'utf8'),JSON.stringify({version:1,owner}));
+  const expected=collectAngularOwnerAssets(path.join(source,owner==='library'?'dist/browser':'dist-owners/'+owner+'-owner/browser'));
+  for(const [name,bytes] of expected)assert((await readFile(path.join(folder,name))).equals(bytes),owner+' '+name);
+  assert.deepEqual((await readdir(folder)).sort(),[...new Set([...expected.keys()].map(name=>name.split('/')[0])),'owner.json'].sort());
+  for(const sub of ['icons','media'])if([...expected.keys()].some(n=>n.startsWith(sub+'/'))){
+   assert.deepEqual((await readdir(path.join(folder,sub))).sort(),[...expected.keys()].filter(n=>n.startsWith(sub+'/')).map(n=>n.slice(sub.length+1)).sort());
   }
-  // Every shipped native entry (not merely its first script) must resolve
-  // its transitive local ESM imports inside the explicit package allowlist.
-  const seen=new Set<string>(),pending=['index.js','library-index.js','native-independent-index.js','native-research-index.js','agent-settings-index.js','quick-assistant-history-index.js'];
-  while(pending.length){const name=pending.pop()!;if(seen.has(name))continue;seen.add(name);
-    assert(assets.includes(name),'Missing packaged module '+name);
-    const source=await readFile(path.join(root,name),'utf8');
-    for(const match of source.matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/([A-Za-z0-9_-]+\.js)['"]/g))pending.push(match[1]);
-  }
-  assert(seen.has('composer-popup.js')&&seen.has('projected-conveyor.js'));
-  const real=await readFile(path.join(root,'index.html'),'utf8');
-  assert(!real.includes('preview.js'));
-  const rendered=productionWebviewHtml(real,base);
-  assert.match(rendered,/<main id="workspace"><\/main>/);
-  assert(!rendered.includes('preview.js'));
-  const script=await readFile(path.join(root,'index.js'),'utf8');
-  assert.match(script,/research\.ready/);assert.match(script,/ResearchView/);
-  assert(!script.includes('preview.js'));assert(!script.includes('agent.settings.review'));
-  const settings=await readFile(path.join(root,'agent-settings-index.js'),'utf8');
-  assert.match(settings,/agent\.settings\.ready/);assert.match(settings,/AgentSettingsView/);assert(!settings.includes('agent_settings_peer')&&!settings.includes('fetch('));
-  const history=await readFile(path.join(root,'quick-assistant-history-index.js'),'utf8');
-  const historyContract=await readFile(path.join(root,'quick-assistant-history-contract.js'),'utf8');
-  assert.match(history,/quickAssistant\.archiveReady/);
-  assert.match(history,/quickAssistant\.archiveIntent/);
-  assert.match(history,/textContent/);
-  assert(!/\bfetch\s*\(|innerHTML|quickAssistant\.liveIntent/.test(history));
-  assert.match(historyContract,/decodeQuickHistoryState/);
-  const excludes=await readFile(path.join(__dirname,'..','.vscodeignore'),'utf8');
-  assert(excludes.includes('dist/agent_settings_native.test.js')&&excludes.includes('dist/agent_settings_peer.js'));
-  assert(excludes.includes('dist/quick_assistant_history.test.js')&&excludes.includes('dist/quick_assistant_history_actual*.cjs'));
-  const library=await readFile(path.join(root,'library.html'),'utf8');
-  const renderedLibrary=productionWebviewHtml(library,{variant:'library',cspSource:base.cspSource,scriptUri:'https://host/library-index.js',styles:{'gallery.css':'https://host/gallery.css','library.css':'https://host/library.css'},nonce:base.nonce});
-  assert(!/img-src[^;]+data:/.test(renderedLibrary));assert.match(renderedLibrary,/<main id="workspace"><\/main>/);assert(!renderedLibrary.includes('library-preview'));
-  const libScript=await readFile(path.join(root,'library-index.js'),'utf8');assert.match(libScript,/library\.ready/);assert.match(libScript,/LibraryView/);assert(!libScript.includes('library-preview'));
-  const icons=await readdir(path.join(root,'icons'));
-  assert(icons.some(name=>name.endsWith('.svg')));
+  const modules=[...expected].filter(([name])=>name.endsWith('.js')).map(([,bytes])=>bytes.toString('utf8')).join('\n');
+  assert(modules.includes(handshake[owner]),'Missing exact owner readiness '+owner);
+  assert(!modules.includes('read-only-library-preview'));
+ }
+ const excludes=await readFile(path.join(__dirname,'..','.vscodeignore'),'utf8');
+ assert(excludes.includes('dist/agent_settings_native.test.js')&&excludes.includes('dist/agent_settings_peer.js'));
+ assert(excludes.includes('dist/quick_assistant_history.test.js')&&excludes.includes('dist/quick_assistant_history_actual*.cjs'));
 });
 
 import type {ResearchSnapshot,HostMessage} from '../../../ui/webview/src/contracts';

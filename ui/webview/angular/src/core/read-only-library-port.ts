@@ -77,6 +77,14 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
       ...(this.snapshot?.selectedItemId ? { itemId: this.snapshot.selectedItemId } : {}),
     };
   }
+  /** Private native readiness changed after metadata was loaded. Re-read only
+   * the currently held row on the already issued page; do not synthesize a
+   * continuation cursor or open an attachment. */
+  reselectCurrent():Promise<void>{
+    if(this.closed||!this.listener||this.status()!=='ready'||!this.page||!this.snapshot?.selectedItemId)return Promise.resolve();
+    const row=this.page.items.find(item=>item.id===this.snapshot?.selectedItemId);
+    return row?this.work(signal=>this.select(signal,row)):Promise.resolve();
+  }
   capabilities(): BrowserCapabilities | undefined { return this.caps; }
   suspend(): void {
     if (this.closed) return;

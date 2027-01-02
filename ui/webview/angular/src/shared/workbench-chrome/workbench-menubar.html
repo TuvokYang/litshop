@@ -2,12 +2,13 @@
  <div class="dropdown">
   <button type="button" class="ghost menu-trigger" role="menuitem" aria-haspopup="menu"
           [attr.data-menu]="menu.index" [attr.aria-expanded]="store.open()===menu.index"
-          (click)="store.toggle(menu.index)" (keydown)="triggerKey($event,menu.index)">{{menu.title}}</button>
+          (click)="toggle(menu.index)" (keydown)="triggerKey($event,menu.index)">{{menu.title}}</button>
   @if(store.open()===menu.index){
    <div class="popup" role="menu">
     @for(entry of menu.entries;track entry.index){
+     @if(entry.groupStart){<div class="menu-separator" role="separator"></div>}
      <button type="button" class="ghost" role="menuitem" [disabled]="entry.disabled"
-       [attr.data-menu-entry]="menu.index+':'+entry.index" (click)="activate(menu.index,entry.index)"
+       [attr.data-menu-entry]="menu.index+':'+entry.index" (click)="activate(menu.index,entry.index,$event)"
        (keydown)="itemKey($event,menu.index,entry.index)">{{entry.label}}</button>
     }
    </div>

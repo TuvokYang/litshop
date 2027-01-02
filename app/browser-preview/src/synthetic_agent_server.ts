@@ -3,21 +3,13 @@
 import http,{type IncomingMessage,type ServerResponse} from 'node:http';
 import path from 'node:path';
 import {randomBytes,timingSafeEqual} from 'node:crypto';
-import {lstat,readFile,readdir} from 'node:fs/promises';
-import {plainPath} from './assets';
+import {loadAngularFixtureAssets} from './angular_fixture_assets';
 import {SyntheticAgentApplicationClient,type SyntheticLaunch} from '../../vscode/src/synthetic_agent_client';
 import {SyntheticAgentSessionModel} from '../../vscode/src/synthetic_agent_session_model';
 import {decodeSyntheticControl} from '../../../ui/webview/src/synthetic-agent-contract';
 import {RpcProblem} from '../../vscode/src/rpc';
 const MAX_JSON=512*1024,MAX_BODY=16384;
-const scripts=['composer-popup.js','handoff-card.js','handoff-presentation.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','synthetic-agent.html','synthetic-agent-preview.js','synthetic-agent-contract.js','research-view.js','rich-content.js','api-statistics.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-hover.js','task-card-details.js','gallery.css','research.css','rich-content.css','api-statistics.css','synthetic-agent.css'];
-const contentType=(name:string)=>name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':name.endsWith('.css')?'text/css; charset=utf-8':'image/svg+xml';
-export async function loadSyntheticPreviewAssets(root:string){
- await plainPath(root,'directory');const icons=await readdir(await plainPath(path.join(root,'icons'),'directory'));if(icons.length>256||icons.some(n=>!/^[A-Za-z0-9_-]+\.svg$/.test(n)))throw Error('Invalid synthetic preview assets');
- const assets=new Map<string,{bytes:Buffer;type:string}>();let total=0;
- for(const name of [...scripts,...icons.map(n=>'icons/'+n)]){const p=await plainPath(path.join(root,name),'file'),st=await lstat(p);if(st.size>1024*1024||(total+=st.size)>8*1024*1024)throw Error('Synthetic preview assets exceed bound');const bytes=await readFile(p);if(bytes.length!==st.size)throw Error('Synthetic asset changed');assets.set('/'+name,{bytes,type:contentType(name)})}
- assets.set('/',assets.get('/synthetic-agent.html')!);return assets;
-}
+export async function loadSyntheticPreviewAssets(root:string){return loadAngularFixtureAssets(root,'synthetic');}
 const headers=(res:ServerResponse)=>{
  res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Frame-Options','DENY');res.setHeader('Cross-Origin-Resource-Policy','same-origin');
  res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'");

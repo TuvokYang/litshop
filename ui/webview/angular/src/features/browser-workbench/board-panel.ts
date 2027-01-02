@@ -1,9 +1,10 @@
 import { afterNextRender, ChangeDetectionStrategy, Component, ElementRef, inject, input, output, viewChild, effect, untracked } from '@angular/core';
-import type { BoardGraphProjection } from '../../../../src/research-board-shell.js';
+import type { BoardGraphProjection } from '../../../../src/board-projection.js';
 import { ResearchGraph } from '../research-board/research-graph';
 import type { BoardSelection } from '../research-board/research-graph-store';
 import { EventTrack } from '../research-board/event-track/event-track';
 import { EVENT_TRACK_SOURCE } from '../research-board/event-track/event-track-store';
+import {GraphRecords} from '../graph-records';
 import {ResearchEvidence,HandoffEvidenceStore,HANDOFF_EVIDENCE_PORT} from '../handoff-evidence';
 import {BrowserHandoffPort} from './browser-handoff-port';
 import {BrowserWorkbenchStore} from './browser-workbench-store';
@@ -12,7 +13,7 @@ import { BoardPanelService } from './board-panel.service';
 @Component({
   selector:'lit-browser-board-panel',
   standalone:true,
-  imports:[ResearchGraph,EventTrack,ResearchEvidence],
+  imports:[ResearchGraph,EventTrack,ResearchEvidence,GraphRecords],
   providers:[
     BoardPanelService,HandoffEvidenceStore,BrowserHandoffPort,{provide:HANDOFF_EVIDENCE_PORT,useExisting:BrowserHandoffPort},
     {provide:EVENT_TRACK_SOURCE,useFactory:()=>{const panel=inject(BoardPanelService);return panel.source.bind(panel);}},
@@ -20,7 +21,7 @@ import { BoardPanelService } from './board-panel.service';
   changeDetection:ChangeDetectionStrategy.OnPush,
   template: `
     <section class="browser-research-board">
-      <header class="research-board-header"><span>{{projection().title}}</span><lit-research-evidence /></header>
+      <header class="research-board-header"><span>{{projection().title}}</span><lit-graph-records [snapshot]="panel.snapshot()" [coordinator]="panel.coordinator()" [eventBatch]="panel.events()" /><lit-research-evidence /></header>
       <div #body class="angular-board-body">
       <div #graph class="angular-board-graph">
         <lit-research-graph #renderedGraph [projection]="projection()" [locale]="locale()" [detailLoader]="panel.detailLoader" (selectedTask)="selectedTask.emit($event)" />

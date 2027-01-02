@@ -12,7 +12,7 @@ import {syntheticAgentProjection} from '../../vscode/src/synthetic_agent_session
 import {validateSyntheticStatus,verifySyntheticLaunch} from '../../vscode/src/synthetic_agent_client';
 import {openSyntheticAgentPreview,loadSyntheticPreviewAssets} from '../src/synthetic_agent_server';
 import {openPreview} from '../src/server';
-const daemon=process.env.LITSHOP_TEST_SYNTHETIC_DAEMON,assets=path.resolve(__dirname,'../../../ui/webview/dist');
+const daemon=process.env.LITSHOP_TEST_SYNTHETIC_DAEMON,assets=path.resolve(__dirname,'../../../ui/webview/angular/dist-owners/synthetic-fixture/browser');
 const id=()=>randomUUID();
 test('typed synthetic status binds all identities and exposes only actual capability and history',()=>{
  const owner=id(),s=create(SyntheticAgentStatusSchema,{ownerSession:owner,viewId:id(),projectId:id(),projectGeneration:2n,profileId:id(),profileName:'Synthetic ACP peer (not a model)',phase:Phase.DISCONNECTED,runtimeRevision:0n});
@@ -29,12 +29,12 @@ test('typed synthetic status binds all identities and exposes only actual capabi
  assert.ok(decodeSyntheticControl(send));for(const bad of [{...send,operation:'execute'},{...send,filePath:'/tmp/out'},{...send,text:'测'.repeat(1366)},{...send,session:{...send.session,ownerSession:'invalid'}}])assert.equal(decodeSyntheticControl(bad),undefined);
 });
 test('Synthetic preview loads the exact complete ESM asset closure without unrelated files',async()=>{
- const loaded=await loadSyntheticPreviewAssets(assets),seen=new Set<string>(),pending=['synthetic-agent-preview.js'];
+ const loaded=await loadSyntheticPreviewAssets(assets),seen=new Set<string>(),pending=['main.js'];
  while(pending.length){const name=pending.pop()!;if(seen.has(name))continue;seen.add(name);
   const asset=loaded.get('/'+name);assert(asset,'Missing module '+name);assert.equal(asset.type,'text/javascript; charset=utf-8');
-  for(const match of asset.bytes.toString('utf8').matchAll(/(?:from|import)\s*['"]\.\/([A-Za-z0-9_-]+\.js)['"]/g))pending.push(match[1]);
+  for(const match of asset.bytes.toString('utf8').matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/(chunk-[A-Z0-9]{6,32}\.js)['"]/g))pending.push(match[1]);
  }
- assert(seen.has('composer-popup.js')&&seen.has('research-evidence-dialog.js'));assert(!loaded.has('/package.json')&&!loaded.has('/browser.js'));
+ assert(seen.has('main.js')&&seen.size>1);assert(!loaded.has('/package.json')&&!loaded.has('/browser.js'));
 });
 function request(port:number,route:string,method='GET',headers:Record<string,string>={},data?:string){
  return new Promise<{status:number;headers:http.IncomingHttpHeaders;body:string}>((resolve,reject)=>{const req=http.request({hostname:'127.0.0.1',port,path:route,method,headers},res=>{const chunks:Buffer[]=[];res.on('data',b=>chunks.push(b));res.on('end',()=>resolve({status:res.statusCode!,headers:res.headers,body:Buffer.concat(chunks).toString('utf8')}))});req.on('error',reject);req.end(data)})
@@ -56,8 +56,8 @@ test('actual typed synthetic daemon via exact authenticated loopback: connect, s
   const status=async()=>{const v=decodeSyntheticView(ok(await get()));assert(v);return v};
   const until=async(pred:(s:SyntheticAgentView)=>boolean)=>{for(let i=0;i<100;i++){const v=await status();if(pred(v))return v;await pause(30)}throw Error('Synthetic actor status deadline')};
   let serial=0;const control=(v:SyntheticAgentView,operation:SyntheticControl['operation'],text?:string):SyntheticControl=>({session:v.session,viewRevision:v.snapshot.revision,requestId:'test-'+(++serial),operation,...(text!==undefined?{text}:{})});
-  const page=await request(port,'/');assert.equal(page.status,200);assert(page.body.includes('合成 ACP 验收')&&page.body.includes('synthetic-agent-preview.js'));assert(!page.body.includes(token));assert.equal(page.headers['referrer-policy'],'no-referrer');
-  const seen=new Set<string>();const visit=async(name:string)=>{if(seen.has(name))return;seen.add(name);const asset=await request(port,'/'+name);assert.equal(asset.status,200,name);assert(asset.headers['content-type']?.includes('javascript'));for(const match of asset.body.matchAll(/(?:from|import)\s*['"]\.\/([A-Za-z0-9_-]+\.js)['"]/g))await visit(match[1])};await visit('synthetic-agent-preview.js');assert(seen.has('composer-popup.js')&&seen.has('research-evidence-dialog.js'));
+  const page=await request(port,'/');assert.equal(page.status,200);assert(page.body.includes('合成 ACP 验收')&&page.body.includes('main.js'));assert(!page.body.includes(token));assert.equal(page.headers['referrer-policy'],'no-referrer');
+  const seen=new Set<string>();const visit=async(name:string)=>{if(seen.has(name))return;seen.add(name);const asset=await request(port,'/'+name);assert.equal(asset.status,200,name);assert(asset.headers['content-type']?.includes('javascript'));for(const match of asset.body.matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/(chunk-[A-Z0-9]{6,32}\.js)['"]/g))await visit(match[1])};await visit('main.js');assert(seen.has('main.js')&&seen.size>1);
   assert.equal((await request(port,'/api/synthetic-agent/status')).status,403);
   assert.equal((await request(port,'/api/synthetic-agent/status','GET',{...headers,Authorization:'Bearer '+'0'.repeat(64)})).status,403);
   assert.equal((await request(port,'/api/synthetic-agent/status','GET',{...headers,Host:'evil.example'})).status,403);
@@ -88,7 +88,7 @@ test('actual typed synthetic daemon via exact authenticated loopback: connect, s
   // Reopen this exact generated empty fixture via the ordinary *read-only*
   // server, not the synthetic mode. No session endpoint or active capability.
   await writeFile(path.join(fixtureRoot,'.litshop-preview.json'),JSON.stringify({version:1,purpose:'litshop-dev-preview'}),{flag:'wx'});
-  ordinary=await openPreview({root:fixtureRoot,daemon:executable,assets,port:0});
+  ordinary=await openPreview({root:fixtureRoot,daemon:executable,assets:path.resolve(__dirname,'../../../ui/webview/dist'),angularAssets:path.resolve(__dirname,'../../../ui/webview/angular/dist-preview/browser'),port:0});
   const caps=ok(await request(ordinary.port,'/api/preview/capabilities','GET',{'X-Litshop-Preview':'1'}));assert.equal(caps.readOnly,true);assert(!('syntheticAgentRuntime' in caps));
   assert.equal((await request(ordinary.port,'/api/synthetic-agent/status','GET',headers)).status,404);
   const projects=ok(await request(ordinary.port,'/api/preview/research','GET',{'X-Litshop-Preview':'1'}));assert.equal(projects.projects.length,1);assert.equal(projects.projects[0].id,ended.session.projectId);

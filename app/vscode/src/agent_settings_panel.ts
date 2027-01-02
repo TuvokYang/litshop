@@ -1,11 +1,9 @@
 import {installAngularOwner} from './angular_owner_package';
 import type {OwnerRuleLayer} from '../../../ui/webview/src/agent-settings-contract';
 import * as vscode from 'vscode';
-import {randomBytes} from 'node:crypto';
 import {canonicalAgentSettingsLaunch,NativeAgentSettingsClient} from './agent_settings_native';
 import {NativeAgentSettingsBridge} from './agent_settings_bridge';
 import {RpcProblem,type Scope} from './rpc';
-const escape=(s:string)=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
 /** Independent native VS Code panel. The config root is selected/reviewed
  * outside the webview. Every role change is independently confirmed by a
  * native modal, not a postMessage-supplied approval boolean. Closing the
@@ -58,12 +56,9 @@ export class NativeAgentSettingsPanel implements vscode.Disposable{
       client.onClose(()=>{if(this.current?.client===client)this.close()});
       // No network, command URIs, local program/config/library paths or
       // alternate HTML sources enter this panel. Packaged assets only.
-      const nonce=randomBytes(24).toString('base64'),source=view.webview.cspSource;
-      const asset=(name:string)=>escape(view.webview.asWebviewUri(vscode.Uri.joinPath(root,name)).toString());
-      const policy=`default-src 'none'; connect-src 'none'; img-src ${source}; style-src ${source}; script-src ${source} 'nonce-${nonce}';`;
       const angular=await installAngularOwner(view.webview,root,'settings',locale,()=>!cancel.signal.aborted&&!this.disposed&&this.current?.panel===view);
       if(angular==='retired')return;
-      if(angular==='absent')view.webview.html=`<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escape(policy)}"><link rel="stylesheet" href="${asset('agent-settings.css')}"><title>Agent settings</title></head><body class="agent-settings-native-body"><main id="agent-settings"></main><script type="module" nonce="${nonce}" src="${asset('agent-settings-index.js')}"></script></body></html>`;
+
     }catch(error){
       if(this.current?.client===ownedClient)this.close();else{panel?.dispose();await ownedClient?.dispose();}
       if(!cancel.signal.aborted)throw error;

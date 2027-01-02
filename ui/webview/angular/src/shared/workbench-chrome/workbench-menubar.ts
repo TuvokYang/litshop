@@ -1,4 +1,5 @@
 import {afterRenderEffect, ChangeDetectionStrategy, Component, effect, ElementRef, inject, input, output, untracked} from '@angular/core';
+import {NATIVE_CHROME_OWNER,type NativeMenuAvailability} from '../../features/native-workbench/native-chrome-owner';
 import {MenubarStore,type ChromeLocale,type MenuAction,type MenuAvailability} from './menubar-store.js';
 
 @Component({
@@ -9,16 +10,19 @@ import {MenubarStore,type ChromeLocale,type MenuAction,type MenuAvailability} fr
 export class WorkbenchMenubar{
  readonly locale=input<ChromeLocale>('zh-CN');
  readonly availability=input.required<MenuAvailability>();
+ readonly nativeAvailability=input<NativeMenuAvailability>();
+ private readonly nativeOwner=inject(NATIVE_CHROME_OWNER,{optional:true});
  readonly activated=output<MenuAction>();
  protected readonly store=inject(MenubarStore);
  private readonly root=inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
  constructor(){
-  effect(()=>{const locale=this.locale(),availability=this.availability();untracked(()=>this.store.update(locale,availability,!!this.root.querySelector('.popup')?.contains(this.root.ownerDocument.activeElement)));});
+  effect(()=>{const locale=this.locale(),availability=this.availability(),native=this.nativeAvailability();untracked(()=>this.store.update(locale,availability,!!this.root.querySelector('.popup')?.contains(this.root.ownerDocument.activeElement),native));});
   afterRenderEffect({write:()=>{const f=this.store.focusRequest();if(f)this.root.querySelector<HTMLButtonElement>(f.entry===undefined?`[data-menu="${f.menu}"]`:`[data-menu-entry="${f.menu}:${f.entry}"]`)?.focus({preventScroll:true});}});
  }
- protected triggerKey(e:KeyboardEvent,menu:number){if(!e.isComposing&&this.store.triggerKey(menu,e.key))e.preventDefault();}
+ protected toggle(menu:number){const opening=this.store.open()!==menu;this.store.toggle(menu);if(opening)this.nativeOwner?.requestMenu();}
+ protected triggerKey(e:KeyboardEvent,menu:number){const old=this.store.open();if(!e.isComposing&&this.store.triggerKey(menu,e.key)){e.preventDefault();if(old===undefined&&this.store.open()!==undefined)this.nativeOwner?.requestMenu();}}
  protected itemKey(e:KeyboardEvent,menu:number,index:number){if(!e.isComposing&&this.store.itemKey(menu,index,e.key))e.preventDefault();}
- protected activate(menu:number,index:number){const action=this.store.activate(menu,index,this.availability());if(action)this.activated.emit(action);}
+ protected activate(menu:number,index:number,event:Event){const native=this.nativeAvailability();if(native){const action=this.store.activateNative(menu,index,native);if(action)this.nativeOwner?.activate(native,action,event);return;}const action=this.store.activate(menu,index,this.availability());if(action)this.activated.emit(action);}
  protected outside(e:PointerEvent){if(e.target instanceof Node&&!this.root.contains(e.target))this.store.close();}
  protected escape(e:KeyboardEvent){if(!e.defaultPrevented&&!e.isComposing&&e.key==='Escape'&&this.store.open()!==undefined){e.preventDefault();this.store.close(true);}}
 }

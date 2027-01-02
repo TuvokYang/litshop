@@ -8,7 +8,7 @@ export type NativeLibraryErrorCode='transport'|'http-stale'|'http-unavailable'|'
 export class NativeLibraryReadError extends Error { constructor(readonly category:NativeLibraryErrorCode){super(category);} }
 export interface NativeLibraryCapability {readonly libraryPagination:boolean;readonly sealedResults:boolean}
 export interface NativeLibraryPage {
- readonly items:LibraryItemSummary[];readonly hasMore:boolean;readonly nextToken?:string;readonly unverified?:number;
+ readonly items:LibraryItemSummary[];readonly hasMore:boolean;readonly nextToken?:string;readonly examined?:number;readonly unverified?:number;
 }
 export interface NativeLibraryReadPort {
  capabilities(signal:AbortSignal):Promise<NativeLibraryCapability>;
@@ -49,8 +49,12 @@ export class PrivateNativeLibraryReads implements NativeLibraryReadPort{
   try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(joined));}catch{throw new NativeLibraryReadError('invalid-json');}
  }
  async capabilities(signal:AbortSignal):Promise<NativeLibraryCapability>{
-  const raw=await this.request('capabilities',signal);
-  demand(object(raw)&&raw.version===1&&raw.readOnly===true&&raw.library===true&&typeof raw.researchProgress==='boolean'&&!Object.hasOwn(raw,'independentChatCreate')&&
+  const raw=await this.request('capabilities',signal);return this.acceptCapabilities(raw);
+ }
+ /** Same exact actual native capability reply observed by the shared read
+  * adapter; no second native capability round trip necessary. */
+ acceptCapabilities(raw:unknown):NativeLibraryCapability{
+  demand(object(raw)&&raw.version===1&&raw.readOnly===true&&raw.library===true&&typeof raw.researchProgress==='boolean'&&!Object.hasOwn(raw,'independentChatCreate')&&!Object.hasOwn(raw,'libraryMetadataSearch')&&!Object.hasOwn(raw,'libraryPageRestore')&&
    (raw.libraryPagination===undefined||raw.libraryPagination===true)&&(raw.sealedResearchResultList===undefined||raw.sealedResearchResultList===true));
   return this.caps={libraryPagination:raw.libraryPagination===true,sealedResults:raw.sealedResearchResultList===true};
  }
@@ -72,7 +76,7 @@ export class PrivateNativeLibraryReads implements NativeLibraryReadPort{
    return {id:row.id,title:row.title,revision:row.revision};
   });
   demand(new Set(items.map(r=>r.id)).size===items.length&&(root!=='results'||items.every((r,i)=>i===0||items[i-1]!.id<r.id)));
-  const page:NativeLibraryPage={items,hasMore:raw.hasMore,...(uuid(raw.nextToken)?{nextToken:raw.nextToken}:{}),...(root==='results'?{unverified:raw.unverified as number}:{})};
+  const page:NativeLibraryPage={items,hasMore:raw.hasMore,...(uuid(raw.nextToken)?{nextToken:raw.nextToken}:{}),...(root==='results'?{examined:raw.examined as number,unverified:raw.unverified as number}:{})};
   this.held={root,page};return page;
  }
  async select(row:LibraryItemSummary,signal:AbortSignal):Promise<unknown>{

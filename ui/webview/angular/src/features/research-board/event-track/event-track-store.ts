@@ -1,9 +1,9 @@
 import {computed, inject, Injectable, InjectionToken, signal, type OnDestroy} from '@angular/core';
-import {decodeBoardEventBatch,projectBoardEvents,type BoardStreamRecord} from '../../../../../src/research-board-events.js';
-import type {BoardGraphProjection} from '../../../../../src/research-board-shell.js';
+import {decodeBoardEventBatch,projectBoardEvents,type BoardStreamRecord} from '../../../../../src/board-event-journal.js';
+import type {BoardGraphProjection} from '../../../../../src/board-projection.js';
 import {boardReservation,ConveyorRoll,prepareAppend,projectConveyor,projectLive,ROW_HEIGHT,RESERVE_MS,type ActualSource,type FrameDriver,type LiveProjection,type ProjectionFrame} from '../../../../../src/two-phase-conveyor.js';
-import type {ConveyorMeasurement} from '../../../../../src/projected-conveyor.js';
-import {slantedScrollbarGeometry,slantedScrollbarFraction,slantedScrollbarOffset,type ScrollRailPoint} from '../../../../../src/projected-scrollbar.js';
+import type {ConveyorMeasurement} from '../../../../../src/two-phase-conveyor.js';
+import {slantedScrollbarGeometry,slantedScrollbarFraction,slantedScrollbarOffset,type ScrollRailPoint} from '../../../../../src/scroll-rail-geometry.js';
 type Locale='zh-CN'|'en-US';
 const zero:ConveyorMeasurement={height:0,plane:{left:0,top:0,width:0,height:0},metrics:{planeWidth:0,planeHeight:0,contentWidth:0,centerOffset:0,topOffset:0}};
 const frameDriver:FrameDriver={now:()=>performance.now(),requestFrame:cb=>requestAnimationFrame(cb),cancelFrame:id=>cancelAnimationFrame(id)};

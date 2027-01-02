@@ -7,7 +7,7 @@
      @if(vm.header.feedback){<small role="status">{{vm.header.feedback}}</small>}
      <ng-content select="[conversation-header-extra]"/>
      <span class="spacer"></span>
-     <button type="button" class="statistics" [attr.aria-label]="vm.en?'API statistics':'API 统计'" aria-haspopup="dialog" (click)="store.openStatistics(vm.scope)">
+     <button type="button" class="statistics" [attr.aria-label]="vm.en?'API statistics':'API 统计'" aria-haspopup="dialog" [title]="vm.apiStatistics.tooltip" (click)="store.openStatistics(vm.scope)">
        <img litIcon src="icons/chart.svg"><span>{{vm.header.usage.compact || '—'}}</span>
      </button>
    </div>
@@ -30,7 +30,7 @@
      <div role="tablist" class="work-tabs"><button type="button" role="tab" [attr.aria-selected]="!vm.activity" (click)="store.selectActivity(vm.scope,false)">{{vm.en?'Work':'工作'}}</button><button type="button" role="tab" [attr.aria-selected]="vm.activity" (click)="store.selectActivity(vm.scope,true)">{{vm.en?'Activity':'活动'}}</button></div>
    }
  </header>
- <div class="conversation-pane">
+ <div #conversationPane class="conversation-pane">
    <div class="messages" role="log">
     @if(vm.activity){
       @for(task of vm.tasks;track task.id){
@@ -86,13 +86,6 @@
      </div>
    }
  </div>
- <lit-modal [open]="store.statisticsOpen()" (openChange)="store.statisticsOpen.set($event)" [title]="vm.en?'API statistics':'API 统计'" [showApply]="false" [showCancel]="false" [showFooter]="false" size="regular">
-   @if(vm.stats.rows.length){
-     <div class="stat-rows">@for(row of vm.stats.rows;track $index){<span>{{row}}</span>}</div>
-   }@else{<div class="notice">{{vm.en?'No reported counters':'暂无已报告的统计数据'}}</div>}
-   @for(turn of vm.stats.turns;track turn.id){
-     <div class="stat-turn"><small>{{turn.started}} {{turn.ended}}</small><span>{{turn.statistics}}</span></div>
-   }
-   @if(vm.stats.more){<small>{{vm.en?'Only loaded turns are displayed':'仅展示已加载的轮次'}}</small>}
- </lit-modal>
+ <lit-api-statistics [projection]="vm.apiStatistics" [open]="store.statisticsOpen()" (openChange)="store.statisticsOpen.set($event)" [pane]="conversationPane" />
+
 }

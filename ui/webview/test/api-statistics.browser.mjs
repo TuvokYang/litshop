@@ -38,7 +38,7 @@ document.body.dataset.result='passed';document.body.append('PASS: API rate histo
 }catch(e){document.body.dataset.result='failed';document.body.append(String(e));}
 `;
 const html='<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/api-statistics.css"><button id="trigger">open</button><main style="position:relative;margin-left:27%;width:60%;height:80vh"></main><script type="module" src="/check.js"></script>';
-const files=new Set(['/api-statistics.js','/contracts.js','/api-statistics.css']);
+const files=new Set(['/api-statistics.js','/api-statistics-projection.js','/contracts.js','/api-statistics.css']);
 const server=createServer(async(req,res)=>{const p=req.url;
   if(p==='/'){res.writeHead(200,{'content-type':'text/html; charset=utf-8'}).end(html);return}
   if(p==='/check.js'){res.writeHead(200,{'content-type':'text/javascript'}).end(moduleScript);return}

@@ -3,6 +3,8 @@ import {createEvidenceDialog,type EvidenceLoader} from './research-evidence-dial
 import {graphRevisionLabel} from './research-graph-records.js';
 import {renderRichContent} from './rich-content.js';
 import {anchorApiStatistics,createApiStatisticsPanel} from './api-statistics.js';
+import {taskHeaderMetrics,compactHeaderUsage} from './api-statistics-projection.js';
+export {observedUsageLabels,taskHeaderMetrics,compactHeaderUsage} from './api-statistics-projection.js';
 import {decodeHostMessage,taskDisplayTitle,formatTokens,formatBalance,progressLabels,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type CommandEnvelope,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts,type ObservedExecution} from './contracts.js';
 import {decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapshot,type TaskHistorySnapshot,type HistoryMetrics,type CoordinatorHistoryTurn,type TaskCompletionSnapshot} from './coordinator-history-presentation.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from './coordinator-presentation.js';
@@ -85,11 +87,6 @@ export function renderApiCard(kind:ApiCardKind,text:string,turn?:Pick<Coordinato
   card.append(header);if(!unsent||text.length)card.append(body);return {card,body};
 }
 
-export function observedUsageLabels(execution:ObservedExecution|undefined){
- if(!execution)return {values:[] as string[],coverage:undefined};
- const x=execution,values=[x.inputTotal===undefined?(x.read===undefined?undefined:'读取 '+formatTokens(x.read)):'输入 '+formatTokens(x.inputTotal),x.write===undefined?undefined:'输出 '+formatTokens(x.write),x.cacheHitPercent===undefined?undefined:'缓存 '+x.cacheHitPercent.toFixed(2)+'%',x.observedWallRpm===undefined?undefined:'RPM '+formatTokens(x.observedWallRpm),x.averageWallTps===undefined?undefined:'TPS '+formatTokens(x.averageWallTps)].filter((v):v is string=>v!==undefined);
- return {values,coverage:'实际累计观测：关联物理轮 '+x.linkedPhysicalTurns+' / 归档开始 '+x.archivedPhysicalStarts+'，尝试 '+x.recordedAttempts+' / '+x.startedAttempts+'；未报告数据不计入'};
-}
 /** Portable display-only references. A clipboard value is untrusted and is
  * never an execution/selection grant. Only exact durable projected scope is
  * copied; no prompt content, local paths, or credentials. */
@@ -118,32 +115,6 @@ export async function copyTaskReference(ref:TaskReference,clipboard:Clipboard):P
  }
  await clipboard.writeText(text);
 }
-type HeaderMetric={label:string;value:string};
-export function taskHeaderMetrics(s:Pick<ResearchSnapshot,'stats'|'progress'>,history?:CoordinatorHistorySnapshot|TaskHistorySnapshot){
- const metrics:HeaderMetric[]=[],usage:string[]=[];let coverage:string|undefined;
- const elapsed=(n:number)=>n<1000?n+'ms':duration(n);
- const add=(label:string,value:number|undefined,format:(n:number)=>string=String,compact=false)=>{if(value!==undefined){const v=format(value);metrics.push({label,value:v});if(compact)usage.push(label+' '+v)}};
- const p=s.progress,execution=p?.execution,stats=s.stats;
- if(execution){
-  const u=observedUsageLabels(execution);usage.push(...u.values);coverage=u.coverage;
-  add(execution.inputTotal===undefined?'读取':'输入',execution.inputTotal??execution.read,formatTokens);add('输出',execution.write,formatTokens);add('读缓存',execution.readCache,formatTokens);add('写缓存',execution.writeCache,formatTokens);add('缓存命中率',execution.cacheHitPercent,n=>n.toFixed(2)+'%');add('RPM',execution.observedWallRpm,formatTokens);add('平均 TPS',execution.averageWallTps,formatTokens);add('最高 TPS',execution.peakReportedTps,formatTokens);
-  add('轮次',execution.linkedPhysicalTurns);add('模型调用（观测）',execution.observedModelCalls);add('工具轮次（观测）',execution.toolRounds);add('工具调用（观测）',execution.distinctObservedToolCalls);add('已链接历时',execution.linkedWallMs,elapsed);
- }else if(stats){
-  add('读取',stats.read,formatTokens,true);add('输出',stats.write,formatTokens,true);add('读缓存',stats.readCache,formatTokens);add('写缓存',stats.writeCache,formatTokens);add('缓存',stats.cacheHitPercent,n=>n.toFixed(2)+'%',true);add('RPM',stats.rpm,formatTokens,true);add('平均 TPS',stats.averageTps,formatTokens);add('最高 TPS',stats.peakTps,formatTokens);add('工具轮次',stats.rounds);add('工具调用',stats.toolCalls);
-  if(stats.balance){const v=formatBalance(stats.balance.amount,stats.balance.currency);if(v!==undefined){metrics.push({label:'余额',value:v});usage.push(v)}}
- }else if(history?.availability==='available'&&history.turns.length){
-  const turns=history.turns;
-  const sum=(get:(turn:typeof turns[number])=>number|undefined)=>{const x=turns.map(get).filter((v):v is number=>v!==undefined);if(!x.length)return undefined;const n=x.reduce((a,b)=>a+b,0);return Number.isSafeInteger(n)?n:undefined};
-  coverage='实际已加载 '+turns.length+' / '+history.totalTurns+' 记录轮次；仅合计已报告的数值，缺失未计入';
-  // Input total and raw read have different semantics. Never merge them.
-  add('输入',sum(t=>t.metrics?.inputTotal),formatTokens,true);add('读取',sum(t=>t.metrics?.read),formatTokens,false);add('输出',sum(t=>t.metrics?.write),formatTokens,true);add('读缓存',sum(t=>t.metrics?.readCache),formatTokens);add('写缓存',sum(t=>t.metrics?.writeCache),formatTokens);add('模型调用（观测）',sum(t=>t.metrics?.observedModelCalls));
-  add('轮次',turns.length,String,usage.length===0);add('已读结束轮次历时',sum(t=>t.endedMs===undefined?undefined:t.endedMs-t.startedMs),elapsed);
- }
- add('开始',p?.times?.startedMs,fullTime);add('结束',p?.times?.endedMs,fullTime);add('失效',p?.times?.invalidatedMs,fullTime);
- if(p?.effectiveWork?.measuredMs!==undefined)add('工作',p.effectiveWork.measuredMs,n=>elapsed(n)+(p.effectiveWork?.coverage==='partial'?'（部分）':''));
- const first=metrics[0];if(!usage.length&&first)usage.push(first.label+' '+first.value);
- return {metrics,usage,coverage};
-}
 // The footer has a stable shape even before a provider is attached, but
 // an unavailable capability never becomes a writable control or a zero.
 export function composerStatistics(stats:Statistics|undefined,execution:ObservedExecution|undefined,history:CoordinatorHistorySnapshot|undefined,locale:'zh-CN'|'en-US'='zh-CN'){
@@ -153,27 +124,6 @@ export function composerStatistics(stats:Statistics|undefined,execution:Observed
   const speed=stats?.currentTps;
   const text=(en?'Turns ':'轮次 ')+(rounds??'—')+' · '+(en?'Tools ':'工具 ')+(tools??'—')+' · '+(en?'Speed ':'速度 ')+(speed===undefined?'—':formatDecimal(speed))+' TPS';
   return {text,detail:recorded?(en?'Archived physical turns and distinct observed tool calls; not live totals':'归档物理轮次与已观测的不重复工具调用；非实时总量'):(en?'Live provider counters; — means not reported':'实时会话统计；— 表示未报告')};
-}
-/** The compact header stays structurally stable even when a read-only
- * receipt did not report provider metrics. Unknown is never zero. Raw read
- * tokens are not promoted to inputTotal; no TPS→TPM or cost inference. */
-export function compactHeaderUsage(s:Pick<ResearchSnapshot,'stats'|'progress'>,history?:CoordinatorHistorySnapshot|TaskHistorySnapshot):string[]{
- const e=s.progress?.execution,st=s.stats,turns=history?.availability==='available'?history.turns:[];
- const sum=(key:'inputTotal'|'write')=>{const values=turns.map(t=>t.metrics?.[key]).filter((n):n is number=>n!==undefined);if(!values.length)return undefined;const n=values.reduce((a,b)=>a+b,0);return Number.isSafeInteger(n)?n:undefined};
- const one=turns.length===1?turns[0]?.metrics:undefined;
- const input=e?e.inputTotal:st?undefined:sum('inputTotal'),output=e?e.write:st?st.write:sum('write'),cache=e?e.cacheHitPercent:st?st.cacheHitPercent:one?.cacheHitPercent,rpm=e?e.observedWallRpm:st?st.rpm:one?.rpm;
- const v=(n:number|undefined,format:(n:number)=>string=formatTokens)=>n===undefined?'—':format(n);
- // TPM only from complete comparable per-turn reported token+elapsed
- // receipts; no TPS conversion and no averaging rates across missing data.
- let tpm:number|undefined;
- if(!st&&history?.availability==='available'&&!history.hasMore&&turns.length&&(!e||e.startedAttempts===1&&e.linkedPhysicalTurns===turns.length&&e.inputTotal===sum('inputTotal')&&e.write===sum('write'))&&turns.every(t=>t.metrics&&['provider_turn','observed_model_calls'].includes(t.metrics.tokenBasis??'')&&Number.isSafeInteger(t.metrics.inputTotal)&&Number.isSafeInteger(t.metrics.write)&&Number.isSafeInteger(t.metrics.elapsedMs)&&t.metrics.elapsedMs!>0)){
-   const total=(sum('inputTotal')??NaN)+(sum('write')??NaN),wall=turns.reduce((n,t)=>n+t.metrics!.elapsedMs!,0);
-   if(Number.isSafeInteger(total)&&Number.isSafeInteger(wall)&&wall>0)tpm=total*60000/wall;
- }
- // Keep the sixth slot from the approved header. Account balance is
- // separate from billed task cost, which the current RPC does not report.
- return ['输入:'+v(input),'输出:'+v(output),'缓存:'+v(cache,n=>n.toFixed(2)+'%'),'RPM:'+v(rpm),'TPM:'+v(tpm),'金额:—'];
-
 }
 export function recordedHistoryAvailabilityLabel(availability:CoordinatorHistorySnapshot['availability']|undefined):string|undefined{
  return availability==='missing'?'记录缺失':availability==='unavailable'?'记录不可用':undefined;

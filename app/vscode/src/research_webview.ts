@@ -5,7 +5,6 @@ import {ResearchEvidenceSelection,type ResearchSummary,type NativeTaskReplacemen
 import {readCoordinatorSnapshot} from './coordinator_progress_model';
 import {readTaskHistorySnapshot,readCoordinatorHistorySnapshot} from './coordinator_history_model';
 import {ResearchProgressModel} from './research_progress_model';
-import { productionWebviewHtml } from './webview_security';
 import { SharedResearchBridge,type HandoffNavigationResult } from './shared_research_bridge';
 import {readHandoffSnapshot,readHandoffDetailSnapshot} from './handoff_history_model';
 import type {HandoffQuery,HandoffNavigation,HandoffDetailQuery,HandoffRow} from '../../../ui/webview/src/handoff-presentation';
@@ -31,7 +30,6 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
     // Only packaged source-built assets. No library/workspace roots, network,
     // command: URIs, or preview fixture scripts are available to this view.
     view.webview.options={enableScripts:true,enableCommandUris:false,localResourceRoots:[root]};
-    const asset=(name:'index.js'|'gallery.css'|'research.css'|'rich-content.css'|'api-statistics.css')=>view.webview.asWebviewUri(vscode.Uri.joinPath(root,name)).toString();
     const bridge=new SharedResearchBridge(message=>{void view.webview.postMessage(message);},selection=>{void this.selectTask(selection);},query=>{if(this.active?.view!==view||this.disposed||!this.client()?.canReadProgress)return Promise.resolve(undefined);return this.model.inspectTaskCard(query)},reply=>{void view.webview.postMessage(reply)},async selection=>{
       const client=this.client(),held=this.model.reviewedBoardProject(selection.projectId,selection.viewRevision);if(!client?.canReadCoordinatorProgress||!held||this.active?.view!==view)return;
       const main=await readCoordinatorSnapshot(client,held.header,selection.viewRevision);if(main.main?.conversationId!==selection.conversationId||main.main.revision!==selection.mainRevision||this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;
@@ -52,13 +50,6 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
       const locale=vscode.env.language.toLowerCase().startsWith('zh')?'zh-CN':'en-US';
       const current=()=>!this.disposed&&!token.isCancellationRequested&&generation===this.generation&&this.active?.view===view;
       const angular=await installAngularOwner(view.webview,root,'research',locale,current);if(angular==='retired')return;
-      if(angular==='absent'){const htmlBytes=await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root,'index.html'));
-      if(this.disposed||token.isCancellationRequested||generation!==this.generation||this.active?.view!==view)return;
-      const template=new TextDecoder('utf-8',{fatal:true}).decode(htmlBytes);
-      view.webview.html=productionWebviewHtml(template,{
-        cspSource:view.webview.cspSource,scriptUri:asset('index.js'),styles:{'gallery.css':asset('gallery.css'),'research.css':asset('research.css'),'rich-content.css':asset('rich-content.css'),'api-statistics.css':asset('api-statistics.css')},
-      });
-      }
       this.refresh();
       if(this.model.snapshot&&!bridge.publish(this.model.snapshot))throw Error("Progress presentation invalid");void this.offerMain();void this.publishTaskHistory();
     }catch{

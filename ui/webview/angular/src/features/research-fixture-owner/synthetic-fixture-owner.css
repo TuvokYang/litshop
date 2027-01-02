@@ -1,0 +1,7 @@
+:host{display:flex;flex-direction:column;height:100dvh;min-width:0;min-height:0;overflow:hidden}
+.synthetic-agent-mark{display:flex;align-items:center;gap:12px;justify-content:flex-start;flex:none}
+.synthetic-agent-mark #agent-phase{margin-inline-start:auto}
+.synthetic-agent-mark #agent-close{height:22px;min-height:22px;padding:0 6px;font-size:12px}
+.synthetic-workspace{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
+lit-research-conversation{flex:1;min-height:0}
+.synthetic-input{flex:none;min-width:0}

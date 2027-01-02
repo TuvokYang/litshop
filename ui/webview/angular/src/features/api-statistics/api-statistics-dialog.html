@@ -1,0 +1,55 @@
+<lit-modal size="statistics" [open]="open()" (openChange)="openChange.emit($event)" [title]="store.copy().title" [closeLabel]="store.copy().close"
+ [showApply]="false" [showCancel]="false" [showFooter]="false" [closeOnBackdrop]="true" [centerX]="store.centerX()" [centerY]="store.centerY()">
+ <p class="aps-caption">{{store.copy().caption}}</p>
+ <div class="aps-controls">
+  <select [attr.aria-label]="store.copy().group" [ngModel]="store.range()" (ngModelChange)="store.setRange($event)">
+   <option value="hour">{{store.copy().hour}}</option><option value="day">{{store.copy().day}}</option>
+  </select>
+  <div class="aps-group">
+   <button class="aps-mode" type="button" [attr.aria-pressed]="!store.speed()" [title]="store.copy().tokens" (click)="store.showRates(false)">{{store.copy().tokens}}</button>
+   <button class="aps-mode" type="button" [attr.aria-pressed]="store.speed()" [title]="store.copy().rates" (click)="store.showRates(true)">{{store.copy().rates}}</button>
+  </div>
+  <div class="aps-group">
+   <button class="aps-icon" type="button" [attr.aria-label]="store.copy().line" [title]="store.copy().line" [attr.aria-pressed]="!store.bars()" (click)="store.showBars(false)">
+    <svg viewBox="0 0 18 18" width="16" height="16" aria-hidden="true"><path d="M2 13l5-6 4 3 5-7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+   </button>
+   <button class="aps-icon" type="button" [attr.aria-label]="store.copy().bar" [title]="store.copy().bar" [attr.aria-pressed]="store.bars()" (click)="store.showBars(true)">
+    <svg viewBox="0 0 18 18" width="16" height="16" aria-hidden="true"><path d="M3 15V9m5 6V4m5 11V7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+   </button>
+  </div>
+  @if(canRefresh()){
+   <button type="button" class="aps-icon" [attr.aria-label]="store.copy().refresh" [title]="store.copy().refresh" (click)="requestRefresh()">
+    <svg viewBox="0 0 18 18" width="16" height="16" aria-hidden="true"><path d="M14 5a6 6 0 1 0 1 7M14 2v4h-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+   </button>
+  }
+ </div>
+ <div class="aps-legend">
+  @for(item of store.legend();track item.key){
+   <button class="aps-key" type="button" [attr.data-series]="item.key" [attr.aria-pressed]="item.active" [title]="item.label" (click)="store.toggle(item.key)"><i></i>{{item.label}}</button>
+  }
+ </div>
+ <div class="aps-chart">
+  @if(store.graph();as graph){
+   <svg [attr.viewBox]="store.viewBox()" role="group" [attr.aria-label]="store.copy().title" (pointerleave)="store.hover()">
+    @for(grid of graph.grid;track $index){<line class="aps-grid" [attr.x1]="grid.x1" [attr.x2]="grid.x2" [attr.y1]="grid.y1" [attr.y2]="grid.y2"/>}
+    @for(label of graph.labels;track $index){<text [attr.x]="label.x" [attr.y]="label.y" [attr.text-anchor]="label.anchor">{{label.text}}</text>}
+    @for(line of graph.series;track line.key){
+     <g class="aps-series" [attr.data-series]="line.key">
+      @if(line.path){<path [attr.d]="line.path"/>}
+      @for(point of line.points;track $index){<circle [attr.cx]="point.cx" [attr.cy]="point.cy" [attr.r]="point.r"/>}
+      @for(bar of line.bars;track $index){<rect [attr.x]="bar.x" [attr.y]="bar.y" [attr.width]="bar.width" [attr.height]="bar.height"/>}
+     </g>
+    }
+    @for(hit of graph.hits;track hit.id){
+     <rect class="aps-hit" tabindex="0" role="img" [attr.aria-label]="hit.summary" [attr.x]="hit.x" [attr.y]="hit.y" [attr.width]="hit.width" [attr.height]="hit.height"
+           (pointerenter)="store.hover(hit)" (focus)="store.hover(hit)" (click)="store.hover(hit)"/>
+    }
+   </svg>
+  }@else{<p class="aps-empty">{{store.missing()}}</p>}
+ </div>
+ <p class="aps-point" aria-live="polite">{{store.hint()}}</p>
+ @if(store.hasMore()){<small class="aps-partial">{{store.copy().partial}}</small>}
+ @if(store.summaryRows().length){
+  <dl class="aps-summary">@for(row of store.summaryRows();track $index){<dt>{{row.label}}</dt><dd>{{row.value}}</dd>}</dl>
+ }
+</lit-modal>

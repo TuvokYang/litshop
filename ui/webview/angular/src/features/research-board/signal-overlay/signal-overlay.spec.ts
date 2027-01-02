@@ -1,7 +1,7 @@
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { afterEach, describe, expect, it } from 'vitest';
-import { decodeBoardEventBatch, projectBoardEvents, type BoardStreamRecord } from '../../../../../src/research-board-events.js';
-import type { BoardGraphProjection } from '../../../../../src/research-board-shell.js';
+import { decodeBoardEventBatch, projectBoardEvents, type BoardStreamRecord } from '../../../../../src/board-event-journal.js';
+import type { BoardGraphProjection } from '../../../../../src/board-projection.js';
 import { layoutTopology, routeTopologyEdge, type TopologyLayout } from '../../../../../src/topology-layout.js';
 import { BoardSignalOverlayComponent } from './signal-overlay.component';
 import { SIGNAL_MOTION_CLOCK, SignalOverlayStore, admittedSignal, type SignalMotionClock } from './signal-overlay-store';

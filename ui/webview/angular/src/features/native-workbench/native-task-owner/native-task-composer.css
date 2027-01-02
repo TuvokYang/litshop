@@ -1,0 +1,11 @@
+:host{display:block;width:100%;min-width:0}
+.native-task-composer{width:min(780px,100%);padding:0 6px 3px;margin-inline:auto;box-sizing:border-box;color:var(--ink,#222)}
+.native-composer-actions,.composer-input-actions{display:flex;align-items:center;gap:4px;min-height:24px}
+.native-composer-actions:empty{display:none}
+.spacer{flex:1;min-width:0}
+.composer-body{border:1px solid var(--line,#d0d0d0);border-radius:12px;background:var(--surface,#fff);padding:6px 8px 3px;min-width:0}
+textarea{width:100%;resize:vertical;max-height:32vh;min-height:3.75rem;box-sizing:border-box;display:block;border:0;outline:none;background:transparent;color:inherit;font:inherit;line-height:1.25rem;padding:5px 4px;field-sizing:content}
+button{font:inherit;color:inherit;background:transparent;border:0;border-radius:4px;cursor:pointer;padding:3px 5px;font-size:12px}
+button:hover:not(:disabled){background:var(--hover,#eee)}button:focus-visible{outline:1px solid var(--muted,#999);outline-offset:-1px}button:disabled{opacity:.45;cursor:default}
+button[litIconButton]{height:26px;width:26px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;padding:4px}
+.composer-toolbar{font-size:11px;color:var(--muted,#666);min-height:22px;padding:3px;overflow-wrap:anywhere}

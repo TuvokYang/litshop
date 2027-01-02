@@ -1,6 +1,6 @@
 import {afterNextRender,afterRenderEffect,ChangeDetectionStrategy,Component,DestroyRef,effect,ElementRef,inject,input,signal,untracked,viewChild} from '@angular/core';
-import type {BoardGraphProjection} from '../../../../../src/research-board-shell.js';
-import type {ConveyorMeasurement} from '../../../../../src/projected-conveyor.js';
+import type {BoardGraphProjection} from '../../../../../src/board-projection.js';
+import type {ConveyorMeasurement} from '../../../../../src/two-phase-conveyor.js';
 import {EventTrackStore} from './event-track-store.js';
 
 @Component({

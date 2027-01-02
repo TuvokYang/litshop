@@ -1,7 +1,7 @@
 import { Component, signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ModalComponent, type ModalCloseReason } from './index';
+import { ModalComponent, type ModalCloseReason, type ModalSize } from './index';
 
 @Component({
   standalone: true,
@@ -16,6 +16,8 @@ import { ModalComponent, type ModalCloseReason } from './index';
       [closeOnEscape]="escape()"
       [closeOnBackdrop]="backdrop()"
       [centerX]="center()"
+      [centerY]="centerY()"
+      [size]="size()"
       [showFooter]="footer()"
       describedBy="document-help"
       (closed)="results.push($event)"
@@ -34,6 +36,8 @@ class Host {
   readonly backdrop = signal(false);
   readonly center = signal<number | null>(null);
   readonly footer = signal(true);
+  readonly centerY = signal<number | null>(null);
+  readonly size = signal<ModalSize>('regular');
   readonly results: ModalCloseReason[] = [];
 }
 
@@ -118,6 +122,17 @@ describe('ModalComponent native dialog lifecycle', () => {
   afterEach(() => {
     fixture.destroy();
     vi.restoreAllMocks();
+  });
+
+  it('applies only the explicit statistics size and optional vertical anchor', async () => {
+    expect(dialog.classList.contains('api-statistics')).toBe(false);
+    expect(dialog.style.getPropertyValue('--lit-modal-center-y')).toBe('');
+    host.size.set('statistics');
+    host.centerY.set(425);
+    await reveal();
+    expect(dialog.getAttribute('data-size')).toBe('statistics');
+    expect(dialog.classList.contains('api-statistics')).toBe(true);
+    expect(dialog.style.getPropertyValue('--lit-modal-center-y')).toBe('425px');
   });
 
   it('projects content, exposes accessible title, and uses one native showModal per opening', async () => {

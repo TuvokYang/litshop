@@ -1,9 +1,8 @@
 import {SlantedScrollbar} from './projected-scrollbar.js';
 import {applyVisibleProjection,boardReservation,ConveyorRoll,prepareAppend,projectConveyor,projectLive,ROW_HEIGHT,ROLL_MS,type ActualSource,type LiveProjection,type PlaneMetrics,type ProjectionFrame,type StreamRect} from './two-phase-conveyor.js';
 export interface ActualRecord {id:string}
-/** plane = OUTER trapezoid viewport rect (excluding safety gap), metric
- * offsets locate actual scrolling content relative to that outer rect. */
-export interface ConveyorMeasurement {height:number;metrics:PlaneMetrics;plane:StreamRect}
+import type {ConveyorMeasurement} from './two-phase-conveyor.js';
+export type {ConveyorMeasurement} from './two-phase-conveyor.js';
 const sameRect=(a:StreamRect,b:StreamRect)=>Math.abs(a.left-b.left)<=1&&Math.abs(a.top-b.top)<=1&&Math.abs(a.width-b.width)<=1&&Math.abs(a.height-b.height)<=1;
 export interface ConveyorOptions<T extends ActualRecord> {
  renderRow(record:T):HTMLElement;

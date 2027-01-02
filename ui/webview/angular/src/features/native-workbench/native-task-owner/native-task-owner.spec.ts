@@ -1,0 +1,250 @@
+import {TestBed} from '@angular/core/testing';
+import {inject} from '@angular/core';
+import {COMPOSITION_BUFFER_MODE} from '@angular/forms';
+import {afterEach,describe,expect,it,vi} from 'vitest';
+import type {NativeTaskSelection,NativeTaskSnapshot,NativeTaskProjection} from './native-task-port';
+import {NativeTaskTransport} from './native-task-transport';
+import {NativeTaskComposer} from './native-task-composer';
+import {NativeTaskOwnerService,NATIVE_TASK_OWNER,nativeTaskSelectionFromResearch,preparePrivateNativeTaskOwner,type NativeTaskRefreshReason,type TaskReadFenceHost} from './native-task-owner-service';
+import {NativeReadHost} from '../native-read-host';
+import {NativeReaderStore,NATIVE_READER_OWNER_PORT} from '../../native-reader';
+import {BrowserWorkbenchStore,BROWSER_SELECTION_STORAGE} from '../../browser-workbench/browser-workbench-store';
+import {BROWSER_READ_HOST,ReadOnlyLibraryPort} from '../../../core/read-only-library-port';
+import {BrowserReadHost} from '../../../../../src/browser-host.js';
+import type {ResearchSnapshot} from '../../../../../src/contracts.js';
+const projectId='10000000-0000-4000-8000-000000000001',taskId='10000000-0000-4000-8000-000000000002',chatId='10000000-0000-4000-8000-000000000003';
+const task:NativeTaskSelection={kind:'task',projectId,generation:'4',viewRevision:8,taskId,taskRevision:'7'};
+const chat:NativeTaskSelection={kind:'independent',chatId,catalogRevision:'9'};
+const main:NativeTaskSelection={kind:'coordinator',projectId,generation:'4',viewRevision:8,conversationId:'10000000-0000-4000-8000-000000000004',mainRevision:'6'};
+const offerA='10000000-0000-4000-8000-00000000000a',offerB='10000000-0000-4000-8000-00000000000b';
+function snap(selection:NativeTaskSelection=task,revision=1,rights:Partial<NativeTaskProjection>={}):NativeTaskSnapshot{return {
+ version:1,type:'nativeOwner.snapshot',selection,projection:{revision,kind:selection.kind==='task'?'manual':selection.kind,canConnect:false,canSend:true,canStop:false,canClose:true,canReviewTask:false,canCancelTask:false,...rights}
+};}
+const tick=async()=>{await Promise.resolve();await Promise.resolve();await Promise.resolve();};
+function harness(actualHost?:TaskReadFenceHost){
+ const sent:unknown[]=[],refresh:NativeTaskRefreshReason[]=[],listeners=new Set<(e:{data:unknown})=>void>();
+ let gesture=false,release=false,hook:(()=>((id:string|undefined)=>void)|undefined)|undefined,current=true;
+ const channel={postMessage:(m:unknown)=>sent.push(m),addEventListener:(_type:'message',fn:(e:{data:unknown})=>void)=>listeners.add(fn),removeEventListener:(_type:'message',fn:(e:{data:unknown})=>void)=>listeners.delete(fn)};
+ let service!:NativeTaskOwnerService;
+ const transport=new NativeTaskTransport(channel,(edge,snapshot)=>service.onTransportEdge(edge,snapshot),()=>gesture,undefined,1000);
+ service=new NativeTaskOwnerService(transport,actualHost??{bindNativeTaskReadFence:f=>{hook=f;return()=>{hook=undefined;release=true;};}},reason=>refresh.push(reason));
+ service.setLocale('en-US');
+ const emit=(type:string,extra:Record<string,unknown>={})=>{for(const fn of [...listeners])fn({data:{version:1,type:'workbench.task.'+type,...extra}})};
+ const trusted=<T>(f:()=>T):T=>{gesture=true;try{return f();}finally{gesture=false;}};
+ const read=(id:string|undefined)=>{const finish=hook?.();if(!finish)return false;finish(id);return true;};
+ const active=()=>current;
+ const replaceRead=()=>{current=false;};const restoreRead=()=>{current=true;};
+ const present=(selection:NativeTaskSelection,permit?:object)=>service.presentVerified(service.epoch(),selection,permit,active);
+ async function passive(selection:NativeTaskSelection,native:NativeTaskSnapshot,offer=offerA){
+  expect(read(offer)).toBe(true);emit('offered',{selection,offerId:offer});
+  emit('snapshot',{requestId:null,snapshot:native});expect(await present(selection)).toBe(true);
+ }
+ return {service,transport,sent,refresh,emit,trusted,read,present,passive,replaceRead,restoreRead,active,release:()=>release,listenerCount:()=>listeners.size};
+}
+const owned=new Set<NativeTaskOwnerService>();
+function testOwner(){const h=harness();owned.add(h.service);return h;}
+afterEach(()=>{for(const o of owned)o.dispose();owned.clear();TestBed.resetTestingModule();vi.useRealTimers();});
+describe('Private native task owner exact physical protocol',()=>{
+ it('requires real trusted selection gesture + final successful header + exact offer; read/poll cannot select automatically',async()=>{
+  const h=testOwner();expect(h.service.epoch()).toBeUndefined();expect(h.service.captureSelection(task)).toBeUndefined();
+  h.emit('ready');const epoch=h.service.epoch();
+  expect(h.service.captureSelection(task)).toBeUndefined();expect(h.read(undefined)).toBe(true);
+  h.emit('offered',{selection:task,offerId:offerA});expect(await h.present(task)).toBe(false);expect(h.sent).toHaveLength(0);
+  const permit=h.trusted(()=>h.service.captureSelection(task));expect(permit).toBeDefined();
+  expect(h.read(offerB)).toBe(true);h.emit('offered',{selection:task,offerId:offerA});
+  const pending=h.service.presentVerified(epoch,task,permit,h.active);await tick();expect(h.sent).toHaveLength(0);
+  h.emit('offered',{selection:task,offerId:offerB});await tick();
+  expect(h.sent).toEqual([{version:1,type:'workbench.task.select',requestId:1,offerId:offerB,payload:{version:1,type:'nativeOwner.select',selection:task}}]);
+  expect(h.read(offerA)).toBe(false); // host overlap prevented
+  h.emit('snapshot',{requestId:1,snapshot:snap(chat,1)});expect(h.transport.pending()).toBe(true);
+  h.emit('snapshot',{requestId:1,snapshot:snap(task,1)});expect(await pending).toBe(true);
+  expect(h.service.view().scope?.revision).toBe(1);expect(h.service.view().readOnly).toBe(false);
+  expect(h.sent).toHaveLength(1);
+  // Read-only refresh can recover a real already-selected snapshot, not
+  // select/start a task again in the absence of a trusted permit.
+  await h.passive(task,snap(task,2));expect(h.sent).toHaveLength(1);
+  expect(await h.service.presentVerified(epoch!,task,permit,h.active)).toBe(true);expect(h.sent).toHaveLength(1);
+ });
+ it('uses the real NativeReadHost final response header, discards intermediate offers and fences overlapping native HTTP reads',async()=>{
+  const attemptId='10000000-0000-4000-8000-000000000005',project={id:projectId,name:'Research',generation:'4'};
+  const p={selection:'project' as const,projectTitle:'Research',projectGeneration:'4',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false,canSelectTask:true,tasks:[{id:taskId,title:'Task',status:'completed' as const,todoCounts:{done:0,total:0}}]};
+  const board:ResearchSnapshot={projectId,taskId:projectId,revision:8,locale:'en-US',taskTitle:'Research',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:p};
+  const selected:ResearchSnapshot={...board,taskId,progress:{...p,selection:'task',canSelectTask:false,taskRevision:'7',lastAttemptId:attemptId,attempts:[{id:attemptId,status:'completed',times:{}}]}};
+  const history={projectId,generation:'4',viewRevision:8,taskId,attemptId,claimRevision:'7',availability:'available',totalTurns:1,hasMore:false,turns:[{index:0,startedMs:100,endedMs:200,outcome:'completed',profileName:'Configured model',userText:'Actual question',assistantText:'Actual response'}]};
+  TestBed.configureTestingModule({providers:[NativeReaderStore,{provide:NATIVE_READER_OWNER_PORT,useValue:{postMessage:()=>{},subscribe:()=>()=>{}}}]});
+  const requests:string[]=[];
+  const fetcher:typeof fetch=async(input,init)=>{
+    const route=String(input).slice('/api/preview/'.length);requests.push(route);
+    expect(init?.credentials).toBe('omit');
+    switch(route){
+     case 'capabilities':return Response.json({version:1,readOnly:true,library:true,researchProgress:true,researchTaskHistory:true});
+     case 'research':return Response.json({projects:[project],hasMore:false});
+     case 'research/select':return Response.json({version:1,type:'research.snapshot',snapshot:board});
+     case 'research/task':return Response.json({version:1,type:'research.snapshot',snapshot:selected},{headers:{'X-Litshop-Task-Offer':offerA}});
+     case 'research/task-history':return Response.json(history,{headers:{'X-Litshop-Task-Offer':offerB}});
+     default:throw Error('Unexpected native route');
+    }
+  };
+  const host=new NativeReadHost(fetcher,TestBed.inject(NativeReaderStore)),h=harness(host);owned.add(h.service);h.emit('ready');
+  await host.capabilities();const list=await host.projects();const scope=await host.selectProject(list.projects[0]!);
+  const permit=h.trusted(()=>h.service.captureSelection(task));expect(permit).toBeDefined();
+  const actual=await host.selectTask(project,scope,taskId);h.emit('offered',{selection:task,offerId:offerA});
+  expect(await host.taskHistory(project,actual,attemptId)).toEqual(history);
+  const witness=nativeTaskSelectionFromResearch(actual)!;expect(witness).toEqual(task);
+  const pending=h.present(witness,permit);await tick();expect(h.sent).toHaveLength(0);
+  h.emit('offered',{selection:task,offerId:offerB});await tick();
+  expect(h.sent[0]).toMatchObject({type:'workbench.task.select',offerId:offerB,requestId:1});
+  const count=requests.length;await expect(host.projects()).rejects.toBeDefined();expect(requests).toHaveLength(count);
+  h.emit('snapshot',{requestId:1,snapshot:snap(task,1)});expect(await pending).toBe(true);
+  expect(h.service.view().scope?.revision).toBe(1);expect(h.sent).toHaveLength(1);
+  h.service.dispose();expect(await host.projects()).toEqual(list);expect(requests).toHaveLength(count+1);
+ });
+ it('installs private listener before Angular owner creation; only actual final ready/clear edge survives attachment',async()=>{
+  const listeners=new Set<(e:{data:unknown})=>void>(),sent:unknown[]=[],events:string[]=[];
+  const chrome={webview:{postMessage:(v:unknown)=>sent.push(v),addEventListener:(_type:string,fn:(e:{data:unknown})=>void)=>listeners.add(fn),removeEventListener:(_type:string,fn:(e:{data:unknown})=>void)=>listeners.delete(fn)}};
+  const win={chrome,top:undefined as unknown};win.top=win;
+  const doc={URL:'https://litshop.localhost/browser.html',addEventListener:()=>{},removeEventListener:()=>{}};
+  const pre=preparePrivateNativeTaskOwner(win as unknown as Window,doc as unknown as Document)!;
+  expect(listeners.size).toBe(1);const emit=(type:string,data:object={})=>{for(const fn of listeners)fn({data:{version:1,type:'workbench.task.'+type,...data}});};
+  emit('ready');emit('offered',{selection:task,offerId:offerA});emit('snapshot',{requestId:null,snapshot:snap(task,99)});emit('clear');emit('ready');
+  let fence:(()=>((id:string|undefined)=>void)|undefined)|undefined;
+  const owner=pre.attach({bindNativeTaskReadFence:f=>{fence=f;return()=>{fence=undefined;};}},reason=>events.push(reason))!;owned.add(owner);
+  expect(owner.epoch()).toBeDefined();expect(events).toEqual(['ready']);expect(owner.view().visible).toBe(false);expect(sent).toHaveLength(0);
+  expect(pre.attach({bindNativeTaskReadFence:()=>()=>{}},()=>{})).toBeUndefined();
+  fence!()!(offerA);
+  // The pre-read offered and snapshot state was discarded, even with the
+  // same public coordinate and offer ID. No pre-bootstrap capability replay.
+  expect(await owner.presentVerified(owner.epoch(),task,undefined,()=>true)).toBe(false);
+  expect(owner.view().canSend).toBe(false);expect(sent).toHaveLength(0);
+  pre.dispose();expect(listeners.size).toBe(0);expect(fence).toBeUndefined();
+  expect(preparePrivateNativeTaskOwner(win as unknown as Window,{...doc,URL:'http://localhost/browser.html'} as unknown as Document)).toBeUndefined();
+  const second=preparePrivateNativeTaskOwner(win as unknown as Window,doc as unknown as Document)!;emit('ready');emit('clear');
+  const final=second.attach({bindNativeTaskReadFence:()=>()=>{}},reason=>events.push(reason))!;owned.add(final);
+  expect(final.epoch()).toBeUndefined();expect(events).toEqual(['ready']);second.dispose();expect(listeners.size).toBe(0);
+ });
+ it('locks every consumed revision, admits only correct receipt, preserves edited draft and refreshes read-only',async()=>{
+  const h=testOwner();h.emit('ready');await h.passive(task,snap(task,1));
+  const v=h.service.view();h.service.edit(v.local,'original');
+  const call=h.trusted(()=>h.service.dispatch(v.scope,'send'));
+  expect(h.sent[0]).toEqual({version:1,type:'workbench.task.intent',requestId:1,payload:{version:1,type:'nativeOwner.intent',revision:1,operation:'send',text:'original'}});
+  expect(await h.trusted(()=>h.service.dispatch(v.scope,'send'))).toBe(false);expect(h.read(offerA)).toBe(false);
+  h.service.edit(v.local,'new draft');
+  h.emit('result',{requestId:1,receipt:{revision:1,outcome:'requested'}});expect(h.transport.pending()).toBe(true);
+  h.emit('result',{requestId:1,receipt:{revision:1,outcome:'prompt_admitted'}});expect(await call).toBe(true);await tick();
+  expect(h.service.view().draft).toBe('new draft');expect(h.refresh).toContain('refresh');
+  await h.passive(task,snap(task,2,{canSend:false,canStop:true}));
+  const stop=h.trusted(()=>h.service.dispatch(h.service.view().scope,'stop'));expect(h.sent[1]).toMatchObject({payload:{operation:'stop',revision:2}});
+  h.emit('result',{requestId:2,receipt:{revision:2,outcome:'requested'}});expect(await stop).toBe(true);await tick();
+  await h.passive(task,snap(task,3));
+  const close=h.trusted(()=>h.service.dispatch(h.service.view().scope,'close'));expect(h.sent[2]).toMatchObject({payload:{operation:'close',revision:3}});
+  h.emit('result',{requestId:3,receipt:{revision:3,outcome:'requested'}});expect(await close).toBe(true);
+ });
+ it('review-only Connect in independent/coordinator lanes is no-text and does not imply active actor or auto refresh',async()=>{
+  const h=testOwner();h.emit('ready');
+  const review={canConnect:true,canSend:false,canStop:false,canClose:false};
+  await h.passive(chat,snap(chat,1,review));
+  const v=h.service.view();h.service.edit(v.local,'private unsent draft');
+  expect(await h.trusted(()=>h.service.dispatch(v.scope,'send'))).toBe(false);
+  const call=h.trusted(()=>h.service.dispatch(v.scope,'connect'));
+  expect(h.sent[0]).toEqual({version:1,type:'workbench.task.intent',requestId:1,payload:{version:1,type:'nativeOwner.intent',revision:1,operation:'connect'}});
+  h.emit('result',{requestId:1,receipt:{revision:1,outcome:'prompt_admitted'}});expect(h.transport.pending()).toBe(true);
+  h.emit('result',{requestId:1,receipt:{revision:1,outcome:'review_opened'}});expect(await call).toBe(true);await tick();
+  expect(h.service.view().draft).toBe('private unsent draft');expect(h.service.view().canSend).toBe(false);expect(h.refresh).toEqual(['ready']);
+  h.emit('clear');h.emit('ready');await h.passive(main,snap(main,2,review));
+  expect(h.service.view().draft).toBe('');expect(h.service.view().canConnect).toBe(true);expect(h.sent).toHaveLength(1);
+ });
+ it('physical clear/dispose retires pending permit/receipt, no replay; pending/running scheduler tasks have no live control',async()=>{
+  const h=testOwner();h.emit('ready');await h.passive(task,snap(task,1));h.service.edit(h.service.view().local,'retain this');
+  const call=h.trusted(()=>h.service.dispatch(h.service.view().scope,'send'));h.emit('clear');expect(await call).toBe(false);
+  const retiredEpoch=h.service.epoch();expect(retiredEpoch).toBeUndefined();h.emit('ready');
+  h.emit('result',{requestId:1,receipt:{revision:1,outcome:'prompt_admitted'}});expect(h.sent).toHaveLength(1);
+  await h.passive(task,snap(task,2,{kind:'running_task',canSend:false,canStop:false,canClose:false}));
+  expect(h.service.view().draft).toBe('retain this');expect(h.service.view().sendEnabled).toBe(false);
+  expect(h.service.view().canClose).toBe(false);expect(h.service.view().canConnect).toBe(false);
+  expect(h.listenerCount()).toBe(1);h.service.dispose();expect(h.listenerCount()).toBe(0);expect(h.release()).toBe(true);expect(h.read(offerA)).toBe(false);
+ });
+ it('derives task witness only from exact read projection, never scheduler project or fake live rights',()=>{
+   const row:ResearchSnapshot={projectId,taskId,revision:8,locale:'en-US',taskTitle:'Actual task',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],
+    progress:{selection:'task',projectTitle:'Research',projectGeneration:'4',taskRevision:'7',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false}};
+   expect(nativeTaskSelectionFromResearch(row)).toEqual(task);
+   expect(nativeTaskSelectionFromResearch({...row,canSend:true})).toBeUndefined();
+   expect(nativeTaskSelectionFromResearch({...row,taskId:projectId,progress:{...row.progress!,selection:'project',taskRevision:undefined}})).toBeUndefined();
+ });
+});
+describe('Actual Angular native task composer',()=>{
+ it('keeps same actor IME across the actual native read fence; exact action comes from fresh revision, old actor input cannot cross',async()=>{
+  const h=testOwner();h.emit('ready');await h.passive(task,snap(task,1));
+  TestBed.configureTestingModule({imports:[NativeTaskComposer],providers:[{provide:NATIVE_TASK_OWNER,useValue:h.service},{provide:COMPOSITION_BUFFER_MODE,useValue:true}]});
+  const fixture=TestBed.createComponent(NativeTaskComposer),root:HTMLElement=fixture.nativeElement;
+  fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  const area=root.querySelector<HTMLTextAreaElement>('textarea')!;area.focus();area.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+  h.replaceRead();expect(h.read(offerB)).toBe(true); // no DOM render: old input still has buffered IME
+  area.value='中文';area.dispatchEvent(new CompositionEvent('compositionend',{data:'中文',bubbles:true}));
+  expect(h.service.view().draft).toBe('中文');expect(h.sent).toHaveLength(0);
+  h.restoreRead();h.emit('offered',{selection:task,offerId:offerB});h.emit('snapshot',{requestId:null,snapshot:snap(task,2)});
+  expect(await h.present(task)).toBe(true);fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  expect(root.querySelector('textarea')).toBe(area);expect(area.value).toBe('中文');
+  h.trusted(()=>root.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click());expect(h.sent[0]).toMatchObject({payload:{revision:2,operation:'send',text:'中文'}});
+  h.emit('result',{requestId:1,receipt:{revision:2,outcome:'prompt_admitted'}});await tick();
+  expect(h.service.view().draft).toBe('');
+  area.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+  const permit=h.trusted(()=>h.service.captureSelection(chat));expect(permit).toBeDefined();
+  area.value='old draft';area.dispatchEvent(new CompositionEvent('compositionend',{data:'old draft',bubbles:true}));
+  await h.passive(chat,snap(chat,3));fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  const newArea=root.querySelector<HTMLTextAreaElement>('textarea')!;expect(newArea).not.toBe(area);expect(newArea.value).toBe('');
+  area.dispatchEvent(new Event('input',{bubbles:true}));expect(h.service.view().draft).toBe('');
+ });
+});
+
+describe('Actual BrowserWorkbenchStore private adapter and public read-only boundary',()=>{
+ const attempt='10000000-0000-4000-8000-000000000005',project={id:projectId,name:'Research',generation:'4'};
+ const board:ResearchSnapshot={projectId,taskId:projectId,revision:8,locale:'en-US',taskTitle:'Research',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],
+  progress:{selection:'project',projectTitle:'Research',projectGeneration:'4',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false,canSelectTask:true,tasks:[{id:taskId,title:'Task',status:'completed',todoCounts:{done:0,total:0}}]}};
+ const selected:ResearchSnapshot={...board,taskId,progress:{...board.progress!,selection:'task',canSelectTask:false,taskRevision:'7',lastAttemptId:attempt,attempts:[{id:attempt,status:'completed',times:{}}]}};
+ const history={projectId,generation:'4',viewRevision:8,taskId,attemptId:attempt,claimRevision:'7',availability:'available',totalTurns:1,hasMore:false,turns:[{index:0,startedMs:100,endedMs:200,outcome:'completed',profileName:'Actual model',userText:'Actual question',assistantText:'Actual answer'}]};
+ function make(native:boolean){
+  let h:ReturnType<typeof harness>|undefined,passiveNext=false;
+  const calls:string[]=[];
+  const fetcher:typeof fetch=async(input,init)=>{
+   const route=String(input).slice('/api/preview/'.length);calls.push(route);expect(init?.credentials).toBe('omit');
+   switch(route){
+    case 'capabilities':return Response.json({version:1,readOnly:true,library:true,researchProgress:true,researchTaskHistory:true});
+    case 'research':return Response.json({projects:[project],hasMore:false});
+    case 'research/select':return Response.json({version:1,type:'research.snapshot',snapshot:board});
+    case 'research/task':h?.emit('offered',{selection:task,offerId:offerA});return Response.json({version:1,type:'research.snapshot',snapshot:selected},{headers:{'X-Litshop-Task-Offer':offerA}});
+    case 'research/task-history':
+      if(passiveNext){h?.emit('offered',{selection:task,offerId:offerB});h?.emit('snapshot',{requestId:null,snapshot:snap(task,2)});}
+      return Response.json(history,{headers:{'X-Litshop-Task-Offer':offerB}});
+    default:throw Error('Unexpected actual owner-read route '+route);
+   }
+  };
+  TestBed.configureTestingModule({providers:[
+    BrowserWorkbenchStore,ReadOnlyLibraryPort,NativeReaderStore,{provide:NATIVE_READER_OWNER_PORT,useValue:{postMessage:()=>{},subscribe:()=>()=>{}}},
+    {provide:BROWSER_SELECTION_STORAGE,useValue:{getItem:()=>JSON.stringify({mode:'research'}),setItem:()=>{},removeItem:()=>{}}},
+    {provide:BROWSER_READ_HOST,useFactory:()=>native?new NativeReadHost(fetcher,inject(NativeReaderStore)):new BrowserReadHost(fetcher)},
+    ...(native?[{provide:NATIVE_TASK_OWNER,useFactory:()=>{h=harness(inject(BROWSER_READ_HOST) as NativeReadHost);owned.add(h.service);return h.service;}}]:[]),
+  ]});
+  const store=TestBed.inject(BrowserWorkbenchStore);return {store,calls,get owner(){return h;},passive:()=>{passiveNext=true;}};
+ }
+ it('explicit task selection waits for the final actual history offer; read-only task refresh never sends select again',async()=>{
+  const fixture=make(true),store=fixture.store,h=fixture.owner!;
+  h.emit('ready');await store.start();await store.selectProject(store.projects()!.projects[0]!);
+  expect(store.researchView()).toBe('board');expect(h.sent).toHaveLength(0);
+  const activation=h.trusted(()=>store.selectTask(taskId));
+  await vi.waitFor(()=>expect(fixture.calls).toContain('research/task-history'));
+  expect(h.sent).toHaveLength(0);
+  h.emit('offered',{selection:task,offerId:offerB});
+  await vi.waitFor(()=>expect(h.sent[0]).toMatchObject({type:'workbench.task.select',requestId:1,offerId:offerB}));
+  h.emit('snapshot',{requestId:1,snapshot:snap(task,1)});await activation;
+  expect(store.researchView()).toBe('task');expect(h.service.view().scope?.revision).toBe(1);
+  fixture.passive();await store.selectTask(taskId,false);
+  expect(h.service.view().scope?.revision).toBe(2);expect(h.sent).toHaveLength(1);
+ });
+ it('ordinary HTTP read owner can display the same task history but has no live owner channel',async()=>{
+  const {store,calls,owner}=make(false);expect(owner).toBeUndefined();
+  await store.start();await store.selectProject(store.projects()!.projects[0]!);await store.selectTask(taskId);
+  expect(store.researchView()).toBe('task');expect(calls).toContain('research/task-history');
+  expect(store.taskSnapshot()?.canSend).toBe(false);expect(store.taskSnapshot()?.canStop).toBe(false);
+  expect(TestBed.inject(NATIVE_TASK_OWNER,null)).toBeNull();
+ });
+});

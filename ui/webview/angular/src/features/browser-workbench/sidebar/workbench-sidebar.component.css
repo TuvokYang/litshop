@@ -132,3 +132,6 @@
   color: var(--muted);
   padding: 2px 8px 2px 22px;
 }
+
+.browser-project-pages{display:flex;gap:4px;justify-content:center;align-items:center;flex-wrap:wrap;min-width:0;}
+.browser-project-pages .browser-more-chats{width:auto; flex:0 1 auto;}

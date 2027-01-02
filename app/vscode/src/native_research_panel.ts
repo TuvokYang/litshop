@@ -1,7 +1,6 @@
 import {installAngularOwner} from './angular_owner_package';
 import type {OwnerRuleLayer} from '../../../ui/webview/src/agent-settings-contract';
 import * as vscode from 'vscode';
-import {randomBytes} from 'node:crypto';
 import {lstat,realpath} from 'node:fs/promises';
 import {captureNativeOriginalEditor,type NativeOriginalDisplayWitness} from './native_resident_selection';
 import {originalListRequest} from './native_resident_original_model';
@@ -18,7 +17,6 @@ import {NativeResidentOriginalScopeSchema,NativeResidentClaimSourceSchema,Native
 import {readCoordinatorSnapshot} from './coordinator_progress_model';
 import {readCoordinatorHistorySnapshot} from './coordinator_history_model';
 import type {Role} from '../../../ui/webview/src/contracts';
-const escape=(s:string)=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
 const role=(r?:ResearchRole):Exclude<Role,'coordinator'>|undefined=>({[ResearchRole.EXECUTOR]:'executor',[ResearchRole.VERIFIER]:'verifier',[ResearchRole.REVIEWER]:'reviewer',[ResearchRole.WRITER]:'writer',[ResearchRole.RESEARCHER]:'researcher'} as const)[r as 2|3|4|5|7];
 const roleName=(r:ResearchRole,zh:boolean)=>({[ResearchRole.COORDINATOR]:zh?'协调器':'Coordinator',[ResearchRole.EXECUTOR]:zh?'执行器':'Executor',[ResearchRole.VERIFIER]:zh?'验证器':'Verifier',[ResearchRole.REVIEWER]:zh?'审查器':'Reviewer',[ResearchRole.WRITER]:zh?'写作':'Writer',[ResearchRole.RESEARCHER]:zh?'研究器':'Researcher'} as Record<number,string>)[r];
 const selectionStatus=[ResearchTaskStatus.SUCCEEDED,ResearchTaskStatus.FAILED,ResearchTaskStatus.CANCELLED,ResearchTaskStatus.INTERRUPTED,ResearchTaskStatus.INVALIDATED];
@@ -146,10 +144,9 @@ export class NativeResearchPanel implements vscode.Disposable{
   // One subscription for the current view; older callback generations are
   // inert on a typed actor switch. No command is sourced from the WebView.
   current.messageSub=current.panel.webview.onDidReceiveMessage(raw=>{if(live()&&current.bridge===bridge)void bridge.receive(raw)});
-  const root=vscode.Uri.joinPath(this.extensionUri,'dist','webview'),view=current.panel.webview,nonce=randomBytes(24).toString('base64'),source=view.cspSource,asset=(n:string)=>escape(view.asWebviewUri(vscode.Uri.joinPath(root,n)).toString());
-  const policy=`default-src 'none'; connect-src 'none'; img-src ${source}; style-src ${source} 'unsafe-inline'; frame-src 'none'; script-src ${source} 'nonce-${nonce}';`;
+  const root=vscode.Uri.joinPath(this.extensionUri,'dist','webview'),view=current.panel.webview;
   current.panel.title=selection.title;
-  void installAngularOwner(view,root,'native-research',locale,live).then(angular=>{if(angular==='absent'&&live())view.html=`<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escape(policy)}">${['gallery.css','research.css','rich-content.css','api-statistics.css','native-research.css'].map(f=>`<link rel="stylesheet" href="${asset(f)}">`).join('')}<title>Litshop</title></head><body class="native-research-body"><main id="workspace"></main><script type="module" nonce="${nonce}" src="${asset('native-research-index.js')}"></script></body></html>`;}).catch(()=>{if(live()){view.html='<!doctype html><html><body></body></html>';void vscode.window.showErrorMessage(t('研究界面加载失败。','Research interface could not load.'));}});
+  void installAngularOwner(view,root,'native-research',locale,live).catch(()=>{if(live()){view.html='<!doctype html><html><body></body></html>';void vscode.window.showErrorMessage(t('研究界面加载失败。','Research interface could not load.'));}});
  }
  private async replaceSelectedTask(current:Current,zh:boolean,live:()=>boolean):Promise<'applied'|'cancelled'|'uncertain'>{
   const t=(a:string,b:string)=>zh?a:b;
