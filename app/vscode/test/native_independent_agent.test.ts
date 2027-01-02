@@ -150,7 +150,7 @@ test('actual native TS HostBridge drives Rust ACP owner and reopens SQLite histo
   const click=(operation:string,text?:string)=>bridge!.receive({version:1,type:'nativeChat.intent',revision:latest().revision,operation,...(text!==undefined?{text}:{})});
   // Polling/refresh is deliberately bounded and no control click gets
   // rebound or replayed. Wait for the current actual visible snapshot.
-  const waitFor=async(fn:()=>boolean)=>{for(let i=0;i<1200;i++){if(fn())return;assert.equal(warnings.length,0,JSON.stringify({warnings,state:latest().state,count:latest().history[0].summary.messageCount}));await delay(25)}throw Error('actual native ACP lifecycle deadline')};
+  const waitFor=async(fn:()=>boolean)=>{for(let i=0;i<1200;i++){if(fn())return;assert.equal(warnings.length,0,JSON.stringify({warnings,state:latest().state,count:latest().history[0].summary.messageCount}));await delay(25)}throw Error('actual native ACP lifecycle deadline: '+JSON.stringify({phase:latest().state.phase,outcome:latest().state.outcome,workerReaped:latest().state.workerReaped,canStart:latest().state.canStart,canSend:latest().state.canSend,canClose:latest().state.canClose,canStop:latest().state.canStop,busy:latest().busy,warnings}))};
   await bridge.receive({version:1,type:'nativeChat.ready'});const chatId=latest().history[0].summary.id;
   assert.equal(latest().state.canStart,true);assert.equal(latest().history[0].summary.messageCount,0);
   await click('start');assert.equal(launches,1,'first real launch review: '+JSON.stringify({warnings,phase:latest().state.phase,closed:client.isClosed}));assert.equal(latest().state.canStart,true);assert.equal(latest().history[0].summary.messageCount,0);
@@ -159,7 +159,9 @@ test('actual native TS HostBridge drives Rust ACP owner and reopens SQLite histo
   await click('send',prompt);await waitFor(()=>latest().state.canSend&&latest().state.outcome==='completed'&&latest().history[0].summary.messageCount===2);
   assert.ok(latest().history[0].chunks.some(c=>c.human&&c.text.includes('******')));assert.ok(latest().history[0].chunks.some(c=>!c.human));
   assert.ok(latest().history[0].chunks.every(c=>!c.text.includes(secret)));
-  await click('send','cancel real TS wire turn');await waitFor(()=>latest().state.canStop);
+  // Require observed provider output before testing in-flight cancellation;
+  // cancelling a queued turn before dispatch is a separate valid outcome.
+  await click('send','cancel real TS wire turn');await waitFor(()=>latest().state.canStop&&!!latest().state.activeText&&!latest().busy);
   await click('stop');await waitFor(()=>latest().state.canSend&&latest().state.outcome==='cancelled');
   const count=latest().history[0].summary.messageCount;assert.ok(count>=3);
   await click('close');await waitFor(()=>latest().state.workerReaped&&latest().state.canStart);
@@ -199,4 +201,18 @@ test('native ordinary Stop during actual bridge poll reports definite non-admiss
   assert.equal(views.at(-1)?.state.canStop,true);await stop(2);assert.deepEqual(controls,['stop']);
   assert.equal(views.at(-1)?.state.canSend,true);assert.equal(views.at(-1)?.state.outcome,'cancelled');
  }finally{release();bridge.dispose()}
+});
+
+for(const phase of ['closed','failed'] as const)test(`terminal ${phase} retains polling until actual worker reap`,{timeout:5000},async()=>{
+ const history=[{summary:{id:randomUUID(),revision:'1',title:'Ordinary',workspaceReady:true,messageCount:0},chunks:[]}];
+ const terminal:NativeIndependentState={phase,outcome:phase==='failed'?'failed':'interrupted',canStart:false,canSend:false,canStop:false,canClose:false,archiveFailed:false,workerReaped:false};
+ let reads=0;const controls:string[]=[],warnings:string[]=[],views:NativeIndependentView[]=[];
+ let released!:()=>void;const reaped=new Promise<void>(r=>released=r);
+ const client:Pick<NativeIndependentAgentClient,'status'|'control'|'profiles'|'isClosed'>={isClosed:false,profiles:async()=>[],status:async()=>({state:++reads===1?terminal:{...terminal,workerReaped:true,canStart:true},history}),control:async operation=>{controls.push(operation);throw Error('Unexpected control')}};
+ const bridge=new NativeIndependentBridge(client,'zh-CN',async()=>undefined,v=>{views.push(v);if(v.state.workerReaped&&!v.busy)released()},w=>warnings.push(w));
+ try{
+  await bridge.receive({version:1,type:'nativeChat.ready'});assert.equal(views.at(-1)?.state.canStart,false);
+  await reaped;assert.equal(views.at(-1)?.state.canStart,true);assert.equal(views.at(-1)?.state.workerReaped,true);
+  await delay(350);assert.equal(reads,2);assert.deepEqual(controls,[]);assert.deepEqual(warnings,[]);
+ }finally{bridge.dispose()}
 });

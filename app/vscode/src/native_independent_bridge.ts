@@ -11,7 +11,13 @@ export class NativeIndependentBridge{
  private readonly choose:(profiles:ReadonlyArray<NativeIndependentProfileChoice>)=>Promise<NativeIndependentProfileChoice|undefined>,
  private readonly post:(view:NativeIndependentView)=>void,private readonly warn:(kind:'unavailable'|'uncertain'|'archive-failed'|'stale')=>void){}
  private stopTimer(){if(this.timer)clearTimeout(this.timer);this.timer=undefined}
- private schedule(){this.stopTimer();if(!this.disposed&&!this.active&&this.current&&['opening','running','closing'].includes(this.current.state.phase))this.timer=setTimeout(()=>void this.refresh(),250)}
+ private schedule(){
+  this.stopTimer();const state=this.current?.state;
+  // The daemon can report a terminal protocol phase before the OS worker
+  // is reaped. Keep reading that exact owner until it releases the actor;
+  // terminal phase alone is not authority to start a replacement.
+  if(!this.disposed&&!this.active&&state&&(!state.workerReaped&&['opening','running','closing','closed','failed'].includes(state.phase)))this.timer=setTimeout(()=>void this.refresh(),250)
+ }
  private publish(busy:boolean,clearDraft?:string){
   if(!this.current||this.disposed)return;
   const next={...this.current,busy,...(clearDraft===undefined?{}:{clearDraft})};
