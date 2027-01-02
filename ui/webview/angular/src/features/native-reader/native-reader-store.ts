@@ -28,6 +28,7 @@ export class NativeReaderStore {
  private readonly ownerEpoch=signal(0);
  private readonly lastAdmission=signal<ReaderAdmission|null>(null);
  private readonly openingState=signal(false);
+ private readonly inspectorDisplayRevision=signal<number|null>(null);
  private readonly noticeState=signal<Exclude<ReaderAdmission,'admitted'>|null>(null);
  private receiptTimer?:ReturnType<typeof setTimeout>;
  private noticeTimer?:ReturnType<typeof setTimeout>;
@@ -46,7 +47,7 @@ export class NativeReaderStore {
   * manifest paths, actual attachment IDs or an inferred Open success. */
  readonly view=computed(()=>{
   const p=this.state();
-  return p?{serial:p.ticket.serial,itemId:p.reader.itemId,itemRevision:p.reader.itemRevision,choices:p.reader.choices,truncated:p.reader.truncated,defaultAvailable:p.reader.defaultHandle!==undefined}:null;
+  return p?{serial:p.ticket.serial,itemId:p.reader.itemId,itemRevision:p.reader.itemRevision,choices:p.reader.choices,truncated:p.reader.truncated,defaultAvailable:p.reader.defaultHandle!==undefined,...(p.reader.inspector&&this.inspectorDisplayRevision()!==null?{inspector:p.reader.inspector,inspectorDisplayRevision:this.inspectorDisplayRevision()}:{} )}:null;
  });
  constructor(){
   if(this.port){const close=this.port.subscribe(raw=>this.receive(raw));this.lifetime.onDestroy(close);}
@@ -59,7 +60,7 @@ export class NativeReaderStore {
    if(this.pending!==edge.requestId)return;
    this.settle(edge.requestId,edge.outcome);return;
   }
-  this.state.set(null);this.clearPending();this.lastAdmission.set(null);this.clearNotice();
+  this.state.set(null);this.inspectorDisplayRevision.set(null);this.clearPending();this.lastAdmission.set(null);this.clearNotice();
   if(this.ownerEpoch()===Number.MAX_SAFE_INTEGER){this.ready.set(false);this.read=undefined;return;}
   this.ownerEpoch.update(n=>n+1);this.ready.set(edge.type==='workbench.reader.ready');
  }
@@ -67,7 +68,7 @@ export class NativeReaderStore {
   * read (including navigation, pagination and failed selection), as the
   * native physical read route retires the prior reader admission. */
  invalidateBeforeRead():void{
-  this.read=undefined;this.state.set(null);this.clearPending();this.lastAdmission.set(null);this.clearNotice();
+  this.read=undefined;this.state.set(null);this.inspectorDisplayRevision.set(null);this.clearPending();this.lastAdmission.set(null);this.clearNotice();
  }
  /** Bind the real list select intent before the embedding owner starts I/O.
   * Even when reader is unavailable the ordinary metadata selection can
@@ -78,6 +79,18 @@ export class NativeReaderStore {
   const row=selectedReaderRow(snapshot,intent);if(!row||this.serial>=Number.MAX_SAFE_INTEGER)return;
   const ticket=Object.freeze({serial:++this.serial,ownerEpoch:this.ready()?this.ownerEpoch():-1,row:Object.freeze({...row}),requireSealed:snapshot.resultListing===true,defaultRequested:this.ready()&&userActivation?.isTrusted===true});
   this.read=ticket;return ticket;
+ }
+ /** Bind the exact selected-row receipt to the owner's next local UI
+  * projection, whose revision is independently incremented by Angular.
+  * Never compare a renderer-local revision to the raw native read revision. */
+ bindInspectorPresentation(owner:LibrarySnapshot|undefined,displayed:LibrarySnapshot):void{
+  this.inspectorDisplayRevision.set(null);
+  const p=this.state(),data=p?.reader.inspector,source=owner?.detail?.summary,visible=displayed.detail?.summary;
+  if(!p||!data||!owner||!source||!visible||!Number.isSafeInteger(displayed.viewRevision)||displayed.viewRevision<=0||
+   p.ticket.ownerEpoch!==this.ownerEpoch()||owner.viewRevision!==data.viewRevision||
+   owner.selectedItemId!==data.itemId||displayed.selectedItemId!==data.itemId||
+   source.id!==data.itemId||visible.id!==data.itemId||source.revision!==data.itemRevision||visible.revision!==data.itemRevision)return;
+  this.inspectorDisplayRevision.set(displayed.viewRevision);
  }
  /** An aborted/failed native read may retire only its own ticket. A late
   * failure must not hide the newer selected-row choices. */
@@ -94,7 +107,7 @@ export class NativeReaderStore {
   if(!decoded)return;
   if(decoded.reader&&this.ready()&&ticket.ownerEpoch===this.ownerEpoch()){
    const presented={ticket,reader:decoded.reader};
-   this.state.set(presented);
+   this.inspectorDisplayRevision.set(null);this.state.set(presented);
    // Only the actual explicit row gesture captured before I/O may invoke
    // the default alias returned by that same exact receipt. Never on initial
    // load, refresh, programmatic reselect or a different owner/read.
@@ -139,7 +152,7 @@ export class NativeReaderStore {
   if(this.disposed||!this.port||this.state()!==p||!this.ready()||p.ticket.ownerEpoch!==this.ownerEpoch()||
    this.pending!==undefined||this.requests>=Number.MAX_SAFE_INTEGER)return false;
   const wire=nativeReaderOpen(p.reader,handle,this.requests+1);if(!wire)return false;
-  this.requests++;this.state.set(null);this.clearNotice();this.pending=wire.requestId;this.openingState.set(true);this.lastAdmission.set(null);
+  this.requests++;this.state.set(null);this.inspectorDisplayRevision.set(null);this.clearNotice();this.pending=wire.requestId;this.openingState.set(true);this.lastAdmission.set(null);
   this.receiptTimer=setTimeout(()=>this.settle(wire.requestId,'unavailable'),OPEN_RECEIPT_MS);
   try{this.port.postMessage(wire);}catch{this.settle(wire.requestId,'unavailable');}
   return true;

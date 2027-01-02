@@ -116,6 +116,19 @@ fn bind_projection_to_reply(receipt:&NativeLibrarySelectionReceipt,projection:&N
     ensure!(bytes.len()<=MAX_REPLY,"Native reader response exceeds bound");Ok(bytes)
 }
 
+/// A successful private serial read can still fail foreground presentation
+/// (owner changed, native reader unavailable, or amended payload exceeds
+/// the bound). Saved records must not travel in the plain fallback reply.
+pub(crate) fn strip_unpresented_inspector(bytes:&[u8])->Result<Vec<u8>>{
+    ensure!(bytes.len()<=MAX_REPLY,"Native reader response exceeds bound");
+    let mut message:serde_json::Value=serde_json::from_slice(bytes)?;
+    let snapshot=message.get_mut("snapshot").and_then(|v|v.as_object_mut()).context("Native reader snapshot missing")?;
+    snapshot.remove("nativeInspector");
+    snapshot.remove("nativeReader");
+    let bytes=serde_json::to_vec(&message)?;
+    ensure!(bytes.len()<=MAX_REPLY,"Native reader response exceeds bound");Ok(bytes)
+}
+
 /// One still-presented successful read receipt, attached to exactly the
 /// current native owner. The future physical host must discard this on
 /// failed read reply publication, genuine owner change or new view.
@@ -335,6 +348,10 @@ mod tests{
         assert_eq!(received["snapshot"]["nativeReader"]["choices"].as_array().unwrap().len(),1);
         received["snapshot"].as_object_mut().unwrap().remove("nativeReader");
         assert_eq!(received,reply);
+        let fallback:serde_json::Value=serde_json::from_slice(&strip_unpresented_inspector(&augmented)?)?;
+        let mut public=reply.clone();
+        public["snapshot"].as_object_mut().unwrap().remove("nativeInspector");
+        assert_eq!(fallback,public,"unpresented private content must not escape in a metadata fallback");
         for (pointer,value) in [("/snapshot/viewRevision",serde_json::json!(999)),
             ("/snapshot/selectedItemId",serde_json::json!(Uuid::new_v4().to_string())),
             ("/snapshot/detail/summary/revision",serde_json::json!("1")),

@@ -5,6 +5,7 @@
 pub mod client;
 pub mod native_read;
 pub mod native_webview_library;
+mod native_library_inspector;
 pub mod native_webview_research;
 pub mod native_webview_chat;
 pub mod native_webview_read;

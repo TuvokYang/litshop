@@ -1,19 +1,28 @@
-import { afterNextRender, ChangeDetectionStrategy, Component, ElementRef, inject, Injector, input, viewChild, viewChildren } from '@angular/core';
+import { afterNextRender, ChangeDetectionStrategy, Component, computed, ElementRef, inject, Injector, input, viewChild, viewChildren } from '@angular/core';
+import { NativeReaderStore } from '../native-reader/native-reader-store';
+import { LibraryInspectorSplit } from './library-inspector-split';
 import { Icon } from '../../shared/icon/icon';
 import { LibraryStore, type LibraryInspectorPresentation } from './library-store';
 
 @Component({
   selector: 'aside[litLibraryInspector]', standalone: true,
-  changeDetection: ChangeDetectionStrategy.OnPush, imports: [Icon],
+  changeDetection: ChangeDetectionStrategy.OnPush, imports: [Icon,LibraryInspectorSplit],
   host: {
     class: 'inspector shared-library-inspector',
+    '[class.native-inspector-split]': 'saved() !== null',
     '(document:pointerdown)': 'outside($event)',
   },
   templateUrl: './library-inspector.html',
+  styles: ':host(.native-inspector-split){overflow:hidden;display:flex;flex-direction:column;} :host(.native-inspector-split) .library-inspector-head{display:none;}',
 })
 export class LibraryInspector {
   readonly inspector = input.required<LibraryInspectorPresentation>();
   protected readonly store = inject(LibraryStore);
+  private readonly nativeReader=inject(NativeReaderStore,{optional:true});
+  protected readonly saved=computed(()=>{
+    const held=this.nativeReader?.view(),data=held?.inspector,source=this.inspector().source;
+    return data&&source.detail?.summary.id===data.itemId&&source.detail.summary.revision===data.itemRevision&&source.viewRevision===held?.inspectorDisplayRevision?data:null;
+  });
   private readonly injector = inject(Injector);
   private readonly trigger = viewChild<ElementRef<HTMLButtonElement>>('trigger');
   private readonly options = viewChildren<ElementRef<HTMLButtonElement>>('optionButton');

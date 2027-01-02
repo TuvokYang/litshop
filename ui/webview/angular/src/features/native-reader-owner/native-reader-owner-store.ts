@@ -108,7 +108,8 @@ export class NativeReaderOwnerStore{
   const raw=await this.host.select(row,signal);if(!this.current(signal))return;
   const detail=this.reader.completeSelection(ticket,raw);
   if(!detail?.snapshot.detail)throw new NativeLibraryReadError('projection');
-  this.publish(this.nextSnapshot(page,this.root(),detail.snapshot.detail,detail.snapshot.locale));this.finishReady(ticket.ownerEpoch);
+  const displayed=this.nextSnapshot(page,this.root(),detail.snapshot.detail,detail.snapshot.locale);
+  this.reader.bindInspectorPresentation(detail.snapshot,displayed);this.publish(displayed);this.finishReady(ticket.ownerEpoch);
  }
  private finishReady(epoch:number):void{
   if(this.reader.connected()&&epoch===this.reader.readinessEpoch()&&this.pageReadyEpoch===epoch){this.handledReady=Math.max(this.handledReady,epoch);if(this.wantedReady<=epoch)this.wantedReady=0;}

@@ -2,6 +2,7 @@ import { DestroyRef, Injectable, InjectionToken, inject, signal } from '@angular
 import { BrowserReadHost, previewErrorCategory, type BrowserCapabilities, type LibraryPage, type SealedResultLibraryPage } from '../../../src/browser-host.js';
 import { decodeLibraryHostMessage, matchLibraryIntent, type LibraryHostMessage, type LibraryIntent, type LibrarySnapshot, type LibraryItemSummary } from '../../../src/library-contracts.js';
 import {matchesNativeCollection,type NativeCollectionTree,type NativeCollectionSelection,type NativeCollectionTreePort} from '../features/native-reader-owner/native-collection-tree';
+import {NativeReaderStore} from '../features/native-reader/native-reader-store';
 import type { LibraryOwnerPort } from './library-owner';
 
 export interface LibraryPortSelection {
@@ -19,6 +20,7 @@ export const BROWSER_READ_HOST = new InjectionToken<BrowserReadHost>('Reviewed s
 @Injectable({ providedIn: 'root' })
 export class ReadOnlyLibraryPort implements LibraryOwnerPort {
   private readonly backend = inject(BROWSER_READ_HOST);
+  private readonly reader=inject(NativeReaderStore,{optional:true});
   private readonly destroy = inject(DestroyRef);
   private readonly state = signal<'idle' | 'loading' | 'ready' | 'error'>('idle');
   readonly status = this.state.asReadonly();
@@ -279,9 +281,9 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
       :await this.backend.selectItem(row, signal, this.resultState().root);
     if (!this.current(signal)) return;
     if (response.type !== 'library.snapshot' || !response.snapshot.detail) throw Error('Missing owner detail');
-    this.project(response.snapshot.detail, response.snapshot.locale);
+    this.project(response.snapshot.detail, response.snapshot.locale,response.snapshot);
   }
-  private project(detail?: LibrarySnapshot['detail'], locale: LibrarySnapshot['locale'] = 'zh-CN'): void {
+  private project(detail?: LibrarySnapshot['detail'], locale: LibrarySnapshot['locale'] = 'zh-CN',ownerSnapshot?:LibrarySnapshot): void {
     if (!this.page || !this.caps) throw Error('No active owner page');
     const results = this.resultState().root;
     const snapshot: LibrarySnapshot = {
@@ -295,6 +297,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     const message = decodeLibraryHostMessage({ version: 1, type: 'library.snapshot', snapshot });
     if (!message) throw Error('Invalid scoped library projection');
     this.snapshot = snapshot;
+    this.reader?.bindInspectorPresentation(ownerSnapshot,snapshot);
     this.previousRevisionState.set(this.caps.libraryPagination === true && this.depth>0 && this.depth<=129 ? snapshot.viewRevision : null);
     this.publish(message);
   }

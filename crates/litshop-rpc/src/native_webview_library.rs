@@ -368,7 +368,7 @@ impl NativeWebviewLibrary{
         let next=self.view_revision.checked_add(1).filter(|v|*v<=MAX_SAFE_ID).ok_or_else(unavailable)?;
         let attachment_count=detail.attachments;
         let projection=project_detail(detail)?;
-        let snapshot=bounded(json!({
+        let mut snapshot=bounded(json!({
             "viewRevision":next,"locale":self.locale.wire(),"mode":"detail","items":[],
             "selectedItemId":expected.id,"detail":projection,"canSelect":false,"canSearch":false,
             "hasMore":false,"canReviewMetadata":false
@@ -382,6 +382,18 @@ impl NativeWebviewLibrary{
         if self.selection_receipts{
             if let Ok(receipt)=NativeLibrarySelectionReceipt::capture(scope,expected,attachment_count,next,collection.as_ref().map(|x|x.stamp.clone())){
                 self.check(scope,current)?;
+                // Only this private native selected-row owner can receive saved
+                // inspector content. The existing root fence wraps the entire
+                // read, and no arbitrary item, attachment or record path is used.
+                if let Ok(inspector)=scope.native_library_tree_read(|reader|
+                    crate::native_library_inspector::project(reader,receipt.item_id(),receipt.item_revision(),next)){
+                    snapshot["nativeInspector"]=inspector;
+                    if serde_json::to_vec(&snapshot).map_or(true,|v|v.len()>MAX_SNAPSHOT){
+                        if let Some(map)=snapshot.as_object_mut(){map.remove("nativeInspector");}
+                    }
+                }
+                self.check(scope,current)?;
+                if let Some(ref listing)=collection{self.tree_current(scope,&listing.stamp)?;}
                 self.selection_live=Some(receipt.live.clone());
                 self.pending_selection=Some(receipt);
             }
@@ -516,6 +528,28 @@ mod tests{
         assert!(host.select(&mut reopened,&a,&newrev,&||true).is_err());
         assert!(host.select(&mut scope,&a,&newrev,&||true).is_err());
         assert_eq!(writer.load(&a)?.revision.to_string(),newrev);
+        Ok(())
+    }
+
+    #[test]
+    fn private_native_literature_saved_inspector_is_exactly_selected()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().canonicalize()?.join("library");
+        let mut w=Library::open(&root)?;let a=w.create("Selected")?;let b=w.create("Unrelated")?;
+        w.add_note(&a,"PRIVATE_NOTE_BODY")?;w.add_note(&b,"PRIVATE_OTHER_UNIT")?;
+        let rev=w.load(&a)?.revision.to_string();let mut scope=ReadScope::open(&root,None)?;
+        let mut host=NativeWebviewLibrary::new(&scope,NativeWebviewLocale::ZhCn);
+        let q=json!({"itemId":a,"revision":rev});
+        host.list(&mut scope,&||true)?;
+        let ordinary=host.dispatch(&mut scope,&||true,"library/select",Some(&q))?;
+        assert!(!ordinary.to_string().contains("PRIVATE_"));
+        host.enable_reader_selection_receipts(&scope,&||true)?;
+        let private=host.dispatch(&mut scope,&||true,"library/select",Some(&q))?;
+        assert_eq!(private["snapshot"]["nativeInspector"]["notes"]["rows"][0]["text"],"PRIVATE_NOTE_BODY");
+        assert_eq!(private["snapshot"]["nativeInspector"]["itemRevision"],rev);
+        assert!(!private.to_string().contains("PRIVATE_OTHER_UNIT"));
+        assert!(host.take_selection(&||true).is_some());
+        w.add_note(&a,"changed")?;
+        assert!(host.dispatch(&mut scope,&||true,"library/select",Some(&q)).is_err());
         Ok(())
     }
 

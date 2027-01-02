@@ -1,0 +1,50 @@
+@if(data();as recordsData){
+ <div class="lit-inspector-split" [style.grid-template-rows]="tracks()">
+  <section class="lit-inspector-section">
+   <button type="button" class="lit-inspector-toggle" [attr.aria-expanded]="top()" (click)="toggleTop()">
+    <span class="lit-inspector-chevron" [class.expanded]="top()"></span>{{zh()?'信息':'Information'}}
+   </button>
+   <div class="lit-inspector-scroll" [hidden]="!top()"><ng-container *ngTemplateOutlet="upper"></ng-container></div>
+  </section>
+  @if(top()&&bottom()){
+   <div class="lit-inspector-seam" role="separator" aria-orientation="horizontal" tabindex="0" [attr.aria-label]="zh()?'调整信息区高度':'Resize inspector sections'"
+    [attr.aria-valuemin]="22" [attr.aria-valuemax]="78" [attr.aria-valuenow]="ratio()*100|number:'1.0-0'"
+    (pointerdown)="press($event)" (pointermove)="move($event)" (pointerup)="release($event)" (pointercancel)="release($event)" (lostpointercapture)="release($event)" (keydown)="keyboard($event)"></div>
+  }
+  <section class="lit-inspector-section">
+   <div class="lit-inspector-tabs">
+    <button type="button" class="lit-inspector-toggle lit-inspector-fold" [attr.aria-label]="zh()?'折叠或展开存档':'Toggle saved records'" [attr.aria-expanded]="bottom()" (click)="toggleBottom()"><span class="lit-inspector-chevron" [class.expanded]="bottom()"></span></button>
+    <div role="tablist" [attr.aria-label]="zh()?'阅读存档':'Saved reader records'">
+     <button type="button" role="tab" [attr.aria-selected]="tab()==='summary'" (click)="select('summary')">{{zh()?'AI总结':'AI summary'}}</button>
+     <button type="button" role="tab" [attr.aria-selected]="tab()==='dialogue'" (click)="select('dialogue')">{{zh()?'对话':'Dialogue'}}</button>
+     <button type="button" role="tab" [attr.aria-selected]="tab()==='notes'" (click)="select('notes')">{{zh()?'笔记':'Notes'}}</button>
+    </div>
+   </div>
+   @if(bottom()){
+    <div class="lit-inspector-scroll lit-inspector-saved" role="tabpanel">
+     @if(tab()==='notes'){
+      @for(note of recordsData.notes.rows;track $index){<article class="lit-inspector-record"><div class="lit-inspector-text">{{note.text}}</div>@if(note.partial){<small>{{zh()?'仅显示部分内容':'Partial content'}}</small>}</article>}
+      @empty { @if(!recordsData.notes.partial){<span class="muted">{{zh()?'暂无笔记':'No saved notes'}}</span>} }
+     }@else{
+      @for(record of records(recordsData);track $index){
+       <article class="lit-inspector-record">
+        <small>{{record.source ?? (zh()?'历史来源':'Retained source')}} · v{{record.sourceVersion}}</small>
+        @if(record.selection){<div class="lit-inspector-selection">{{record.selection}}</div>}
+        @for(message of record.messages;track $index){
+         <div class="lit-inspector-message" [class.user]="message.role==='user'">
+          <small>{{message.role==='user'?(zh()?'用户':'User'):(zh()?'助手':'Assistant')}} <time>{{messageTime(message.createdAtMs)}}</time></small>
+          <div class="lit-inspector-text">{{message.text}}</div>
+         </div>
+        }
+        @if(record.partial){<small>{{zh()?'仅显示部分内容':'Partial content'}}</small>}
+       </article>
+      }
+      @empty { @if(!sectionPartial(recordsData)){<span class="muted">{{tab()==='summary'?(zh()?'暂无已保存总结':'No saved summaries'):(zh()?'暂无已保存对话':'No saved dialogue')}}</span>} }
+     }
+     @if(sectionPartial(recordsData)){<small class="muted">{{zh()?'仅显示可验证的有限存档':'Showing bounded, verifiable records only'}}</small>}
+    </div>
+   }
+  </section>
+ </div>
+}@else{<ng-container *ngTemplateOutlet="upper"></ng-container>}
+<ng-template #upper><ng-content /></ng-template>

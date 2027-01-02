@@ -1,4 +1,5 @@
 @let vm = inspector();
+<lit-library-inspector-split [data]="saved()" [locale]="vm.source.locale">
 <div class="library-inspector-head">
   <b>{{vm.heading}}</b><span class="spacer"></span>
   @if (vm.addOptions.length) {
@@ -46,3 +47,5 @@
 }
 
 <ng-content />
+
+</lit-library-inspector-split>

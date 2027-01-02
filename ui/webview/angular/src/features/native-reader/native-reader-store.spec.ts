@@ -132,4 +132,19 @@ describe('scoped private native reader presentation adapter (not physical reader
   }finally{vi.useRealTimers();}
  });
 
+ it('binds private saved records to the exact independently numbered local presentation only',()=>{
+  const {store,edge}=setup();edge('ready');
+  const ticket=store.beginSelection(listing,intent)!;
+  const privateReply={...response,snapshot:{...response.snapshot,viewRevision:200,nativeInspector:{itemId:item.id,itemRevision:item.revision,viewRevision:200,summary:{rows:[],partial:false},dialogue:{rows:[],partial:false},notes:{rows:[{text:'Actual saved note',partial:false}],partial:false}}}};
+  const owner=store.completeSelection(ticket,privateReply)!.snapshot;
+  const displayed={...owner,viewRevision:9,mode:'list_detail' as const,items:[item],canSelect:true};
+  expect(store.view()?.inspector).toBeUndefined();
+  store.bindInspectorPresentation({...owner,viewRevision:201},displayed);
+  expect(store.view()?.inspector).toBeUndefined();
+  store.bindInspectorPresentation(owner,displayed);
+  expect(store.view()?.inspector?.notes.rows[0]?.text).toBe('Actual saved note');
+  expect(store.view()?.inspectorDisplayRevision).toBe(9);
+  store.invalidateBeforeRead();expect(store.view()).toBeNull();
+ });
+
 });

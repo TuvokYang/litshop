@@ -1,3 +1,4 @@
+import { decodeNativeLiteratureInspector, type NativeLiteratureInspector } from './native-inspector-contract';
 import { decodeLibraryHostMessage, isItemRevision, matchLibraryIntent, type LibraryHostMessage, type LibraryIntent, type LibraryItemSummary, type LibrarySnapshot } from '../../../../src/library-contracts.js';
 
 /** Matches the existing feature/native-reader-host-bridge physical lane.
@@ -7,7 +8,7 @@ export type NativeReaderKind='pdf'|'publication'|'epub'|'rich_note';
 export interface NativeReaderChoice {readonly handle:string;readonly title:string;readonly kind:NativeReaderKind}
 export interface NativeReaderProjection {
  readonly owner:string;readonly viewRevision:number;readonly itemId:string;readonly itemRevision:string;
- readonly choices:readonly NativeReaderChoice[];readonly truncated:boolean;readonly defaultHandle?:string;
+ readonly choices:readonly NativeReaderChoice[];readonly truncated:boolean;readonly defaultHandle?:string;readonly inspector?:NativeLiteratureInspector;
 }
 export interface NativeReaderOpen {
  readonly version:1;readonly type:'workbench.reader.intent';readonly requestId:number;
@@ -70,14 +71,15 @@ function decodeProjection(value:unknown,base:LibrarySnapshot):NativeReaderProjec
 export function decodeNativeReaderReply(raw:unknown,row:LibraryItemSummary,requireSealed:boolean):{metadata:DetailReply;reader?:NativeReaderProjection}|undefined{
  if(!record(raw)||!exact(raw,['version','type','snapshot'])||raw.version!==1||raw.type!=='library.snapshot'||!record(raw.snapshot))return;
  try{if(bytes(JSON.stringify(raw.snapshot))>512*1024)return;}catch{return;}
- const {nativeReader,...snapshot}=raw.snapshot;
+ const {nativeReader,nativeInspector,...snapshot}=raw.snapshot;
  const message=decodeLibraryHostMessage({version:1,type:'library.snapshot',snapshot});
  if(message?.type!=='library.snapshot')return;
  const s=message.snapshot;
  if(s.mode!=='detail'||s.canSelect||s.canReviewMetadata||!s.detail||s.detail.editable||s.detail.manifestSha256||
  !itemSame(s.detail.summary,row)||s.selectedItemId!==row.id||requireSealed&&!s.detail.researchResult)return;
  const reader=decodeProjection(nativeReader,s);
- return {metadata:message,...(reader?{reader}:{})};
+ const inspector=reader?decodeNativeLiteratureInspector(nativeInspector,s):undefined;
+ return {metadata:message,...(reader?{reader:inspector?Object.freeze({...reader,inspector}):reader}:{})};
 }
 /** A closed wire command minted from an exact presented choice only. */
 export function nativeReaderOpen(reader:NativeReaderProjection,handle:string,requestId:number):NativeReaderOpen|undefined {

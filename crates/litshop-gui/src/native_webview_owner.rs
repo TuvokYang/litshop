@@ -407,6 +407,13 @@ impl Workbench{
                     })).ok().and_then(|v|v.ok()).flatten();
                     if let Some(amended)=staged.as_mut().and_then(|view|view.take_amended()){
                         completion.reply=ReadReply::Json(amended);
+                    }else if completion.job.route()==ReadRoute::LibrarySelect{
+                        // A read receipt without current foreground presentation
+                        // may return ordinary metadata, never saved private records.
+                        if let ReadReply::Json(bytes)=&completion.reply{
+                            completion.reply=crate::native_reader_host::strip_unpresented_inspector(bytes)
+                                .map(ReadReply::Json).unwrap_or(ReadReply::Unavailable);
+                        }
                     }
                     let read_serial=completion.job.selection_serial();
                     let offer_id=completion.task_selection.as_ref().map(|_|uuid::Uuid::new_v4().to_string());

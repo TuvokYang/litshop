@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 mod presented;
-pub(super) use presented::{NativePresentedReader,NativePresentedReaderRequest,NativePresentedReaderSnapshot,PreparedPresentedReaderOpen,AdmittedPresentedReaderOpen};
+pub(super) use presented::{NativePresentedReader,NativePresentedReaderRequest,NativePresentedReaderSnapshot,PreparedPresentedReaderOpen,AdmittedPresentedReaderOpen,strip_unpresented_inspector};
 
 const MAX_WIRE:usize=2048;
 const MAX_SAFE_REVISION:u64=9_007_199_254_740_991;
