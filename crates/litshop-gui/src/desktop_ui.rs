@@ -2066,7 +2066,8 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                         ),
                 )
                 .children(m.attachments.iter().map(|a| {
-                    let attachment = a.clone();
+                    let unit=m.id.clone();let revision=m.revision;
+                    let child=TreeChild{kind:TreeKind::Attachment,id:a.id.clone(),title:a.file_name.clone(),icon:"attachment",sha:a.sha256.clone(),version:a.version};
                     let id=a.id.clone();
                     div().flex().items_center().gap_1().rounded_md().bg(rgb(ds::SURFACE))
                     .child(div()
@@ -2106,9 +2107,8 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                         )
                         .child(ds::icon("chevron-right", ds::MUTED, 14.))
                         .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                            if crate::html_attachment::is_html(&attachment.media_type, &attachment.file_name)
-                                && event.click_count() != 2 && !matches!(event, gpui::ClickEvent::Keyboard(_)) { return; }
-                            if let Err(e) = this.desktop_open_attachment(attachment.clone(), cx) {
+                            if event.click_count()>1&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
+                            if let Err(e) = this.open_table_attachment(unit.clone(),revision,child.clone(),cx) {
                                 this.report(Err(e), "");
                             }
                             cx.notify();
