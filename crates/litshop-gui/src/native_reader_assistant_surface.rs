@@ -2,6 +2,7 @@
 //! ReaderAssistantRuntime or generic route. Native review receipts remain
 //! authoritative; only unshowable/failed projections use the GPUI fallback.
 use super::*;
+use super::reader_assistant_profile_retirement::{retire_profile,ProfileRetirement};
 use litshop_native_webview_host_poc::{protocol::ReaderAssistantRequest,windows_host::{CapturedOwnerWindow,OwnerBinding,ReaderAssistantSurface,WebContext}};
 use std::{cell::Cell,rc::{Rc,Weak},collections::BTreeMap};
 use uuid::Uuid;
@@ -38,7 +39,7 @@ impl Runtime{
   let binding=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
   let host=match unsafe{ReaderAssistantSurface::attach(&input.pin,&control.binding,&mut context,binding,input.scope.clone())}{
    Ok(host)=>host,
-   Err(_)=>{drop(context);if control.binding.cleanup_uncertain(){let _=profile.keep();}return Err(anyhow::anyhow!("Reading assistant native surface unavailable"))}
+   Err(_)=>{drop(context);retire_browser_profile(Some(profile),!control.binding.cleanup_uncertain());return Err(anyhow::anyhow!("Reading assistant native surface unavailable"))}
   };
   Ok(Self{host,context:Some(context),profile:Some(profile),geometry:None,boot:Instant::now(),last:None})
  }
@@ -52,11 +53,21 @@ impl Runtime{
  }
  fn shutdown(&mut self)->bool{
   let closed=self.host.close().is_ok();self.context.take();
-  if let Some(profile)=self.profile.take(){if closed{let _=profile.close();}else{let _=profile.keep();}}
+  retire_browser_profile(self.profile.take(),closed);
   closed
  }
  fn retire(mut self,control:&Control)->bool{
   let _=control.binding.conceal_surface();self.shutdown()
+ }
+}
+// Profile cleanup is independent from the HWND close/replay result.
+// Never disclose a browser profile path or I/O payload to the model.
+fn retire_browser_profile(profile:Option<tempfile::TempDir>,closed:bool){
+ let cleanup=retire_profile(profile,closed,tempfile::TempDir::close,|profile|{let _=profile.keep();});
+ match cleanup{
+  ProfileRetirement::DeletionUnconfirmed=>eprintln!("litshop: reading assistant browser profile removal unconfirmed"),
+  ProfileRetirement::HostTeardownUnconfirmed=>eprintln!("litshop: reading assistant browser profile retained pending host teardown"),
+  _=>{}
  }
 }
 impl Drop for Runtime{

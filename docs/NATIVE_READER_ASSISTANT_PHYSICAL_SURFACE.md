@@ -69,3 +69,22 @@ configured provider translation and conversation, close during a
 streaming response, native fallback with unavailable WebView2 or
 missing settings, and physical focus/IME/resize. These candidate sources are not by themselves
 proof of a compiled or physically exercised Windows GUI.
+
+
+### Close-during-streaming cleanup acceptance
+
+Use a dedicated disposable test library and capture only the exact profile
+directory assigned by this run, and the assistant-owned execution scratch
+directory. Record separate outcomes:
+
+- Native child closes and ACP worker is reaped; no second dispatch.
+- The exact private WebView profile and assistant-owned execution scratch are
+  absent, or cleanup is explicitly unconfirmed. A successful HWND close is
+  not evidence of directory removal. An injected deletion failure must not
+  be reported as successful cleanup or prevent guarded window close/replay.
+- The existing document conversation and committed artifacts reopen exactly
+  once; do not change the independent conversation's persistent workspace.
+
+Profile-retirement tests exercise controlled directory removal, a simulated
+I/O error, uncertain host teardown and repeated retirement. They do not prove
+Windows WebView2 process cleanup or secure erasure.

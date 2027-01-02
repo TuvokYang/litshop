@@ -7,6 +7,9 @@ use reader_assistant_owner::{Gate as OwnerGate,Offer as OwnerOffer,Command as Ow
 #[cfg(all(windows,feature="native-webview-host"))]
 #[path="native_reader_assistant_surface.rs"]
 mod native_reader_assistant_surface;
+#[cfg(any(test,all(windows,feature="native-webview-host")))]
+#[path="reader_assistant_profile_retirement.rs"]
+mod reader_assistant_profile_retirement;
 use crate::reader_assistant_selection::Selection;
 use gpui_component::{ActiveTheme,Disableable,Sizable,button::Button,menu::{DropdownMenu,PopupMenuItem}};
 use crate::{design_system as ds,i18n,owned_dialog};
