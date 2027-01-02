@@ -7,6 +7,5 @@ html,body.native-research-body{margin:0;padding:0;width:100%;height:100%;overflo
 .native-research .conversation{height:auto;max-height:none;min-height:0;overflow-y:auto}
 .native-research .task-header-tools .ghost:not(.iconbtn){height:25px;min-height:25px;padding:2px 7px;font-size:12px;font-weight:400;color:var(--ink)}
 .native-research .task-header-tools .spacer{flex:1}
-.native-research .composer-toolbar{gap:8px;justify-content:flex-end}
 .native-research .conversation>.message{flex-shrink:0}
 .native-research .composer-input-actions .spacer{flex:1}

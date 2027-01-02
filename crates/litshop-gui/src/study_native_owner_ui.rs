@@ -6,6 +6,7 @@ use super::*;
 #[path="native_group_read_scope_ui.rs"] mod group_read_ui;
 #[path="task_replacement_ui.rs"] mod replacement_ui;
 pub(in crate::agent_ui) use replacement_ui::reserved_replacement_command;
+#[path="native_webview_agent_actions.rs"] pub(crate) mod webview_actions;
 use group_read_ui::{GroupReadDraft,attached_literature,reviewed_read_text,READ_PAGE};
 use litshop_research::{
     native_research_owner::{NativeMainAction,NativeMainLaunchReview,NativeMainView,NativeResearchNotice},
@@ -577,6 +578,12 @@ impl AgentWindow{
         }))))
     }
     fn open_native_launch(&mut self,expected:&NativeSelectionStamp,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.open_native_launch_with_closed(expected,window,cx,None)
+    }
+    /// Same actual reviewed native launch. The optional native-host token
+    /// only observes the exact owned review child actually closing, never
+    /// approval, provider start or task completion. Native UI path unchanged.
+    fn open_native_launch_with_closed(&mut self,expected:&NativeSelectionStamp,window:&mut Window,cx:&mut Context<Self>,closed:Option<std::rc::Rc<std::cell::Cell<bool>>>)->Result<()>{
         let state=&mut self.scheduler_ui;expected.check(state)?;let main=expected.main;
         anyhow::ensure!(state.input_action_available(),"Research owner review unavailable");
         let p=state.assert_project()?;let snapshot=p.snapshot()?;
@@ -607,6 +614,12 @@ impl AgentWindow{
         let root=p.root().to_owned();let project_id=snapshot.id;let generation=snapshot.generation;
         owned_dialog::open(window,cx,DialogSpec::new(i18n::text("study.task.launch-review"),560.,420.).min_size(420.,340.),move|owner,window,cx|{
             window.on_window_should_close(cx,|w,cx|owned_dialog::prepare_child_close(w,cx));
+            if let Some(closed)=closed{
+                // Registry calls this only for the exact actual child close,
+                // live parent owner and no replacement dialog. Registration
+                // failure leaves token false, never fabricates settlement.
+                let _=owner.on_closed(cx,move|_,_,_|closed.set(true));
+            }
             NativeLaunchDialog{owner,root,project_id,generation,review:Some(review),title,summary,error:None}
         })?;
         Ok(())

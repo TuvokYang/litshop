@@ -4,8 +4,10 @@
 //! the UI is not a second data store.
 mod annotation_merge_ui;
 mod agent_ui;
+mod native_webview_task_owner;
 mod quick_assistant_ui;
 mod quick_assistant_bridge_ui;
+mod native_quick_assistant_bridge;
 mod prompt_attachment_preview;
 mod backup_ui;
 mod conflict_ui;
@@ -25,6 +27,7 @@ mod media_ui;
 mod native_sync_ui;
 mod coverage_notice;
 mod notify;
+mod notify_bridge;
 mod notify_ui;
 mod ocr_ui;
 mod organization;
@@ -37,8 +40,10 @@ mod profiles_ui;
 mod html_attachment;
 mod publication_ui;
 mod reader_assistant_selection;
+mod native_reader_translation_bridge;
 mod reader_assistant_ui;
 mod reader;
+mod native_reader_host;
 mod reader_tabs;
 mod reader_view_memory;
 mod reference_navigation;
@@ -86,6 +91,8 @@ mod window_chrome;
 #[cfg(windows)]
 mod windows_identity;
 mod owned_dialog;
+#[cfg(all(windows,feature="native-webview-host"))]
+mod native_webview_owner;
 mod i18n;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -306,6 +313,8 @@ struct Workbench {
     // Changes on a new writer open, not when the same writer is moved into
     // a background job. Owner dialogs pin this nonserializable identity.
     library_open_epoch:Arc<()>,
+    #[cfg(all(windows,feature="native-webview-host"))]
+    native_webview_owner:native_webview_owner::NativeWebviewOwner,
     root: PathBuf,
     profiles: profiles_ui::Profiles,
     rows: Vec<(String, String)>,
@@ -542,6 +551,8 @@ impl Workbench {
         let mut state = Self {
             library: None,
             library_open_epoch:Arc::new(()),
+            #[cfg(all(windows,feature="native-webview-host"))]
+            native_webview_owner:Default::default(),
             root,
             profiles: profiles_ui::Profiles::new(window,cx),
             rows: Vec::new(),
@@ -687,6 +698,8 @@ impl Workbench {
         state.begin_open_with(startup, prepared_library, cx);
         state.start_external_poll(cx);
         state.start_research_poll(cx);
+        #[cfg(all(windows,feature="native-webview-host"))]
+        state.start_native_webview_owner(window,cx);
         state
     }
 
@@ -701,6 +714,8 @@ impl Workbench {
         if self.job.is_some() || self.library.is_some() {
             return;
         }
+        #[cfg(all(windows,feature="native-webview-host"))]
+        if let Err(error)=self.native_webview_owner.prepare_relocation(){self.report(Err(error),"");return;}
         // Revoke the actual Quick owner before publishing a new library epoch.
         // Do not wait for a later paint to retire queued material disclosure.
         self.quick_assistant.release_owner(cx);
@@ -2495,6 +2510,8 @@ impl Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        #[cfg(all(windows,feature="native-webview-host"))]
+        self.native_webview_owner.retire_owner();
         self.remember_literature_view();
         self.package_panel.cancel_on_owner_drop();
         self.browser_connector.stop();
@@ -2612,7 +2629,7 @@ impl Workbench {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(rgb(0xE9E9E9))
+            .bg(crate::native_theme::workbench_header())
             .border_b_1()
             .border_color(rgb(design_system::LINE))
             .child(div().w(px(64.)).h_full().flex_shrink_0()
@@ -2631,8 +2648,12 @@ impl Workbench {
                 this.report(Ok(()),crate::file_picker::cancelled_label());
                 cx.notify();
             }))))
-            .child(crate::window_chrome::drag_space(window))
-            .child(crate::window_chrome::controls(window,true,true));
+            // Opt-in WebView uses the actual platform titlebar outside the
+            // client area; native takeover retains its content/menu, not a
+            // second set of system caption buttons.
+            .child(if cfg!(all(windows,feature="native-webview-host")){div().flex_1()}else{crate::window_chrome::drag_space(window)})
+            .child(if cfg!(all(windows,feature="native-webview-host")){div()}else{crate::window_chrome::controls(window,true,true)});
+        let quick_presentation=self.quick_assistant_presentation(cx);
         let shell = div()
             .size_full()
             .flex()
@@ -2641,15 +2662,21 @@ impl Workbench {
             .text_color(rgb(INK))
             .child(header)
             .children(self.render_research_review_banner(cx))
+            .children({
+                #[cfg(all(windows,feature="native-webview-host"))]
+                {self.native_transfer_wait_banner(cx)}
+                #[cfg(not(all(windows,feature="native-webview-host")))]
+                {None::<Div>}
+            })
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
                 .child(div().relative().flex_1().min_w_0().min_h_0().h_full()
-                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
+                    .children((quick_presentation.visible()&&!self.notifications.open&&self.profiles.superseded_target().is_none())
                         .then(||self.quick_assistant.capture(&self.root,&self.library_open_epoch,cx)))
                     .child(body)
                     .children(self.notification_history(cx))
-                    .children((!self.notifications.open&&self.profiles.superseded_target().is_none())
-                        .then(||self.quick_assistant.overlay(&self.root,&self.library_open_epoch,window,cx)))))
+                    .children((quick_presentation.visible()&&!self.notifications.open&&self.profiles.superseded_target().is_none())
+                        .then(||self.quick_assistant.overlay(&self.root,&self.library_open_epoch,quick_presentation,window,cx)))))
             .child(self.notification_footer(cx))
             .children(self.reader_cascade_menu_view(cx));
         crate::owned_dialog::guard_content(shell,window,cx)
@@ -2661,6 +2688,8 @@ impl Render for Workbench {
         self.retire_reader_cascade_menu(window,cx);
         if self.profiles.superseded_target().is_some(){self.quick_assistant.release_owner(cx);}
         else{self.quick_assistant.reconcile(&self.root,&self.library_open_epoch,cx);}
+        let quick_presentation=self.quick_assistant_presentation(cx);
+        self.quick_assistant.reflect_presentation(quick_presentation);
         if self.notifications.open||!window.is_window_active()||crate::owned_dialog::active(window,cx){self.quick_assistant.cancel_drag();}
         agent_ui::register_settings_workbench(window,&self.root,cx);
         if let Some(path) = self.profiles.superseded_target() {
@@ -2683,6 +2712,16 @@ impl Render for Workbench {
             crate::file_picker::cancel(window);
         }
         self.mode=reviewed_mode;
+        #[cfg(all(windows,feature="native-webview-host"))]
+        self.rebind_native_webview_after_library_open(window,cx);
+        #[cfg(all(windows,feature="native-webview-host"))]
+        if self.native_webview_owner.visible(){
+            // Actual approved WebView owns this whole client viewport. Do
+            // not paint a duplicate native application shell under its HWND.
+            // The foreground owner makes native content visible only after
+            // the actual private WebView child has been physically hidden.
+            return div().size_full().bg(rgb(BG));
+        }
         if self.mode == WorkbenchMode::Chat {
             if let Some(agent) = &self.embedded_agent {
                 return self.workspace_shell(agent.clone(), window,cx);

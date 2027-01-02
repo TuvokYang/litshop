@@ -28,7 +28,7 @@ fn private_dir(path:&Path)->Result<()>{
 #[cfg(not(unix))]
 fn private_dir(_:&Path)->Result<()>{anyhow::bail!("Synthetic acceptance root needs a verified private-directory backend")}
 struct Fixture{
-    root:RootBinding,config:RootBinding,library:PathBuf,studies:PathBuf,
+    root:RootBinding,config:RootBinding,library:PathBuf,studies:RootBinding,
     project:StudyProject,project_snapshot:StudySnapshot,profile:AgentProfile,binding:StudyAgentBinding,
     registry:PathBuf,program_sha:String,store:StudyStore,
 }
@@ -79,12 +79,13 @@ impl Fixture{
         let project_snapshot=project.declare_agent(snapshot.generation,StudyAgentRole::Coordinator,"Synthetic Coordinator",&profile.id,&profile.name)?;
         let binding=project_snapshot.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).context("Synthetic Coordinator binding missing")?.clone();
         root.verify()?;config.verify()?;
+        let studies=RootBinding::open(&studies)?;
         Ok(Self{root,config,library,studies,project,project_snapshot,profile,binding,registry,program_sha,store})
     }
     #[cfg(not(unix))]
     fn create(_:&Path)->Result<Self>{anyhow::bail!("Synthetic ACP acceptance fixture requires verified Unix private-directory creation")}
     fn verify(&self)->Result<()>{
-        self.root.verify()?;self.config.verify()?;
+        self.root.verify()?;self.config.verify()?;self.studies.verify()?;
         ensure!(litshop_plugins::agent_profiles::default_registry_path()?==self.registry,"Synthetic registry root changed");
         self.config.verify_optional_plain_file("agent-profiles.json")?;
         self.config.verify_optional_plain_file("network-routes.json")?;
@@ -247,10 +248,11 @@ impl Drop for SyntheticAgentRuntime{fn drop(&mut self){let _=self.shutdown();}}
 #[doc(hidden)]
 pub fn serve_synthetic_agent_fixture(path:&Path,input:impl Read,output:impl Write)->Result<()>{
     let fixture=Fixture::create(path)?;
-    // The fixture actor owns its StudyStore and journal independently. Do not
-    // advertise the ordinary research read/progress/archives capabilities on
-    // this dedicated ACP control connection.
-    let mut scope=ReadScope::open(&fixture.library,Some(&fixture.studies))?.without_general_research_progress();
+    // The fixture's actual project, scheduler and archive belong solely to
+    // the fixed synthetic runtime. Do not also attach ordinary research
+    // read/progress/history/evidence/handoff authority. A separately opened
+    // ordinary read daemon may inspect the reaped fixture afterwards.
+    let mut scope=ReadScope::open(&fixture.library,None)?;
     scope.synthetic_agent=Some(SyntheticAgentRuntime::new(fixture));
     crate::serve(scope,input,output)
 }

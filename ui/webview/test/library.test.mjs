@@ -101,3 +101,35 @@ test('detail selection retains exact row focus and scroll, never retargets a cha
   for(const invalid of [{...paged,query:'test'},{...paged,canReviewMetadata:true},{...paged,resultListing:true},{...paged,pageListing:false}])assert.equal(decodeLibraryHostMessage(wrap(invalid)),undefined);
  }finally{globalThis.document=previousDoc;globalThis.HTMLButtonElement=previousButton}
 });
+
+test('native attachment admission is explicitly owner scoped, exact and default absent',()=>{
+ const owner='321e1794-9eeb-4f19-b41a-1aa1ac00c499',handle='321e1794-9eeb-4f19-b41a-1aa1ac00c49a';
+ const reader={owner,viewRevision:7,itemId:item.id,itemRevision:item.revision,choices:[{handle,title:'Paper.pdf',kind:'pdf'}],truncated:false};
+ const readonly={...state,canReviewMetadata:false,detail:{summary:item,creators:[],attachments:2,notes:0,annotations:0}};
+ const scoped={...readonly,nativeReader:reader},intent={version:1,type:'library.intent',expectedViewRevision:2,requestId:'native-1',command:{kind:'open_native_document',itemId:item.id,expectedRevision:item.revision,readerOwner:owner,readerViewRevision:7,target:handle}};
+ assert.ok(decodeLibraryHostMessage(wrap(readonly)));
+ assert.equal(matchLibraryIntent(readonly,intent),undefined);
+ assert.equal(decodeLibraryHostMessage(wrap(scoped)),undefined);
+ assert.ok(decodeLibraryHostMessage(wrap(scoped),true));
+ assert.equal(matchLibraryIntent(scoped,intent),undefined);
+ assert.deepEqual(matchLibraryIntent(scoped,intent,true),intent.command);
+ for(const invalid of [
+  {...reader,itemId:handle},{...reader,itemRevision:'1'},{...reader,owner:'00000000-0000-0000-0000-000000000000'},
+  {...reader,viewRevision:0},{...reader,viewRevision:9007199254740992},{...reader,path:'/owner/file'},
+  {...reader,choices:[]},{...reader,choices:[reader.choices[0],reader.choices[0]]},{...reader,truncated:true},
+  {...reader,choices:[{...reader.choices[0],handle:owner}]},{...reader,choices:[{...reader.choices[0],kind:'media'}]},
+  {...reader,choices:[{...reader.choices[0],path:'C:/owner/file'}]},{...reader,choices:[{...reader.choices[0],title:'/owner/file'}]},
+  {...reader,choices:[{...reader.choices[0],title:'C:\owner\file'}]},
+ ])assert.equal(decodeLibraryHostMessage(wrap({...readonly,nativeReader:invalid}),true),undefined);
+ const transportOnly={...scoped,mode:'detail',items:[],canSelect:false,canSearch:false};
+ assert.ok(decodeLibraryHostMessage(wrap(transportOnly),true));
+ assert.equal(matchLibraryIntent(transportOnly,intent,true),undefined);
+ assert.equal(decodeLibraryHostMessage(wrap({...transportOnly,canSelect:true}),true),undefined);
+ assert.equal(decodeLibraryHostMessage(wrap({...scoped,detail:{...readonly.detail,attachments:0}}),true),undefined);
+ for(const change of [{expectedViewRevision:3},{path:'/owner/file'},{command:{...intent.command,itemId:handle}},{command:{...intent.command,expectedRevision:'1'}},
+  {command:{...intent.command,readerOwner:handle}},{command:{...intent.command,readerViewRevision:8}},{command:{...intent.command,target:owner}},
+  {command:{...intent.command,path:'C:/owner/file'}},{command:{...intent.command,kind:'open_file'}},
+ ])assert.equal(matchLibraryIntent(scoped,{...intent,...change},true),undefined);
+ const other={...reader,choices:[{handle:'321e1794-9eeb-4f19-b41a-1aa1ac00c49b',title:'Other.md',kind:'publication'}]};
+ assert.equal(matchLibraryIntent({...scoped,nativeReader:other},intent,true),undefined);
+});

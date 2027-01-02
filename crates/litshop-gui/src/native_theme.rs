@@ -36,6 +36,12 @@ pub fn root(view: impl Into<AnyView>, window: &mut Window, cx: &mut Context<Root
 pub fn rgb(chrome_key: u32) -> Rgba {
     gpui::rgb(native_palette::chrome(chrome_key,DARK.get()))
 }
+/// Native takeover header/selected destination use the canonical shell's
+/// semantic colors. Do not change the global palette or PDF rendering.
+pub(super) fn workbench_header()->Rgba{gpui::rgb(native_palette::workbench_header(DARK.get()))}
+pub(super) fn workbench_nav_active()->Rgba{gpui::rgb(native_palette::workbench_nav_active(DARK.get()))}
+pub(super) fn workbench_nav_ink_key(selected:bool)->u32{native_palette::workbench_nav_ink_key(selected,DARK.get())}
+pub(super) fn workbench_nav_hover(selected:bool)->Rgba{gpui::rgb(native_palette::workbench_nav_hover(selected,DARK.get()))}
 pub fn pdf_surround() -> Rgba {
     gpui::rgb(native_palette::pdf_surround(DARK.get()))
 }

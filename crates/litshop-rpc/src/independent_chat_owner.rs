@@ -11,6 +11,15 @@ const MAX_CHUNKS:u32=MAX_CHAT_PAGE_CHUNKS as u32;
 fn invalid()->RpcError{RpcError::new(-32602,"Invalid standalone conversation parameters")}
 fn denied()->RpcError{RpcError::new(-32120,"Standalone conversation owner scope unavailable")}
 fn changed()->RpcError{RpcError::new(-32121,"Conversation changed; reload the list")}
+/// The fixed ordinary conversation catalog controls, shared by the actual
+/// owner and host-only retained native root proof. Missing DB/sidecars are
+/// valid for a first explicit creation; this check never creates or opens
+/// catalog storage and confers no read/write/launch authority.
+pub(crate) fn verify_catalog_root(root:&RootBinding)->anyhow::Result<()>{
+    root.verify()?;
+    for name in [DB,"research-chats.sqlite3-wal","research-chats.sqlite3-shm","research-chats.sqlite3-journal"]{root.verify_optional_plain_file(name)?;}
+    root.verify()
+}
 fn uuid(s:&str)->bool{Uuid::parse_str(s).is_ok_and(|u|!u.is_nil()&&u.to_string()==s)}
 pub(crate) struct Owner {root:RootBinding,workspace_base:Option<RootBinding>,session:String,active:bool}
 impl Owner{
@@ -28,12 +37,23 @@ impl Owner{
         this.revalidate()?;Ok(this)
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>){self.active=host.is_some_and(|h|h.independent_chat_owner);}
+    /// Trusted native WebView startup only. No workspace base or writable
+    /// owner mode may be activated for this in-process archival reader.
+    pub(crate) fn activate_native_webview_read(&mut self)->anyhow::Result<()>{
+        anyhow::ensure!(!self.active&&self.workspace_base.is_none(),"Dedicated read-only conversation catalog required");
+        self.revalidate()?;self.active=true;Ok(())
+    }
+    /// Recheck the actual existing catalog root and optional SQLite objects,
+    /// not a cached label or merely an active flag. No schema initialization.
+    pub(crate) fn native_webview_root_binding(&self)->&RootBinding{&self.root}
+    pub(crate) fn native_webview_read_current(&self)->bool{
+        self.active&&self.workspace_base.is_none()&&self.revalidate().is_ok()
+    }
     pub(crate) fn active(&self)->bool{self.active}
     pub(crate) fn writable(&self)->bool{self.active&&self.workspace_base.is_some()}
     pub(crate) fn session(&self)->&str{if self.active{&self.session}else{""}}
     fn revalidate(&self)->anyhow::Result<()>{
-        self.root.verify()?;
-        for name in [DB,"research-chats.sqlite3-wal","research-chats.sqlite3-shm","research-chats.sqlite3-journal"]{self.root.verify_optional_plain_file(name)?;}
+        verify_catalog_root(&self.root)?;
         if let Some(base)=&self.workspace_base{base.verify()?;}
         Ok(())
     }

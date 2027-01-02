@@ -84,9 +84,88 @@ fn count(v: usize) -> WireResult<u32> {
     u32::try_from(v).map_err(|_| size_error())
 }
 
+/// Internal-only, explicit read operation allowlist for the application-owned
+/// WebView host. No transport, reverse request, generic Method, writer, path,
+/// provider, or authority activation is admitted here.
+pub(crate) enum NativeWebviewRead {
+    Capabilities,
+    ListLibrary(ListItems),
+    ListSealedResearchResults(ListSealedResearchResults),
+    GetItem(GetItem),
+    ListResearch(ListResearch),
+    OpenResearchProgress(OpenResearchProgress),
+    ReadResearchProgressPage(ReadResearchProgressPage),
+    ReleaseResearchProgress(ReleaseResearchProgress),
+    ReadCoordinatorProgress(ReadCoordinatorProgress),
+    ReadTaskHistory(ReadTaskHistory),
+    ReadCoordinatorHistory(ReadCoordinatorHistory),
+    ReadResearchProgressEvents(ReadResearchProgressEvents),
+    ReadBoardSignals(ReadBoardSignals),
+    ReadHandoffHistory(ReadHandoffHistory),
+    ReadResearchEvidence(ReadResearchEvidence),
+    ListIndependentChats(ListIndependentChats),
+    ReadIndependentChat(ReadIndependentChat),
+}
+
+/// Physical root identities only, not a live ReadScope or any of its
+/// session, owner, cursor or selection state. Kept privately by the native
+/// host witness, never serialized or constructed from a WebView request.
+#[derive(PartialEq,Eq)]
+pub(crate) struct NativeWebviewPhysicalRoots{
+    library:RootBinding,
+    studies:Option<RootBinding>,
+    archive:Option<RootBinding>,
+    chat:Option<RootBinding>,
+}
+impl NativeWebviewPhysicalRoots{
+    pub(crate) fn verify(&self)->Result<()>{
+        self.library.verify_projection()?;
+        for root in [&self.studies,&self.archive,&self.chat].into_iter().flatten(){root.verify()?;}
+        Ok(())
+    }
+    /// Compare the actual trusted native Workbench library root to this
+    /// previously retained physical read scope, not to a request string.
+    pub(crate) fn verify_library_path(&self,root:&Path)->Result<()>{
+        self.library.verify_projection()?;
+        ensure!(RootBinding::open(root)?==self.library,"Native selected library identity changed");
+        self.library.verify_projection()
+    }
+    /// Exact already reviewed native conversation config directory. No
+    /// caller may add a missing scope by choosing a new path. Validate only
+    /// fixed catalog controls, not DB contents or a workspace grant.
+    pub(crate) fn verify_native_chat_root(&self,actual:&Path)->Result<()>{
+        let chat=self.chat.as_ref().context("Native conversation catalog root was not reviewed")?;
+        self.verify()?;
+        ensure!(RootBinding::open(actual)?==*chat,"Native conversation catalog identity changed");
+        crate::independent_chat_owner::verify_catalog_root(chat)?;
+        self.verify()
+    }
+    pub(crate) fn hold_directories(&self)->Result<Vec<std::fs::File>>{
+        self.verify()?;
+        let pins=std::iter::once(&self.library).chain([&self.studies,&self.archive,&self.chat].into_iter().flatten())
+            .map(RootBinding::hold_directory_identity).collect::<Result<Vec<_>>>()?;
+        self.verify()?;
+        Ok(pins)
+    }
+    pub(crate) fn reopen(&self)->Result<ReadScope>{
+        self.verify()?;
+        let mut fresh=ReadScope::open(self.library.path(),self.studies.as_ref().map(RootBinding::path))?;
+        if let Some(archive)=&self.archive{fresh=fresh.with_reviewed_progress_archive_base(archive.path())?;}
+        if let Some(chat)=&self.chat{fresh=fresh.with_reviewed_native_webview_chat_root(chat.path())?;}
+        // Reopening a string alone is NOT a review. Compare every binding
+        // from the actual newly opened reader (including absent options)
+        // with the original owner-reviewed physical identities.
+        ensure!(fresh.native_webview_physical_roots()?==*self,"Reviewed native WebView roots changed");
+        self.verify()?;
+        Ok(fresh)
+    }
+}
+
 /// Exactly one startup-reviewed library and optional explicitly selected
 /// study base; no default Documents/home probing or path parameter on RPC.
 pub struct ReadScope {
+    native_webview_epoch:uuid::Uuid,
+    native_webview_chat:bool,
     library: RootBinding,
     reader: LibraryReader,
     studies: Option<RootBinding>,
@@ -125,6 +204,8 @@ impl ReadScope {
             .transpose()?;
         let progress=studies.as_ref().map(|_|crate::progress::ProgressViews::new());
         Ok(Self {
+            native_webview_epoch:uuid::Uuid::new_v4(),
+            native_webview_chat:false,
             library,
             reader,
             studies,
@@ -141,13 +222,6 @@ impl ReadScope {
             native_research_owner:None,
             synthetic_agent:None,
         })
-    }
-    /// The synthetic fixture owns its ACP writer and durable actor archive
-    /// independently. Keep its single reviewed research catalogue readable,
-    /// but remove the generic progress read/session port from this daemon.
-    pub(crate) fn without_general_research_progress(mut self)->Self{
-        self.progress=None;
-        self
     }
     /// Optional explicitly reviewed configuration/archive base supplied by
     /// the local application startup. Never accepted through RPC.
@@ -194,6 +268,21 @@ impl ReadScope {
         self.independent_chat=Some(crate::independent_chat_owner::Owner::new(root,workspace_base,&self.library,self.studies.as_ref())?);
         Ok(self)
     }
+    /// Explicit trusted native startup only. Bind one existing reviewed
+    /// catalog directory to the same ordinary read scope, with no creation
+    /// workspace and no runtime activation. Missing optional DB remains an
+    /// honestly empty read view; this method never initializes storage.
+    pub fn with_reviewed_native_webview_chat_root(mut self,root:&Path)->Result<Self>{
+        ensure!(!self.native_webview_chat&&self.native_webview_scope_current(),
+            "Ordinary reviewed native WebView scope required");
+        self.library.verify_projection()?;
+        let mut reader=crate::independent_chat_owner::Owner::new(root,None,&self.library,self.studies.as_ref())?;
+        reader.activate_native_webview_read()?;
+        ensure!(reader.native_webview_read_current(),"Reviewed conversation catalog changed");
+        self.library.verify_projection()?;
+        self.independent_chat=Some(reader);self.native_webview_chat=true;
+        Ok(self)
+    }
     /// A separate private native owner session, bound only by local startup.
     /// This is not the browser fixture and never enables an HTTP listener.
     pub fn with_reviewed_native_independent_agent_root(mut self,root:&Path,workspace_base:Option<&Path>)->Result<Self>{
@@ -216,6 +305,75 @@ impl ReadScope {
             &&self.research_archive.is_none()&&self.independent_chat.is_none()&&self.independent_agent.is_none()&&self.native_independent_agent.is_none()
             &&self.native_research_owner.is_none()&&self.synthetic_agent.is_none()&&self.quick_assistant_history.is_none(),"Quick Assistant history requires a separate private readonly daemon");
         self.quick_assistant_history=Some(crate::quick_assistant_history::Owner::new(root,&self.library)?);Ok(self)
+    }
+    /// Process-local identity: even reopening the same reviewed directory
+    /// produces a new epoch. Never serialize this into a WebView request.
+    pub(crate) fn native_webview_epoch(&self)->uuid::Uuid{self.native_webview_epoch}
+
+    pub(crate) fn native_webview_physical_roots(&self)->Result<NativeWebviewPhysicalRoots>{
+        ensure!(self.native_webview_scope_current(),"Ordinary reviewed native WebView scope required");
+        let roots=NativeWebviewPhysicalRoots{
+            library:self.library.clone(),studies:self.studies.clone(),
+            archive:self.progress.as_ref().and_then(|p|p.archive_binding()).cloned(),
+            chat:self.independent_chat.as_ref().map(|c|c.native_webview_root_binding().clone()),
+        };
+        roots.verify()?;
+        Ok(roots)
+    }
+
+    pub(crate) fn native_webview_selected_project_root(&self,session:&str,wire:&ResearchProgressScope,current:&dyn Fn()->bool)->Result<RootBinding>{
+        ensure!(self.native_webview_scope_current(),"Ordinary reviewed native WebView scope required");
+        self.progress.as_ref().context("Research progress unavailable")?.native_selected_root(&self.library,
+            self.studies.as_ref().context("Research scope unavailable")?,session,wire,current)
+    }
+    pub(crate) fn native_webview_selected_chat_root(&self)->Result<RootBinding>{
+        ensure!(self.native_webview_chat&&self.native_webview_scope_current(),"Native chat read scope unavailable");
+        Ok(self.independent_chat.as_ref().context("Native chat read scope unavailable")?.native_webview_root_binding().clone())
+    }
+    fn native_webview_scope_current(&self)->bool{
+        self.writer.is_none()&&self.agent_settings.is_none()&&self.research_archive.is_none()
+            &&self.quick_assistant_history.is_none()&&self.independent_agent.is_none()
+            &&self.native_independent_agent.is_none()&&self.native_research_owner.is_none()
+            &&self.inbound_mcp.is_none()&&self.synthetic_agent.is_none()
+            &&match (&self.independent_chat,self.native_webview_chat){
+                (None,false)=>true,
+                (Some(c),true)=>c.native_webview_read_current(),
+                _=>false,
+            }
+    }
+    /// Reuse the original domain dispatch and all root/revision/cursor checks
+    /// without a daemon, socket, CLI child, protocol initialization or host
+    /// callback. The owner constructs an ordinary read-only ReadScope once.
+    /// Even if a caller passes a separately created writer/live owner scope,
+    /// no data or advertised authority may escape through this adapter.
+    pub(crate) fn dispatch_native_webview_read(&mut self,operation:NativeWebviewRead)->WireResult<Reply>{
+        if !self.native_webview_scope_current(){
+            return Err(RpcError::new(-32003,"Ordinary read-only WebView scope required"))
+        }
+        self.library.verify_projection().map_err(|_|storage())?;
+        let method=match operation{
+            NativeWebviewRead::Capabilities=>Method::Capabilities(Empty{}),
+            NativeWebviewRead::ListLibrary(v)=>Method::ListLibrary(v),
+            NativeWebviewRead::ListSealedResearchResults(v)=>Method::ListSealedResearchResults(v),
+            NativeWebviewRead::GetItem(v)=>Method::GetItem(v),
+            NativeWebviewRead::ListResearch(v)=>Method::ListResearch(v),
+            NativeWebviewRead::OpenResearchProgress(v)=>Method::OpenResearchProgress(v),
+            NativeWebviewRead::ReadResearchProgressPage(v)=>Method::ReadResearchProgressPage(v),
+            NativeWebviewRead::ReleaseResearchProgress(v)=>Method::ReleaseResearchProgress(v),
+            NativeWebviewRead::ReadCoordinatorProgress(v)=>Method::ReadCoordinatorProgress(v),
+            NativeWebviewRead::ReadTaskHistory(v)=>Method::ReadTaskHistory(v),
+            NativeWebviewRead::ReadCoordinatorHistory(v)=>Method::ReadCoordinatorHistory(v),
+            NativeWebviewRead::ReadResearchProgressEvents(v)=>Method::ReadResearchProgressEvents(v),
+            NativeWebviewRead::ReadBoardSignals(v)=>Method::ReadBoardSignals(v),
+            NativeWebviewRead::ReadHandoffHistory(v)=>Method::ReadHandoffHistory(v),
+            NativeWebviewRead::ReadResearchEvidence(v)=>Method::ReadResearchEvidence(v),
+            NativeWebviewRead::ListIndependentChats(v)=>Method::ListIndependentChats(v),
+            NativeWebviewRead::ReadIndependentChat(v)=>Method::ReadIndependentChat(v),
+        };
+        let reply=self.dispatch(method,PreviewAvailability::Unsupported)?;
+        self.library.verify_projection().map_err(|_|storage())?;
+        if !self.native_webview_scope_current(){return Err(RpcError::new(-32003,"Reviewed native WebView scope changed"))}
+        Ok(reply)
     }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
@@ -658,6 +816,9 @@ impl<R:Read,W:Write> ServerTransport for DirectTransport<R,W>{
 /// synchronous borrowed-stream semantics; no Send/'static bound, background
 /// reader, extra capability, or different shutdown semantics are introduced.
 pub fn serve(scope:ReadScope,input:impl Read,output:impl Write)->Result<()>{
+    // The dedicated in-process catalog read scope can never be transferred
+    // into the generic stdio transport or negotiate a reverse owner grant.
+    ensure!(!scope.native_webview_chat,"Dedicated native WebView read scope cannot serve stdio RPC");
     // Even a trusted local caller composing ReadScope builders in an unusual
     // order cannot combine this dedicated archive owner with a write or live
     // Agent scope. CLI admission alone is not the host boundary.

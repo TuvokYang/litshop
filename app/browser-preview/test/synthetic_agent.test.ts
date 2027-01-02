@@ -77,10 +77,20 @@ test('actual typed synthetic daemon via exact authenticated loopback: connect, s
   const admitted=ok(await post(send));assert.equal(admitted.admittedTurn,'1');assert.deepEqual(admitted.view.snapshot.submissionResult,{requestId:send.requestId,accepted:true});
   const stream=await until(v=>v.snapshot.canStop&&v.snapshot.messages.some(m=>m.kind==='assistant'&&m.text==='[Synthetic ACP fixture] '));assert.equal(stream.session.activeTurn,'1');
   const done=await until(v=>v.phase==='ready'&&v.session.completedTurn==='1');assert.equal(done.session.sessionEpoch,epoch);assert.deepEqual(done.snapshot.messages.map(m=>m.text),[literal,'[Synthetic ACP fixture] '+literal]);assert.equal(done.snapshot.stats?.rounds,1);
-  const second=control(done,'send','cancel exact physical turn');const admitted2=ok(await post(second));assert.equal(admitted2.admittedTurn,'2');
-  const running=await until(v=>v.snapshot.canStop&&v.session.activeTurn==='2');const cancel=control(running,'stop');
-  assert.equal((await post({...cancel,session:{...cancel.session,activeTurn:'1'}})).status,409);
-  ok(await post(cancel));const stopped=await until(v=>v.phase==='ready'&&v.session.completedTurn==='2');assert.equal(stopped.snapshot.stats?.rounds,2);assert.equal(stopped.snapshot.messages.filter(m=>m.kind==='user').length,2);
+  const secondText='cancel exact physical turn',second=control(done,'send',secondText);const admitted2=ok(await post(second));assert.equal(admitted2.admittedTurn,'2');
+  // Mailbox admission alone can report Running before the actual worker
+  // installs its cancel handle and starts the prompt/observer. Wait for the
+  // second peer's real wire chunk, just as the Rust subprocess fixture does.
+  const streamingSecond=(v:SyntheticAgentView)=>v.snapshot.canStop&&v.session.activeTurn==='2'&&v.snapshot.messages.some(m=>m.id==='turn:2:assistant'&&m.text==='[Synthetic ACP fixture] ');
+  const running=await until(streamingSecond);const staleCancel=control(running,'stop');
+  assert.equal((await post({...staleCancel,session:{...staleCancel.session,activeTurn:'1'}})).status,409);
+  // Deliberate fresh review of the same physical actor/turn, not a retry of
+  // the stale request. If the turn has already ended, fail the fixture rather
+  // than claim a successful cancellation or stop a different turn.
+  const actual=await status();assert(streamingSecond(actual));assert.equal(actual.session.sessionEpoch,epoch);assert.equal(actual.session.conversationId,running.session.conversationId);assert.notEqual(actual.session.viewId,running.session.viewId);
+  const cancelled=ok(await post(control(actual,'stop')));assert.equal(cancelled.admittedTurn,undefined);
+  const stopped=await until(v=>v.phase==='ready'&&v.session.completedTurn==='2');assert.equal(stopped.snapshot.stats?.rounds,2);assert(!stopped.archiveFailed);
+  assert.deepEqual(stopped.snapshot.messages.map(m=>m.text),[literal,'[Synthetic ACP fixture] '+literal,secondText,'[Synthetic ACP fixture] ']);
   ok(await post(control(stopped,'close')));const ended=await until(v=>v.workerReaped&&v.phase==='closed');assert.equal(ended.snapshot.canSend,false);assert.equal(ended.snapshot.canStop,false);assert.equal(ended.session.sessionEpoch,epoch);
   await preview.close();preview=undefined;
   assert.equal((await readdir(path.join(fixtureRoot,'library','units'))).length,0);

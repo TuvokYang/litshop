@@ -570,6 +570,17 @@ impl Publication {
         }else{ReaderAssistantAnchor::Html{block_id:format!("block:{index}"),start:range.start as u64,end:range.end as u64}};
         crate::reader_assistant_selection::Selection::new(source,anchor,text).ok()
     }
+    /// Existing completed rendered selection only, with the actual reader
+    /// instance and navigation identity. Source-mode/streamed/undecoded
+    /// content still follows the original selection authority restrictions.
+    pub(super) fn native_translation_selection(&self)->Option<crate::native_reader_translation_bridge::NativeReaderSelection>{
+        use crate::native_reader_translation_bridge::{NativeReaderSelection,NativeReaderSelectionView};
+        let block=self.assistant_selection.as_ref()?.block;
+        if block<self.offset||block>=self.offset.saturating_add(BLOCK_PAGE).min(self.blocks.len()){return None;}
+        let selection=self.assistant_selection(block)?;
+        Some(NativeReaderSelection{view:NativeReaderSelectionView::Publication{view:self.view_id,render_epoch:self.render_scroll_epoch,
+            page:self.page,offset:self.offset,block},selection})
+    }
     pub(super) fn assistant_jump(&mut self,key:&litshop_core::reader_assistant::ReaderAssistantKey)->Result<()>{
         use litshop_core::reader_assistant::ReaderAssistantAnchor;
         anyhow::ensure!(self.assistant_source().as_ref()==Some(&key.source),"Reading source changed");
@@ -954,6 +965,21 @@ impl Workbench {
         expected: Option<SearchLocator>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.open_publication_checked_inner(id,name,epub,chapter,expected,None,cx)
+    }
+    /// Ordinary exact original-source admission (not a fabricated search
+    /// hit). The existing parser, explicit encoding and renderer are reused.
+    pub(super) fn open_publication_host_checked(
+        &mut self,id:String,name:String,epub:bool,chapter:u32,
+        host:crate::native_reader_host::ReaderSourceWitness,cx:&mut Context<Self>,
+    )->Result<()>{
+        self.open_publication_checked_inner(id,name,epub,chapter,None,Some(host),cx)
+    }
+    fn open_publication_checked_inner(
+        &mut self,id:String,name:String,epub:bool,chapter:u32,
+        expected:Option<SearchLocator>,host:Option<crate::native_reader_host::ReaderSourceWitness>,
+        cx:&mut Context<Self>,
+    )->Result<()>{
         let unit_id = self.selected_id()?;
         self.prepare_reader_open(&unit_id, &id, &format!("publication:{epub}"))?;
         let memory=self.tabs.pending_memory.clone();
@@ -984,6 +1010,7 @@ impl Workbench {
                     .iter()
                     .find(|a| a.id == id)
                     .context("缺少出版物附件")?;
+                if let Some(witness)=host.as_ref(){witness.verify(&item,attachment,None)?;}
                 let version = attachment.version;
                 if let Some(memory)=&memory{memory.match_original(&unit_id,&id,attachment,None,&attachment.sha256)?;}
                 let markdown=!epub&&is_markdown(&attachment.media_type,&attachment.file_name);
@@ -1737,6 +1764,28 @@ impl Workbench {
         p.assistant_selection=Some(BlockSelection{block,start:range.start,end:range.end,dragging:false});
         let s=p.assistant_selection(block).context("Exact selection unavailable")?;
         ReaderAssistantKey::new(s.source,s.anchor,&s.text,None,"a".repeat(64),ReaderAssistantKind::Conversation)
+    }
+    #[test]fn native_translation_selection_retains_exact_rendered_text_and_view_epoch()->Result<()>{
+        let td=tempfile::tempdir()?;let path=td.path().join("fixture.md");
+        let raw="# Heading\n\nTranslation target 中文 only.\n";std::fs::write(&path,raw)?;
+        let mut p=markdown_file(path.clone(),raw,1)?;
+        let (block,rendered)=p.blocks.iter().enumerate().find_map(|(i,b)|{
+            let text=block_text(b)?;text.contains("中文").then_some((i,text))
+        }).context("Missing actual rendered fixture block")?;
+        let start=rendered.find("中文").unwrap();let end=start+"中文".len();
+        p.assistant_selection=Some(BlockSelection{block,start,end,dragging:false});
+        let current=p.native_translation_selection().context("Missing actual rendered selection")?;
+        assert_eq!(current.selection.text,"中文");
+        assert!(matches!(current.selection.anchor,ReaderAssistantAnchor::MarkdownRendered{..}));
+        p.render_scroll_epoch=p.render_scroll_epoch.wrapping_add(1);
+        let next=p.native_translation_selection().context("Missing refreshed selection")?;
+        assert_ne!(current.view,next.view);assert_eq!(current.selection,next.selection);
+        p.assistant_selection.as_mut().unwrap().dragging=true;
+        assert!(p.native_translation_selection().is_none());
+        p.assistant_selection.as_mut().unwrap().dragging=false;
+        p.source_view.active=true;assert!(p.native_translation_selection().is_none());
+        p.source_view.active=false;p.offset=block+1;assert!(p.native_translation_selection().is_none());
+        assert_eq!(std::fs::read_to_string(path)?,raw);Ok(())
     }
     #[test]fn divider_admission_preserves_completed_publication_selection_and_clears_pending_only()->Result<()>{
         let dir=tempfile::tempdir()?;let mut lib=Library::open(dir.path().join("library"))?;

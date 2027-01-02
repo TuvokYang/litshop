@@ -12,6 +12,8 @@ import {ArtifactTabPanel,validateArtifactDocument} from './artifact-tab-panel.js
 import {TaskCardHover,type TaskCardDetailLoader} from './task-card-hover.js';
 import {decodeHandoffHistory,decodeHandoffDetail,counterpart,type HandoffHistory,type HandoffRow,type HandoffDetail,type HandoffDetailQuery,type HandoffNavigation} from './handoff-presentation.js';
 import {renderHandoffCard} from './handoff-card.js';
+import {nativeComposerOperation,isNewTaskCommand,isReservedNewTaskCommand,type NativeResearchView,type NativeResearchOperation} from './native-research-contract.js';
+import {NativeTaskController,decodeNativeTaskSelection,type NativeTaskPort,type NativeTaskSelection} from './native-task-port.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string):HTMLElementTagNameMap[K]=>{
   const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;
 };
@@ -27,7 +29,8 @@ const duration=(ms?:number)=>ms===undefined?'—':ms>=3_600_000?Math.floor(ms/3_
 const formatDecimal=(v:number)=>v.toFixed(2);
 // Only an actual loaded checklist contributes to the current item; a host's
 // exact count may cover paged-out rows and therefore takes precedence.
-export function deriveTodoDisclosure(s:Pick<ResearchSnapshot,'progress'|'todos'>,exactCounts?:ProgressCounts){
+type TodoChromeSnapshot=Pick<ResearchSnapshot,'progress'|'locale'>&{todos:readonly Omit<TodoRow,'id'>[]};
+export function deriveTodoDisclosure(s:TodoChromeSnapshot,exactCounts?:ProgressCounts){
   const counts=exactCounts??s.progress?.todoCounts??{done:s.todos.filter(t=>t.status==='done').length,total:s.todos.filter(t=>t.status!=='invalidated').length};
   const complete=counts.total>0&&counts.done===counts.total;
   const current=s.todos.find(t=>t.status==='running')??s.todos.find(t=>t.status==='pending')??s.todos.filter(t=>t.status==='done').at(-1);
@@ -92,9 +95,11 @@ export function renderApiCard(kind:ApiCardKind,text:string,turn?:Pick<Coordinato
  * copied; no prompt content, local paths, or credentials. */
 export type TaskReference={version:1;kind:'task';projectId:string;projectGeneration:string;taskId:string;taskRevision:string;title:string;role?:Role;summary?:string;status:TaskState}|{version:1;kind:'coordinator';projectId:string;projectGeneration:string;conversationId:string;mainRevision:string;title:string;role:'coordinator';summary?:string};
 type HeaderSnapshot=Pick<ResearchSnapshot,'projectId'|'taskId'|'taskTitle'|'role'|'stats'|'progress'|'summary'|'todos'|'status'>;
+type HeaderChromeSnapshot=TodoChromeSnapshot&Pick<HeaderSnapshot,'taskTitle'|'role'|'stats'|'summary'>&Partial<Pick<HeaderSnapshot,'projectId'|'taskId'|'status'>>;
+interface NativeOwnerHeaderActions {refresh:()=>void;canRefresh:boolean;additional:readonly HTMLElement[];isCurrent:()=>boolean}
 const headerUuid=(v:unknown):v is string=>typeof v==='string'&&v!=='00000000-0000-0000-0000-000000000000'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v);
 const headerDecimal=(v:unknown):v is string=>typeof v==='string'&&/^[1-9][0-9]{0,19}$/.test(v)&&BigInt(v)<=18446744073709551615n;
-export function taskReference(s:Omit<HeaderSnapshot,'status'>&{status?:TaskState},coordinator?:CoordinatorSnapshot):TaskReference|undefined {
+export function taskReference(s:Omit<HeaderSnapshot,'status'|'todos'>&{status?:TaskState},coordinator?:CoordinatorSnapshot):TaskReference|undefined {
   if(coordinator?.main){const m=coordinator.main;if(s.projectId!==coordinator.projectId||s.taskId!==m.conversationId||!headerUuid(coordinator.projectId)||!headerUuid(m.conversationId)||coordinator.projectId===m.conversationId||!headerDecimal(coordinator.generation)||!headerDecimal(m.revision))return;
     return {version:1,kind:'coordinator',projectId:coordinator.projectId,projectGeneration:coordinator.generation,conversationId:m.conversationId,mainRevision:m.revision,title:m.title??m.name,role:'coordinator',...(m.summary?{summary:m.summary}:{})}}
   const p=s.progress;if(p?.selection!=='task'||!headerUuid(s.projectId)||!headerUuid(s.taskId)||s.projectId===s.taskId||!headerDecimal(p.projectGeneration)||!headerDecimal(p.taskRevision)||!s.status)return;
@@ -128,8 +133,33 @@ export function composerStatistics(stats:Statistics|undefined,execution:Observed
 export function recordedHistoryAvailabilityLabel(availability:CoordinatorHistorySnapshot['availability']|undefined):string|undefined{
  return availability==='missing'?'记录缺失':availability==='unavailable'?'记录不可用':undefined;
 }
+// The native owner WebView does not carry a ResearchSnapshot identity or a
+// ResearchHost command route. Reuse only chrome: its already-decoded owner
+// view and exact local revision callback retain the separate native authority.
+type ComposerData=Pick<ResearchSnapshot,'locale'|'progress'|'canSend'|'canStop'|'canAttach'|'canVoice'|'voiceActive'|'contextChoices'|'contexts'|'queueModes'|'attachments'|'agents'|'models'|'thinking'|'policy'|'stats'>;
+export interface NativeOwnerComposerMount {
+ readonly view:NativeResearchView;
+ readonly draft:string;
+ readonly isCurrent:()=>boolean;
+ readonly onDraft:(value:string)=>void;
+ readonly onIntent:(operation:Extract<NativeResearchOperation,'send'|'stop'|'newtask'|'start'|'close'>,text?:string)=>void;
+ readonly rerender:()=>void;
+ readonly statusHint:string;
+}
+// Normalize actual host rights only; existing VS Code native-owning chrome
+// and private desktop task port both render the very same composer DOM.
+interface ComposerOwnerBinding {
+ readonly identity:object;readonly locale:'zh-CN'|'en-US';readonly draft:string;
+ readonly busy:boolean;readonly readOnly:boolean;readonly canStart:boolean;readonly canClose:boolean;readonly canReplaceTask:boolean;
+ readonly isCurrent:()=>boolean;readonly onDraft:(value:string)=>void;
+ readonly onIntent:(operation:Extract<NativeResearchOperation,'send'|'stop'|'newtask'|'start'|'close'>,text?:string)=>void;
+ readonly operation:(value:string)=>'send'|'newtask'|undefined;readonly statusHint:string;readonly desktop?:boolean;
+}
 export class ResearchView {
   private snapshot?:ResearchSnapshot;
+  private nativeChromeRender?:()=>void;
+  private nativeComposerSubmitted?:object;
+  private nativeTask?:NativeTaskController;
   private coordinator?:CoordinatorSnapshot;
   private coordinatorHistory?:CoordinatorHistorySnapshot;
   private taskHistory?:TaskHistorySnapshot;
@@ -149,9 +179,38 @@ export class ResearchView {
   private pendingSubmissions=new Map<string,{requestId:string;text:string}>();
   private cardDetails?:TaskCardHover;private evidenceDialog?:ReturnType<typeof createEvidenceDialog>;
   constructor(private readonly root:HTMLElement,private readonly host:ResearchHost,private readonly iconBase=new URL('icons/',import.meta.url),loadDetails?:TaskCardDetailLoader,private readonly selectMain?:(projectId:string,viewRevision:number,conversationId:string,mainRevision:string)=>void,private readonly navigateHandoff?:(query:HandoffNavigation)=>void,private readonly loadHandoffDetail?:(query:HandoffDetailQuery)=>Promise<unknown>,private readonly evidenceLoader?:EvidenceLoader){if(loadDetails)this.cardDetails=new TaskCardHover(root.ownerDocument,loadDetails,()=>this.snapshot?.locale??'zh-CN')}
+  /** Actual physical host opt-in only. Ordinary read/preview constructors
+   * never supply this port; it is not a global message or HTTP mutation API. */
+  attachNativeTaskPort(port:NativeTaskPort):boolean{
+    if(this.nativeTask||this.nativeChromeRender)return false;
+    this.nativeTask=new NativeTaskController(port,()=>this.render());this.bindNativeReadSelection();this.render();return true;
+  }
+  detachNativeTaskPort():void{this.nativeTask?.dispose();this.nativeTask=undefined;this.render()}
+  applyNativeTaskSnapshot(value:unknown):boolean{return this.nativeTask?.apply(value)??false}
+  clearNativeTaskSnapshot():void{this.nativeTask?.invalidate()}
+  // The physical workbench may invoke this from its explicit row-click
+  // handler, after obtaining the actual retained read selection. Never on poll.
+  selectNativeTask():Promise<boolean>{return this.nativeTask?.select()??Promise.resolve(false)}
+  private bindNativeReadSelection(){
+    const c=this.coordinator,m=c?.main,s=this.snapshot,p=s?.progress;
+    const selection=c&&m?decodeNativeTaskSelection({kind:'coordinator',projectId:c.projectId,generation:c.generation,viewRevision:c.viewRevision,conversationId:m.conversationId,mainRevision:m.revision}):
+      s&&p?.selection==='task'?decodeNativeTaskSelection({kind:'task',projectId:s.projectId,generation:p.projectGeneration,viewRevision:s.revision,taskId:s.taskId,taskRevision:p.taskRevision}):undefined;
+    this.nativeTask?.bind(selection)
+  }
+  private mainComposer(s:ComposerData):HTMLElement{
+    if(!this.nativeTask)return this.composer(s);
+    const locale=s.locale??(this.root.ownerDocument?.documentElement?.lang==='en-US'?'en-US':'zh-CN');
+    const task=this.nativeTask?.ui(locale);if(!task)return this.composer(s);
+    const owner:ComposerOwnerBinding={identity:task.identity,locale,draft:task.draft,busy:task.busy,readOnly:task.readOnly,
+      canStart:task.canConnect,canClose:task.canClose,canReplaceTask:false,isCurrent:task.isCurrent,onDraft:task.onDraft,
+      onIntent:(op,text)=>{if(op==='start')task.onIntent('connect');else if(op==='send'||op==='stop'||op==='close')task.onIntent(op,text)},operation:task.operation,statusHint:task.statusHint,desktop:true};
+    // Unknown provider settings/telemetry remain neutral. No historical task
+    // profile or read-only archive statistics are repurposed as live facts.
+    return this.composer({locale,canSend:task.canSend,canStop:task.canStop,canAttach:false,attachments:[],queueModes:[]},owner);
+  }
   applyHostMessage(raw:unknown):boolean {
     const m=decodeHostMessage(raw);if(!m)return false;
-    if(m.type==='research.clear'){this.popupBinding?.dispose();this.popupBinding=undefined;this.renderedComposerScope=undefined;this.evidenceDialog?.dispose();this.evidenceDialog=undefined;this.cardDetails?.invalidate();this.documentPanel?.clear();this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;this.snapshot=undefined;this.overlay=undefined;this.panel=undefined;this.closeStatistics(false);this.root.replaceChildren();return true}
+    if(m.type==='research.clear'){this.popupBinding?.dispose();this.popupBinding=undefined;this.renderedComposerScope=undefined;this.evidenceDialog?.dispose();this.evidenceDialog=undefined;this.cardDetails?.invalidate();this.documentPanel?.clear();this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;this.snapshot=undefined;this.bindNativeReadSelection();this.overlay=undefined;this.panel=undefined;this.closeStatistics(false);this.root.replaceChildren();return true}
     const old=this.snapshot,s=m.snapshot;
     if(old&&old.projectId===s.projectId&&old.taskId===s.taskId&&s.revision<=old.revision)return false;
     if(old&&old.projectId===s.projectId&&old.progress?.projectGeneration===s.progress?.projectGeneration&&old.progress?.selection==='project'&&s.progress?.selection==='project'){this.evidenceDialog?.invalidate();}
@@ -163,7 +222,7 @@ export class ResearchView {
       if(s.submissionResult.accepted&&this.drafts.get(key)===pending.text)this.drafts.delete(key);
       this.pendingSubmissions.delete(key);
     }
-    if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId||old.revision!==s.revision||old.progress?.projectGeneration!==s.progress?.projectGeneration)this.cardDetails?.invalidate();this.snapshot=s;this.documentPanel?.retain(s);this.render();return true;
+    if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId||old.revision!==s.revision||old.progress?.projectGeneration!==s.progress?.projectGeneration)this.cardDetails?.invalidate();this.snapshot=s;this.bindNativeReadSelection();this.documentPanel?.retain(s);this.render();return true;
   }
   applyTaskHistory(value:unknown):boolean{
     const history=decodeTaskHistory(value),s=this.snapshot,p=s?.progress;
@@ -203,7 +262,7 @@ export class ResearchView {
     const next=decodeCoordinatorSnapshot(value);if(!next?.main)return false;const history=historyValue===undefined?undefined:decodeCoordinatorHistory(historyValue);
     if(historyValue!==undefined&&(!history||history.projectId!==next.projectId||history.generation!==next.generation||history.viewRevision!==next.viewRevision||history.conversationId!==next.main.conversationId||history.mainRevision!==next.main.revision))return false;
     if(!this.coordinator||this.coordinator.main?.conversationId!==next.main.conversationId){this.overlay=undefined;this.panel=undefined;this.headerExpanded=true;this.closeStatistics(false);this.activeTab='work'}
-    this.evidenceDialog?.dispose();this.evidenceDialog=undefined;this.cardDetails?.invalidate();this.snapshot=undefined;this.documentPanel?.clear();this.coordinator=next;this.coordinatorHistory=history;this.taskHistory=undefined;this.resetHandoffs();this.render();return true;
+    this.evidenceDialog?.dispose();this.evidenceDialog=undefined;this.cardDetails?.invalidate();this.snapshot=undefined;this.documentPanel?.clear();this.coordinator=next;this.coordinatorHistory=history;this.taskHistory=undefined;this.resetHandoffs();this.bindNativeReadSelection();this.render();return true;
   }
   // Native artifact owners can publish a bounded, verified document through
   // this separately scoped seam. The ordinary read-only HTTP adapter never
@@ -254,14 +313,14 @@ export class ResearchView {
   }
   private switchOverlay(overlay:typeof this.overlay){this.overlay=this.overlay===overlay?undefined:overlay;this.closeStatistics(false);this.render()}
   private ring(used:number,total:number,mini=true){const r=el('span',mini?'ring mini-ring':'ring');r.style.setProperty('--used',Math.max(0,Math.min(100,total?used/total*100:0))+'%');return r}
-  private todoCounts(s:Pick<ResearchSnapshot,'progress'|'todos'>):ProgressCounts {
+  private todoCounts(s:TodoChromeSnapshot):ProgressCounts {
     return deriveTodoDisclosure(s).counts;
   }
   private progressEdge(counts:ProgressCounts){
     if(counts.total<=0||counts.done===counts.total)return undefined;
     const edge=el('div','task-progress-edge');edge.setAttribute('aria-hidden','true');const fill=el('span');fill.style.width=Math.max(0,Math.min(100,100*counts.done/counts.total))+'%';edge.append(fill);return edge;
   }
-  private todoOverlay(s:Pick<ResearchSnapshot,'progress'|'todos'|'locale'>,inline=false,exactCounts?:ProgressCounts){
+  private todoOverlay(s:TodoChromeSnapshot,inline=false,exactCounts?:ProgressCounts){
     const box=el('div',inline?'todo-content progress-inline':'todo-content progress-overlay');box.setAttribute('role','region');box.setAttribute('aria-label','研究进度');
     const p=s.progress;
     if(p?.selection==='task'){
@@ -324,11 +383,12 @@ export class ResearchView {
       if(p.hasMoreAttempts)section.append(el('small','projection-more','仅显示已加载尝试'));
     }const artifacts=this.artifacts(s);if(artifacts)section.append(artifacts);return section;
   }
-  private choiceControl(field:'agent'|'model'|'thinking',group:ChoiceGroup|undefined,iconName:string,label:string,isCurrent:()=>boolean,detail=''){
-    const enabled=isCurrent()&&group?.selectable!==false&&!!group?.choices.length,current=group?.choices.find(c=>c.id===group.currentId);
+  private choiceControl(field:'agent'|'model'|'thinking',group:ChoiceGroup|undefined,iconName:string,label:string,isCurrent:()=>boolean,detail='',owner?:ComposerOwnerBinding){
+    const ownerAction=field==='agent'&&owner?(owner.canStart?'start':owner.canClose?'close':undefined):undefined;
+    const enabled=isCurrent()&&(!!ownerAction||group?.selectable!==false&&!!group?.choices.length),current=group?.choices.find(c=>c.id===group.currentId);
     const b=button('','meta-control menu-trigger',()=>{if(enabled&&isCurrent())this.toggle(field)});b.disabled=!enabled;b.dataset.field=field;b.title=label+'：'+(current?.label??(enabled?'未选':'不可用'))+detail;b.setAttribute('aria-label',label);b.setAttribute('aria-expanded',String(enabled&&this.panel===field));
     b.append(el('span','wide-value',current?.label??label+' —'));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));b.append(narrow);
-    const wrap=el('div','dropdown up');wrap.append(b);if(enabled&&this.panel===field){const menu=el('div','popup');menu.setAttribute('role','menu');for(const c of group!.choices)menu.append(button(c.label,'ghost',()=>{if(!isCurrent())return;this.panel=undefined;this.intent({kind:'choose',field,id:c.id});this.render()}));wrap.append(menu)}return wrap;
+    const wrap=el('div','dropdown up');wrap.append(b);if(enabled&&this.panel===field){const menu=el('div','popup');menu.setAttribute('role','menu');if(ownerAction&&owner){const zh=owner.locale!=='en-US',label=ownerAction==='start'?(zh?'连接 Agent':'Connect Agent'):(zh?'断开连接':'Disconnect');const item=button(label,'ghost',()=>{if(!isCurrent())return;this.panel=undefined;owner.onIntent(ownerAction)});item.setAttribute('aria-label',label);menu.append(item)}else for(const c of group!.choices)menu.append(button(c.label,'ghost',()=>{if(!isCurrent())return;this.panel=undefined;this.intent({kind:'choose',field,id:c.id});this.render()}));wrap.append(menu)}return wrap;
   }
   private modelHover(stats:Statistics|undefined,locale?:'zh-CN'|'en-US'){
     // The WebView contract has actual current context size only. No model
@@ -414,18 +474,30 @@ export class ResearchView {
     });
     select(0);card.append(tabs,body);return card;
   }
-  private composer(s:Omit<ResearchSnapshot,'status'>){
-    const live=()=>this.snapshot===s&&(!s.progress||s.progress.transcriptAvailable);
+  renderNativeOwnerComposer(owner:NativeOwnerComposerMount):HTMLElement {
+    if(this.snapshot||this.coordinator)throw Error('Owner chrome cannot replace a research snapshot');
+    this.nativeChromeRender=owner.rerender;
+    // No provider telemetry exists in NativeResearchView yet. Never infer
+    // choices/usage/quota/capabilities from role, history or device settings.
+    const binding:ComposerOwnerBinding={identity:owner.view,locale:owner.view.locale,draft:owner.draft,busy:owner.view.busy,
+      readOnly:owner.view.state.archiveFailed||!!owner.view.replacementOutcome,canStart:owner.view.state.canStart,canClose:owner.view.state.canClose,
+      canReplaceTask:owner.view.canReplaceTask===true,isCurrent:owner.isCurrent,onDraft:owner.onDraft,onIntent:owner.onIntent,
+      operation:value=>nativeComposerOperation(value,owner.view),statusHint:owner.statusHint};
+    return this.composer({locale:owner.view.locale,canSend:owner.view.state.canSend,canStop:owner.view.state.canStop,canAttach:false,attachments:[],queueModes:[]},binding);
+  }
+  resetNativeOwnerChrome():void{this.panel=undefined;this.overlay=undefined;this.headerExpanded=true;this.nativeComposerSubmitted=undefined;}
+  private composer(s:ComposerData,owner?:ComposerOwnerBinding){
+    const live=()=>owner?owner.isCurrent()&&!owner.busy:this.snapshot===s&&(!s.progress||s.progress.transcriptAvailable);
     const ownerCoordinator=this.coordinator;
-    const currentView=()=>this.snapshot===s||(!this.snapshot&&ownerCoordinator!==undefined&&this.coordinator===ownerCoordinator);
+    const currentView=()=>owner?owner.isCurrent():this.snapshot===s||(!this.snapshot&&ownerCoordinator!==undefined&&this.coordinator===ownerCoordinator);
     const enabled=live(),policy=enabled?s.policy:undefined;
     const shell=el('div','composer-shell');const authority=el('div','composer-authority');
     const drop=el('div','dropdown up');const b=button('','meta-control menu-trigger',()=>{if(policy&&live())this.toggle('policy')});b.disabled=!policy;b.title='项目权限';b.setAttribute('aria-label',policy?modeLabels[policy.mode]:'项目权限：不可用');b.setAttribute('aria-expanded',String(!!policy&&this.panel==='policy'));
     const shield=el('span','narrow-value policy-shield');shield.append(this.glyph('shield'));b.append(el('span','wide-value',policy?modeLabels[policy.mode]:'授权 —'),shield);drop.append(b);if(policy&&this.panel==='policy'){const p=this.policyPanel(s);if(p)drop.append(p)}authority.append(drop);shell.append(authority);
-    const comp=el('div','composer');const key=this.key(s);
+    const comp=el('div','composer');const key=this.key();
     if(s.attachments.length){const attachments=el('div','attachments');for(const file of s.attachments){const chip=el('div','chip');const name=el('span','artifact-relative',file.relativePath);name.title=file.relativePath;chip.append(name,this.iconButton('close','移除附件',()=>{if(live())this.intent({kind:'remove_attachment',file})},!enabled));attachments.append(chip)}comp.append(attachments)}
     if(s.contexts?.length){const chips=el('div','context-chips');for(const context of s.contexts){const chip=el('div','chip');chip.append(el('span','',context.label),this.iconButton('close','移除上下文',()=>{if(live())this.intent({kind:'remove_context',id:context.id})},!enabled));chips.append(chip)}comp.append(chips)}
-    const input=el('textarea');input.value=enabled?(this.drafts.get(key)??''):'';input.rows=3;input.maxLength=65536;input.placeholder='输入消息';input.readOnly=!enabled;input.setAttribute('aria-label','研究输入');
+    const input=el('textarea');input.value=owner?owner.draft:enabled?(this.drafts.get(key)??''):'';input.rows=3;input.maxLength=owner?128*1024:65536;input.placeholder=owner?.canReplaceTask?(s.locale==='en-US'?'Enter /newtask to create a successor':'输入 /newtask 创建后继任务'):s.locale==='en-US'?'Enter message':'输入消息';input.readOnly=owner?owner.readOnly:!enabled;input.setAttribute('aria-label',s.locale==='en-US'?'Research input':'研究输入');
     // 3 actual 24px lines + 6px vertical padding, up to six lines.
     const resize=()=>{input.style.height='auto';input.style.height=Math.min(150,Math.max(78,input.scrollHeight))+'px'};
     const actions=el('div','composer-input-actions');
@@ -438,8 +510,14 @@ export class ResearchView {
     const capability=this.iconButton('grid',s.locale==='en-US'?'Capabilities':'能力',()=>{if(currentView())this.toggle('capabilities')});
     capability.className+=' composer-capability-button';capability.setAttribute('aria-expanded',String(this.panel==='capabilities'));
     capabilityWrap.append(capability);if(this.panel==='capabilities')capabilityWrap.append(this.composerCapabilityCard(s.locale));actions.append(capabilityWrap);
-    actions.append(el('span','composer-hint',!enabled?'只读':s.canSend?'Ctrl+Enter 发送':''),el('span','spacer'));
-    const submit=(when?:'next_turn'|'after_completion')=>{const text=input.value;if(!live()||!text.trim()||this.pendingSubmissions.has(key)||(!when&&!s.canSend)||(when&&!s.queueModes.includes(when)))return;
+    const hint=el('span','composer-hint',owner?owner.statusHint:!enabled?'只读':s.canSend?'Ctrl+Enter 发送':'');actions.append(hint,el('span','spacer'));
+    const nativeOp=()=>owner&&live()?owner.operation(input.value):undefined;
+    let nativeSubmitted=!!owner&&this.nativeComposerSubmitted===owner.identity;
+    let composing=false;input.addEventListener?.('compositionstart',()=>{composing=true});input.addEventListener?.('compositionend',()=>{composing=false});
+    const submit=(when?:'next_turn'|'after_completion')=>{if(composing)return;const text=input.value;
+      if(owner){if(when||nativeSubmitted||!live())return;const op=nativeOp();if(!op)return;nativeSubmitted=true;this.nativeComposerSubmitted=owner.identity;this.popupBinding?.close();this.panel=undefined;
+        owner.onDraft(op==='newtask'?'/newtask':text);owner.onIntent(op,op==='send'?text:undefined);send.disabled=true;return}
+      if(!live()||!text.trim()||this.pendingSubmissions.has(key)||(!when&&!s.canSend)||(when&&!s.queueModes.includes(when)))return;
       this.drafts.set(key,text);this.popupBinding?.close();this.panel=undefined;
       this.intent({kind:'submit',text,...(when?{when}:{})},requestId=>this.pendingSubmissions.set(key,{requestId,text}));send.disabled=!s.canStop;if(queueWrap)queueWrap.hidden=true;
     };
@@ -452,15 +530,21 @@ export class ResearchView {
     if(enabled&&s.canVoice&&s.voiceActive)actions.append(el('span','voice-status recording','录音中'));
     actions.append(this.iconButton(s.voiceActive&&enabled?'stop':'mic',s.voiceActive&&enabled?'停止录音':'语音输入',()=>{if(live()&&s.canVoice)this.intent({kind:'voice_input'})},!enabled||!s.canVoice));
     const canStop=enabled&&s.canStop;
-    const send=this.iconButton(canStop?'stop':'send',canStop?'暂停':'发送',()=>{if(live()){if(canStop)this.intent({kind:'stop'});else submit()}},!enabled||(!canStop&&(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key))));actions.append(send);
-    input.oninput=()=>{if(!live())return;this.drafts.set(key,input.value);resize();send.disabled=canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key));if(queueWrap)queueWrap.hidden=!input.value.trim()||this.pendingSubmissions.has(key);
+    const send=this.iconButton(canStop?'stop':'send',canStop?'暂停':'发送',()=>{if(live()){if(canStop){if(owner){if(!nativeSubmitted){nativeSubmitted=true;this.nativeComposerSubmitted=owner.identity;send.disabled=true;owner.onIntent('stop')}}else this.intent({kind:'stop'})}else submit()}},!enabled||(!canStop&&(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key))));actions.append(send);
+    const updateNative=()=>{
+      if(!owner)return;const op=nativeOp(),reserved=isReservedNewTaskCommand(input.value),invalid=reserved&&(!!owner.desktop||!isNewTaskCommand(input.value)),zh=s.locale!=='en-US';
+      hint.textContent=invalid?(owner.desktop?(zh?'当前操作不可用':'Action unavailable'):(zh?'/newtask 不接受参数':'/newtask takes no arguments')):reserved&&!op&&!owner.busy?(zh?'当前任务不能创建后继任务':'This task cannot be replaced'):owner.statusHint;
+      hint.title=hint.textContent??'';input.setAttribute('aria-invalid',String(invalid));send.disabled=nativeSubmitted||!live()||!canStop&&!op;
+      send.title=canStop?(zh?'暂停':'Stop'):op==='newtask'?(zh?'新任务':'New task'):(zh?'发送':'Send');send.setAttribute('aria-label',send.title);
+    };updateNative();
+    input.oninput=()=>{if(owner){if(owner.isCurrent()&&!input.readOnly){owner.onDraft(input.value);resize();updateNative()}return}if(!live())return;this.drafts.set(key,input.value);resize();send.disabled=canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key));if(queueWrap)queueWrap.hidden=!input.value.trim()||this.pendingSubmissions.has(key);
       if(contextEnabled&&input.value.endsWith('@')&&this.panel!=='context'){this.panel='context';this.render()}
     };
-    input.onkeydown=e=>{if(!e.isComposing&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'&&live()&&s.canSend){e.preventDefault();submit()}};
+    input.onkeydown=e=>{if(!composing&&!e.isComposing&&e.keyCode!==229&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'&&live()&&(owner?!!nativeOp():s.canSend)){e.preventDefault();submit()}};
     comp.append(input,actions);shell.append(comp);
     const bar=el('div','composer-toolbar'),left=el('div','toolbar-left');
     const stat=enabled?s.stats:undefined;
-    left.append(this.choiceControl('agent',enabled?s.agents:undefined,'agent','Agent',live),this.choiceControl('model',enabled?s.models:undefined,'document','模型',live,this.modelHover(stat,s.locale)),this.choiceControl('thinking',enabled?s.thinking:undefined,'research','思考',live));bar.append(left);
+    left.append(this.choiceControl('agent',enabled?s.agents:undefined,'agent','Agent',live,'',owner),this.choiceControl('model',enabled?s.models:undefined,'document','模型',live,this.modelHover(stat,s.locale)),this.choiceControl('thinking',enabled?s.thinking:undefined,'research','思考',live));bar.append(left);
     const summary=composerStatistics(stat,s.progress?.execution,this.coordinatorHistory,s.locale);
     const info=el('span','toolbar-stats',summary.text);info.title=summary.text+'；'+summary.detail;info.setAttribute('aria-description',summary.detail);bar.append(info);
     const right=el('div','toolbar-right');
@@ -495,26 +579,36 @@ export class ResearchView {
     const h=this.coordinator?this.coordinatorHistory:this.taskHistory;
     d.updateHistory(h?.availability==='available'?h.turns:[],h?.hasMore)
   }
-  private taskHeader(s:Omit<HeaderSnapshot,'status'>&{status?:TaskState},exactCounts?:ProgressCounts,recordedSummary?:string,main?:CoordinatorSnapshot){
+  // The native archive owner has titles/checklist rows but no portable
+  // TaskReference identity or typed provider history metrics. Its extra
+  // explicit owner operations stay separate from ordinary ResearchHost.
+  renderNativeOwnerHeader(view:NativeResearchView,actions:NativeOwnerHeaderActions,rerender:()=>void):{head:HTMLElement;progress?:HTMLElement}{
+    if(this.snapshot||this.coordinator)throw Error('Owner chrome cannot replace a research snapshot');
+    this.nativeChromeRender=rerender;
+    const data:HeaderChromeSnapshot={taskTitle:view.title,role:view.role,locale:view.locale,todos:view.todos??[]};
+    const {head}=this.taskHeader(data,undefined,view.summary,undefined,actions);
+    return {head,...(this.overlay==='progress'&&data.todos.length?{progress:this.todoOverlay(data)}:{})};
+  }
+  private taskHeader(s:HeaderChromeSnapshot,exactCounts?:ProgressCounts,recordedSummary?:string,main?:CoordinatorSnapshot,owner?:NativeOwnerHeaderActions){
     const head=el('div','task-head');
     const toolbar=el('div','task-header-tools');toolbar.setAttribute('role','toolbar');toolbar.setAttribute('aria-label','任务操作');
     const collapse=this.iconButton(this.headerExpanded?'chevron-down':'chevron-right',this.headerExpanded?'折叠摘要':'展开摘要',()=>{this.headerExpanded=!this.headerExpanded;this.render()});collapse.setAttribute('aria-expanded',String(this.headerExpanded));
-    const reference=taskReference(s,main),clipboard=head.ownerDocument.defaultView?.navigator.clipboard;
+    const reference=!owner&&s.projectId&&s.taskId?taskReference({...s,projectId:s.projectId,taskId:s.taskId},main):undefined,clipboard=head.ownerDocument.defaultView?.navigator.clipboard;
     const copy=this.iconButton('copy',reference&&clipboard?'复制任务引用':'复制任务引用（无可用范围或剪贴板）',()=>{if(reference&&clipboard)void copyTaskReference(reference,clipboard).then(()=>notifyCopy('已复制任务引用'),()=>notifyCopy('复制失败：剪贴板不可用'))},!reference||!clipboard);
     const feedback=el('span','task-header-feedback');feedback.setAttribute('role','status');feedback.hidden=true;
     const notifyCopy=(message:string)=>{feedback.textContent=message;feedback.hidden=false;setTimeout(()=>{feedback.hidden=true},2200)};
     // The current host has neither a successful compaction/reassembly
     // capability nor a reviewed task invalidation/delete route. These icons
     // retain the intended toolbar geometry but never emit a write intent.
-    const reassemble=this.iconButton('refresh','压缩后可重组提示词（当前主机未提供此能力）',()=>{},true);
+    const reassemble=owner?this.iconButton('refresh',s.locale==='en-US'?'Refresh':'刷新',()=>{if(owner.isCurrent()&&owner.canRefresh)owner.refresh()},!owner.canRefresh):this.iconButton('refresh','压缩后可重组提示词（当前主机未提供此能力）',()=>{},true);
     const remove=this.iconButton('trash','删除任务（当前主机未提供审查操作）',()=>{},true);
-    toolbar.append(collapse,copy,reassemble,remove,el('span','spacer'));
+    toolbar.append(collapse,copy,reassemble,remove,...(owner?.additional??[]),el('span','spacer'));
     const history=main?this.coordinatorHistory:this.taskHistory,observed=taskHeaderMetrics(s,history),compact=compactHeaderUsage(s,history);
-    const stat=button('','task-header-stat-button',()=>{if(this.statsDialog?.open)return;
+    const stat=button('','task-header-stat-button',()=>{if(owner||this.statsDialog?.open)return;
       const dialog=createApiStatisticsPanel({turns:history?.availability==='available'?history.turns:[],hasMore:history?.hasMore,onClose:()=>this.closeStatistics(true)});
       this.statsDialog=dialog;this.root.append(dialog);dialog.showModal();this.releaseStatsAnchor=anchorApiStatistics(dialog,this.root.querySelector('.conversation-pane'));stat.setAttribute('aria-expanded','true')});
     stat.title=compact.join('  ')+(observed.coverage?' · '+observed.coverage:'')+(compact[4]!=='TPM:—'?' · TPM = 已报告轮次输入及输出 Token / 关联实际历时（分钟）':'')+' · 金额未报告；账户余额不计入任务消费';stat.setAttribute('aria-label','查看 API 速率历史');stat.setAttribute('aria-expanded',String(!!this.statsDialog?.open));stat.setAttribute('aria-haspopup','dialog');stat.append(this.glyph('chart'),el('span','task-header-usage',compact.join('  ')));
-    toolbar.append(stat);head.append(toolbar,feedback);
+    stat.disabled=!!owner;toolbar.append(stat);head.append(toolbar,feedback);
     const title=el('div','task-title');const role=s.progress?.actualAgent?.role??s.role??s.progress?.assignedRole?.role;if(role){const g=this.glyph('agent-'+role);g.title=roleNames[role]+(!s.progress?.actualAgent?.role&&!s.role&&s.progress?.assignedRole?'（已分派）':'');title.append(g)}
     const display=taskDisplayTitle(s.taskTitle,s.progress?.permanentTitle);const titleText=el('span','task-title-text',display);if(display!==s.taskTitle){title.dataset.authored='原始任务：'+s.taskTitle;titleText.setAttribute('aria-description','原始任务：'+s.taskTitle)}title.append(titleText);const graphLabel=graphRevisionLabel(s.progress?.graphPin,s.progress?.actualAgent?.graphRevision,s.progress?.projectGeneration??'');if(graphLabel)title.append(el('span','task-graph-revision',graphLabel));head.append(title);
     const overview=recordedSummary??s.progress?.committedSummary?.overview??s.summary?.overview;if(this.headerExpanded&&overview){const chars=Array.from(overview),summary=el('div','summary-overview',chars.length>128?chars.slice(0,127).join('')+'…':overview);if(chars.length>128)summary.title=overview;head.append(summary);}
@@ -557,10 +651,10 @@ export class ResearchView {
     const pane=el('div','conversation-pane'),conversation=el('div','conversation');conversation.setAttribute('role','log');
     if(this.activeTab==='activity'){const entry=el('section','recorded-progress');const phase={reserved:'已保留',active:'已记录活动',closed:'已关闭',interrupted:'已中断'}[main.phase];entry.append(el('span','projection-label',phase));if(main.todos.length)entry.append(this.todoOverlay(presentation,true,main.todoCounts));conversation.append(entry)}
     if(this.activeTab==='work'){if(this.coordinatorHistory)this.mountRecordedHistory(pane,conversation,this.coordinatorHistory,false);else this.handoffRows(conversation)}
-    pane.prepend(conversation);if(this.overlay==='progress'&&main.todos.length)pane.append(this.todoOverlay(presentation,false,main.todoCounts));v.append(pane,this.composer(presentation));this.replaceView(v);this.renderedComposerScope=scope;if(selection){const input=v.querySelector('textarea');input?.focus({preventScroll:true});input?.setSelectionRange(...selection)}else this.restorePopupFocus(popupFocused);requestAnimationFrame(()=>{if(v.isConnected&&this.coordinator===c)conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0});
+    pane.prepend(conversation);if(this.overlay==='progress'&&main.todos.length)pane.append(this.todoOverlay(presentation,false,main.todoCounts));v.append(pane,this.mainComposer(presentation));this.replaceView(v);this.renderedComposerScope=scope;if(selection){const input=v.querySelector('textarea');input?.focus({preventScroll:true});input?.setSelectionRange(...selection)}else this.restorePopupFocus(popupFocused);requestAnimationFrame(()=>{if(v.isConnected&&this.coordinator===c)conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0});
   }
   private render(){
-    this.cardDetails?.close();if(this.coordinator){this.coordinatorRender(this.coordinator);return}
+    if(this.nativeChromeRender){this.nativeChromeRender();return}this.cardDetails?.close();if(this.coordinator){this.coordinatorRender(this.coordinator);return}
     const s=this.snapshot;if(!s)return;
     const scope='task/'+s.projectId+'/'+(s.progress?.projectGeneration??'')+'/'+s.taskId,oldInput=this.root.querySelector('textarea'),popupFocused=this.popupHadFocus(scope);const wasFocused=this.renderedComposerScope===scope&&oldInput!==null&&document.activeElement===oldInput;
     const selection=wasFocused?[oldInput.selectionStart,oldInput.selectionEnd,oldInput.selectionDirection] as const:undefined;const oldScroll=this.root.querySelector('.conversation');const bottom=!oldScroll||oldScroll.scrollHeight-oldScroll.scrollTop-oldScroll.clientHeight<64;
@@ -579,6 +673,6 @@ export class ResearchView {
     if(this.activeTab==='work'){const artifacts=this.artifacts(s);if(artifacts)conversation.append(artifacts);const permission=this.permissionCard(s);if(permission)conversation.append(permission)}
     if(this.activeTab==='work'){if(this.taskHistory)this.mountRecordedHistory(pane,conversation,this.taskHistory,true);else this.handoffRows(conversation)}pane.prepend(conversation);if(this.overlay==='progress'&&(s.todos.length||counts.total>0))pane.append(this.todoOverlay(s));view.append(pane);
     if(s.queue.length){const queue=el('div','queuepanel');for(const q of s.queue){const row=el('div','queue-row');row.append(el('small','',q.when==='next_turn'?'下一轮':'完成后'),el('span','queued-text',q.text),this.iconButton('close','移除排队',()=>this.intent({kind:'remove_queue',entryId:q.id})));queue.append(row)}view.append(queue)}
-    view.append(this.composer(s));if(this.documentPanel?.available){const workspace=el('div','research-with-artifact-panel');workspace.append(view,this.documentPanel.element);this.replaceView(workspace)}else this.replaceView(view);this.renderedComposerScope=scope;if(selection){const input=view.querySelector('textarea');input?.focus({preventScroll:true});input?.setSelectionRange(...selection)}else this.restorePopupFocus(popupFocused);requestAnimationFrame(()=>{if(view.isConnected&&this.snapshot===s)conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0})
+    view.append(this.mainComposer(s));if(this.documentPanel?.available){const workspace=el('div','research-with-artifact-panel');workspace.append(view,this.documentPanel.element);this.replaceView(workspace)}else this.replaceView(view);this.renderedComposerScope=scope;if(selection){const input=view.querySelector('textarea');input?.focus({preventScroll:true});input?.setSelectionRange(...selection)}else this.restorePopupFocus(popupFocused);requestAnimationFrame(()=>{if(view.isConnected&&this.snapshot===s)conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0})
   }
 }

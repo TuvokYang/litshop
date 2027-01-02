@@ -10,15 +10,15 @@ export class LibraryView {
  private state?:LibrarySnapshot;
  private request=0;
  private fieldMenu=false;
- constructor(private readonly root:HTMLElement,private readonly host:LibraryHost,private readonly iconBase=new URL('icons/',import.meta.url)){}
+ constructor(private readonly root:HTMLElement,private readonly host:LibraryHost,private readonly iconBase=new URL('icons/',import.meta.url),private readonly allowNativeReader=false){}
  applyHostMessage(raw:unknown):boolean{
-  const message=decodeLibraryHostMessage(raw);if(!message)return false;
+  const message=decodeLibraryHostMessage(raw,this.allowNativeReader);if(!message)return false;
   if(message.type==='library.clear'){this.state=undefined;this.fieldMenu=false;this.root.replaceChildren();return true}
   if(this.state&&message.snapshot.viewRevision<=this.state.viewRevision)return false;
   this.state=message.snapshot;this.fieldMenu=false;this.render();return true;
  }
  private intent(state:LibrarySnapshot,command:LibraryCommand){
-  if(this.state!==state)return;
+  if(this.state!==state||command.kind==='open_native_document'&&!this.allowNativeReader)return;
   this.host.send({version:1,type:'library.intent',expectedViewRevision:state.viewRevision,requestId:'library-'+(++this.request),command});
  }
  private glyph(name:string){const icon=el('img','library-glyph');icon.alt='';icon.setAttribute('aria-hidden','true');icon.src=new URL(name+'.svg',this.iconBase).href;return icon}
@@ -52,6 +52,21 @@ export class LibraryView {
   }
   return box.childElementCount?box:undefined;
  }
+ private nativeDocuments(s:LibrarySnapshot){
+  // The ordinary Browser/VS Code projections omit this capability. Keep
+  // their confirmed inspector unchanged; never invent an attachment row.
+  const r=s.nativeReader;if(!this.allowNativeReader||!r||s.mode!=='list_detail'||!s.canSelect)return undefined;
+  const l=labels[s.locale],list=el('div','library-reader-documents');
+  list.setAttribute('role','group');list.setAttribute('aria-label',l.attachments);
+  for(const document of r.choices){
+   const row=btn('','ghost library-reader-document');
+   row.onclick=event=>{if(event.isTrusted)this.intent(s,{kind:'open_native_document',itemId:r.itemId,expectedRevision:r.itemRevision,readerOwner:r.owner,readerViewRevision:r.viewRevision,target:document.handle});};
+   row.title=document.title;row.setAttribute('aria-label',(s.locale==='zh-CN'?'打开附件：':'Open attachment: ')+document.title);
+   row.append(this.glyph('attachment'),el('span','library-value',document.title));list.append(row);
+  }
+  if(r.truncated)list.append(el('span','library-reader-truncated',s.locale==='zh-CN'?'仅显示当前部分附件':'Showing part of the current attachment choices'));
+  return list;
+ }
  private inspector(s:LibrarySnapshot){
   const l=labels[s.locale],inspector=el('aside','inspector shared-library-inspector');
   const d=s.detail;if(!d)return inspector;
@@ -78,7 +93,7 @@ export class LibraryView {
    inspector.append(details);}
   if(d.researchResult){const section=el('section','library-verification library-result-summary');section.append(el('div','',s.locale==='zh-CN'?'封存成果（归档记录）':'Sealed result (at publication)'));
    const facts=el('dl');for(const row of researchResultRows(d.researchResult,s.locale)){facts.append(el('dt','',row.label),el('dd','library-value',row.value))}section.append(facts);inspector.append(section);}
-  const counts=this.counts(s,d);if(counts)inspector.append(counts);return inspector;
+  const counts=this.counts(s,d);if(counts)inspector.append(counts);const documents=this.nativeDocuments(s);if(documents)inspector.append(documents);return inspector;
  }
  private render(){
   const s=this.state;if(!s)return;

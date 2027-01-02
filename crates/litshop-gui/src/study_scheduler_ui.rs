@@ -13,6 +13,7 @@ mod study_runner;
 use study_runner::{StudyAttemptReview, StudyRunner};
 #[path="study_native_owner_ui.rs"] mod native_owner_ui;
 use native_owner_ui::NativeOwnerUi;
+pub(crate) use native_owner_ui::webview_actions;
 
 #[derive(Clone)]
 pub(super) enum ChecklistOperation { Add, Rename(StudyTodo), Status(StudyTodo,TodoStatus) }

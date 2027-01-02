@@ -14,7 +14,7 @@ const fullRoleName=(lang:Lang,role:AgentRole)=>lang==='zh-CN'&&role==='researche
 const operationNames:Record<Lang,Record<PolicyOperation,string>>={'zh-CN':{read:'读取',edit:'写入',delete:'删除',execute:'执行',external:'外部',network:'联网'},'en-US':{read:'Read',edit:'Write',delete:'Delete',execute:'Run',external:'External',network:'Network'}};
 const modeNames:Record<Lang,Record<PolicyMode,string>>={'zh-CN':{manual:'人工',scoped_auto:'范围内自动',reviewer:'审查器'},'en-US':{manual:'Manual',scoped_auto:'Scoped auto',reviewer:'Reviewer'}};
 function el<K extends keyof HTMLElementTagNameMap>(name:K,cls='',text?:string):HTMLElementTagNameMap[K]{const e=document.createElement(name);if(cls)e.className=cls;if(text!==undefined){e.textContent=text;if(/[A-Za-z0-9]/.test(text)&&/^[\x20-\x7e]+$/.test(text))e.classList.add('agent-settings-mono')}return e;}
-function btn(text:string,fn:()=>void,disabled=false):HTMLButtonElement{const b=el('button','agent-settings-button',text);b.type='button';b.disabled=disabled;b.addEventListener('click',fn);return b;}
+function btn(text:string,fn:(event:MouseEvent)=>void,disabled=false):HTMLButtonElement{const b=el('button','agent-settings-button',text);b.type='button';b.disabled=disabled;b.addEventListener('click',fn);return b;}
 const compact=(n:number)=>n>=1000000000?(n/1e9).toFixed(2)+'B':n>=1000000?(n/1e6).toFixed(2)+'M':n>=1000?(n/1e3).toFixed(2)+'k':String(n);
 function metric(label:string,value:string){const row=el('div','agent-setting-metric');row.append(el('span','',label),el('span','',value));return row}
 const overviewLabels={
@@ -140,7 +140,7 @@ function modelOverviewRows(o:AgentModelOverview,lang:Lang):HTMLElement[]{
   }
   return rows;
 }
-function checkbox(name:string,value:boolean,editable:boolean,onChange:()=>void){const input=el('input');input.type='checkbox';input.checked=value;input.disabled=!editable;input.setAttribute('aria-label',name);input.addEventListener('click',e=>{e.preventDefault();onChange()});return input}
+function checkbox(name:string,value:boolean,editable:boolean,onChange:(event:MouseEvent)=>void){const input=el('input');input.type='checkbox';input.checked=value;input.disabled=!editable;input.setAttribute('aria-label',name);input.addEventListener('click',e=>{e.preventDefault();onChange(e)});return input}
 function section(title:string,children:Node[]):HTMLDetailsElement {const d=el('details','agent-settings-section');d.append(el('summary','',title),...children);return d;}
 
 /** Mount independently beside an existing right-hand workspace panel.
@@ -157,10 +157,15 @@ export class AgentSettingsView {
   private search='';
   private busy=false;
   private releaseRowViewport?:()=>void;
-  constructor(private readonly root:HTMLElement,private readonly host?:AgentSettingsHost,private readonly ownerChannel=false){this.render()}
+  private disposed=false;
+  constructor(private readonly root:HTMLElement,private readonly host?:AgentSettingsHost,private readonly ownerChannel=false,private readonly trustedNativeGesture=false){this.render()}
   update(value:unknown):boolean {
-    const next=decodeAgentSettings(value,this.ownerChannel&&!!this.host);
-    if(!next){this.clear();return false;}
+    if(this.disposed)return false;
+    const next=decodeAgentSettings(value,this.ownerChannel);
+    // A real explicitly bound native read-only owner may render saved rows
+    // without exposing a command host. No host means absolutely no action
+    // capability, even if a malformed projection advertises one.
+    if(!next||!this.host&&Object.values(next.capabilities).some(Boolean)){this.clear();return false;}
     if(this.snapshot?.viewId===next.viewId&&next.revision<this.snapshot.revision)return false;
     // The owner transport issues fresh view IDs for new catalogs. Preserve only
     // local presentation state for still-present profile IDs; intent authority
@@ -171,16 +176,17 @@ export class AgentSettingsView {
     if(this.snapshot?.revision!==next.revision||this.snapshot?.viewId!==next.viewId)this.busy=false;
     this.snapshot=next;this.render();return true;
   }
-  clear(){this.snapshot=undefined;this.busy=false;this.expanded.clear();this.profileTabs.clear();this.search='';this.render()}
-  private request(command:SettingsCommand){
-    const s=this.snapshot;if(!s||!this.host||!this.ownerChannel||this.busy)return;
+  clear(){if(this.disposed)return;this.snapshot=undefined;this.busy=false;this.expanded.clear();this.profileTabs.clear();this.search='';this.render()}
+  dispose(){if(this.disposed)return;this.disposed=true;this.releaseRowViewport?.();this.releaseRowViewport=undefined;this.snapshot=undefined;this.root.replaceChildren()}
+  private request(command:SettingsCommand,event?:Event){
+    const s=this.snapshot;if(this.disposed||!s||!this.host||!this.ownerChannel||this.busy||this.trustedNativeGesture&&event?.isTrusted!==true)return;
     const intent:SettingsIntent={version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,scope:s.scope,requestId:crypto.randomUUID(),command};
     if(!matchSettingsIntent(s,intent,true))return;
     this.busy=true;this.render();this.host.send(intent);
   }
   /** The host can report failure/cancellation of a review without modifying
    * any preference locally. An accepted mutation must arrive via update. */
-  reviewEnded(){this.busy=false;this.render()}
+  reviewEnded(){if(this.disposed)return;this.busy=false;this.render()}
   private profile(p:AgentProfileRow,lang:Lang) {
     const t=labels[lang],s=this.snapshot!,cap=s.capabilities;
     const d=el('details','agent-profile-row');d.open=this.expanded.has(p.id);d.addEventListener('toggle',()=>{if(!d.isConnected)return;if(d.open)this.expanded.add(p.id);else this.expanded.delete(p.id)});
@@ -213,7 +219,7 @@ export class AgentSettingsView {
           rows.push(metric(t.enabled,p.enabled?'✓':'—'));
           if(p.connection){const c=p.connection;rows.push(metric(t.installKind,c.kind==='managed'?t.managed:t.custom),metric(t.timeout,c.timeoutSeconds+' s'),metric(t.cwd,c.workingDirectory==='temporary'?t.temporary:t.configured),metric(t.env,String(c.environmentRefCount)),metric(t.persistentAuth,c.persistentAuth?'✓':'—'));}
           const roles=el('div','agent-settings-role-grid');
-          for(const r of agentRoles){const name=fullRoleName(lang,r);const l=el('label','agent-settings-check',name);l.prepend(checkbox(name,p.roles.includes(r),cap.editRoles&&!this.busy,()=>this.request({kind:'set_role',profileId:p.id,profileRevision:p.revision,role:r,enabled:!p.roles.includes(r)})));roles.append(l)}
+          for(const r of agentRoles){const name=fullRoleName(lang,r);const l=el('label','agent-settings-check',name);l.prepend(checkbox(name,p.roles.includes(r),cap.editRoles&&!this.busy,event=>this.request({kind:'set_role',profileId:p.id,profileRevision:p.revision,role:r,enabled:!p.roles.includes(r)},event)));roles.append(l)}
           rows.push(el('div','agent-setting-label',t.roles),roles);break;
         }
         case 'capabilities':
@@ -245,8 +251,8 @@ export class AgentSettingsView {
     selectTab(this.profileTabs.get(p.id)??'connection');
     content.append(tabs,panel);
     const actions=el('div','agent-settings-actions');
-    if(cap.editProfile)actions.append(btn(t.edit,()=>this.request({kind:'edit_profile',profileId:p.id,profileRevision:p.revision}),this.busy));
-    if(cap.deleteProfile)actions.append(btn(t.delete,()=>this.request({kind:'delete_profile',profileId:p.id,profileRevision:p.revision}),this.busy));
+    if(cap.editProfile)actions.append(btn(t.edit,event=>this.request({kind:'edit_profile',profileId:p.id,profileRevision:p.revision},event),this.busy));
+    if(cap.deleteProfile)actions.append(btn(t.delete,event=>this.request({kind:'delete_profile',profileId:p.id,profileRevision:p.revision},event),this.busy));
     if(actions.childElementCount)content.append(actions);d.append(content);return d;
   }
   private policy(s:SettingsSnapshot,lang:Lang) {
@@ -255,11 +261,11 @@ export class AgentSettingsView {
     const table=el('table','agent-policy-table'),head=el('tr');for(const value of ['',t.inside,t.outside,t.mode])head.append(el('th','',value));table.append(head);
     for(const row of s.workspacePolicy){const tr=el('tr');tr.append(el('td','',operationNames[lang][row.operation]));for(const scope of ['inside','outside'] as const) {
       const enabled=row[scope],editable=scope==='inside'?row.insideEditable:row.outsideEditable,effective=scope==='inside'?row.effectiveInside:row.effectiveOutside,cell=el('td');
-      const check=checkbox(operationNames[lang][row.operation]+' · '+t[scope],enabled,editable&&s.capabilities.editWorkspacePolicy&&!this.busy,()=>this.request({kind:'set_workspace_policy',operation:row.operation,scope,enabled:!enabled}));
+      const check=checkbox(operationNames[lang][row.operation]+' · '+t[scope],enabled,editable&&s.capabilities.editWorkspacePolicy&&!this.busy,event=>this.request({kind:'set_workspace_policy',operation:row.operation,scope,enabled:!enabled},event));
       cell.append(check);if(effective!==undefined){const tag=el('span',effective?'effective-mark':'agent-settings-muted',effective?'●':'○');tag.title=t.effective;cell.append(tag)}tr.append(cell);
     }
     const mode=el('td');if(row.mode){const select=el('select','agent-policy-mode');const available=new Set(row.allowedModes??[]);available.add(row.mode);for(const value of available){const option=el('option','',modeNames[lang][value]);option.value=value;option.selected=value===row.mode;option.disabled=value==='reviewer'&&row.reviewerAvailable!==true;select.append(option)}
-      select.disabled=!s.capabilities.editWorkspacePolicy||!row.allowedModes?.length||this.busy;select.setAttribute('aria-label',operationNames[lang][row.operation]+' · '+t.mode);select.addEventListener('change',()=>{const value=select.value as PolicyMode;select.value=row.mode!;this.request({kind:'set_policy_mode',operation:row.operation,mode:value})});mode.append(select)}tr.append(mode);table.append(tr)}
+      select.disabled=!s.capabilities.editWorkspacePolicy||!row.allowedModes?.length||this.busy;select.setAttribute('aria-label',operationNames[lang][row.operation]+' · '+t.mode);select.addEventListener('change',event=>{const value=select.value as PolicyMode;select.value=row.mode!;this.request({kind:'set_policy_mode',operation:row.operation,mode:value},event)});mode.append(select)}tr.append(mode);table.append(tr)}
     body.append(table);return body;
   }
   private ownerRules(s:SettingsSnapshot,lang:Lang){
@@ -283,6 +289,18 @@ export class AgentSettingsView {
     }
     return body;
   }
+  private savedMcpPresets(s:SettingsSnapshot,lang:Lang){
+    const t=labels[lang],body=el('div','agent-resource-list');
+    // This section lists only actual saved outbound presets; it does not
+    // imply a running client, selected tool, grant, checkbox or connection.
+    if(!s.mcpPresets?.length){body.append(el('small','agent-settings-muted',s.mcpPresets===undefined?t.unavailable:t.unconfigured));return body;}
+    for(const preset of s.mcpPresets){
+      const row=el('div','agent-resource-row');
+      row.append(el('span','',preset.name),el('small','agent-settings-muted',lang==='zh-CN'?'已保存（外部）':'Saved (outbound)'));
+      body.append(row);
+    }
+    return body;
+  }
   private resources(s:SettingsSnapshot,lang:Lang,module:ResourceModule){
     const t=labels[lang],body=el('div','agent-resource-list');
     if(s.resources===undefined||!s.resources.some(r=>r.module===module)){body.append(el('small','agent-settings-muted',t.unavailable));return body;}
@@ -291,7 +309,7 @@ export class AgentSettingsView {
       const group=el('section','agent-resource-group');group.append(el('h4','',t[level]));
       const selected=s.resources.filter(r=>r.module===module&&r.level===level);
       if(!selected.length)group.append(el('small','agent-settings-muted',t.unavailable));
-      for(const row of selected){const line=el('div','agent-resource-row'),label=el('label','agent-settings-check',row.name);label.prepend(checkbox(row.name,row.selected,row.editable&&s.capabilities.editResource&&!this.busy,()=>this.request({kind:'set_resource',resourceId:row.id,resourceRevision:row.revision,level,enabled:!row.selected})));line.append(label);if(row.effective)line.append(el('small','effective-mark',t.available));if(row.applied===true)line.append(el('small','agent-settings-muted',t.applied));group.append(line)}body.append(group);
+      for(const row of selected){const line=el('div','agent-resource-row'),label=el('label','agent-settings-check',row.name);label.prepend(checkbox(row.name,row.selected,row.editable&&s.capabilities.editResource&&!this.busy,event=>this.request({kind:'set_resource',resourceId:row.id,resourceRevision:row.revision,level,enabled:!row.selected},event)));line.append(label);if(row.effective)line.append(el('small','effective-mark',t.available));if(row.applied===true)line.append(el('small','agent-settings-muted',t.applied));group.append(line)}body.append(group);
     }return body;
   }
   private pending(s:SettingsSnapshot,lang:Lang){
@@ -299,7 +317,7 @@ export class AgentSettingsView {
     const header=el('header','agent-review-heading');header.append(el('strong','',p.title),el('span','agent-role-tag',operationNames[lang][p.operation]+' · '+t[p.scope]));card.append(header);
     if(p.target)card.append(el('div','agent-review-target',p.target));
     if(p.description)card.append(el('div','agent-review-description',p.description));
-    const actions=el('div','agent-settings-actions');for(const option of p.options)actions.append(btn(option.label,()=>this.request({kind:'answer_permission',reviewId:p.id,reviewRevision:p.revision,optionId:option.id}),!s.capabilities.reviewPending||this.busy));card.append(actions);return card;
+    const actions=el('div','agent-settings-actions');for(const option of p.options)actions.append(btn(option.label,event=>this.request({kind:'answer_permission',reviewId:p.id,reviewRevision:p.revision,optionId:option.id},event),!s.capabilities.reviewPending||this.busy));card.append(actions);return card;
   }
   /** Closed profile headings should never appear as a clipped half-row.
    * Keep the scroll track and layout stable while suppressing only incomplete
@@ -380,7 +398,7 @@ export class AgentSettingsView {
         };input.addEventListener('input',()=>{filter();list.scrollTop=0;});list.append(empty);filter();
       }else list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
       if(s?.capabilities.addProfile){
-        const add=btn('',()=>this.request({kind:'add_profile'}),this.busy);
+        const add=btn('',event=>this.request({kind:'add_profile'},event),this.busy);
         add.classList.add('agent-settings-add');add.setAttribute('aria-label',t.add);add.title=t.add;
         const icon=el('img','agent-settings-icon');icon.src=new URL('icons/model-add.svg',import.meta.url).href;icon.alt='';icon.setAttribute('aria-hidden','true');add.append(icon);
         // A normal last model row. It scrolls with its profiles, with no
@@ -391,6 +409,7 @@ export class AgentSettingsView {
       if(s?.scope?.workspaceId)list.append(section(t.policy,[this.policy(s,lang)]));
     }else if(!s)list.append(el('p','agent-settings-muted agent-settings-empty',t.unavailable));
     else if(this.module==='rules'&&this.ownerChannel)list.append(this.ownerRules(s,lang));
+    else if(this.module==='mcp'&&s.mcpPresets!==undefined)list.append(this.savedMcpPresets(s,lang));
     else list.append(this.resources(s,lang,this.module));
     if(s){const card=this.pending(s,lang);if(card)list.append(card)}
     detail.append(list);

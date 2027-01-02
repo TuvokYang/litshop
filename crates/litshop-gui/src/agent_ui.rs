@@ -653,6 +653,7 @@ pub(super) struct AgentWindow{
     managed_root_form:Option<(String,Entity<InputState>)>,
     catalog:catalog_ui::CatalogUi,
     chat_filing:chat_filing::Filing,
+    native_webview_independent_approval:Option<webview_actions::IndependentApproval>,
     project_ui:study_project_ui::ProjectUi,
     scheduler_ui:study_scheduler_ui::SchedulerUi,
     registry:AgentRegistry,
@@ -745,7 +746,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
-            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
+            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),native_webview_independent_approval:None,project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
             config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,research_section_collapsed:false,chats_section_collapsed:false,sidebar_section_resize:Default::default(),error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
@@ -794,6 +795,7 @@ impl AgentWindow{
         }
     }
     fn clear_review(&mut self){
+        self.native_webview_independent_approval=None;
         // Keep a cancelled worker reserved until it exits. No new review can
         // start another potentially expensive hash traversal in this window.
         if let Some(job)=self.launch_review_job.as_mut(){job.invalidate();}
@@ -838,14 +840,22 @@ impl AgentWindow{
         self.conversations.insert(id.clone(),conversation);self.select_conversation(&id);Ok(())
     }
     fn new_independent_conversation(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.new_independent_conversation_guarded(window,cx,None).map(|_|())
+    }
+    /// Exact native sidebar creation uses the same initial local conversation
+    /// and original filing worker. The optional first-save guard is host-only,
+    /// never renderer data or a new workspace/permission selection.
+    fn new_independent_conversation_guarded(&mut self,window:&mut Window,cx:&mut Context<Self>,guard:Option<chat_filing::NativeInitialChatGuard>)->Result<String>{
+        anyhow::ensure!(guard.as_ref().is_none_or(|g|g()),"Native chat root changed");
         anyhow::ensure!(self.conversation_navigation_enabled(),i18n::text("study.busy"));
         // Reuse only the unowned, unsaved initial placeholder. Test and
         // imported read-only histories never acquire independent authority.
         if !self.conversations.get(&self.active).is_some_and(|c|!c.catalog_readonly&&!c.independent&&c.owner_project.is_none()&&c.local_history.is_none()&&c.profile_id.is_none()&&!c.busy&&c.messages.is_empty()){
             self.new_conversation_in(None,window,cx)?;
         }
+        if let Some(guard)=guard{self.chat_filing.bind_native_initial_guard(&self.active,guard)?;}
         self.conversations.get_mut(&self.active).context("Conversation missing")?.independent=true;
-        self.leave_project_view();self.clear_review();self.update_filing(cx);Ok(())
+        self.leave_project_view();self.clear_review();self.update_filing(cx);Ok(self.active.clone())
     }
     fn require_active_project(&self)->Result<()>{
         let c=self.conversations.get(&self.active).context("conversation missing")?;
@@ -866,16 +876,35 @@ impl AgentWindow{
             .set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show()==MessageDialogResult::Yes
     }
     fn toggle_settings_profile(&mut self,id:String,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.select_settings_profile(id,None,window,cx).map(|_|())
+    }
+    /// Trusted native settings-owner handoff: exact saved profile witness,
+    /// same existing editor and normal visible Save/Delete confirmation.
+    /// Never switch a dirty draft or silently select a changed profile.
+    fn open_settings_profile_exact(&mut self,id:String,revision:u64,expected:&litshop_rpc::native_agent_settings_view::NativeAgentSettingsSnapshot,window:&mut Window,cx:&mut Context<Self>)->Result<bool>{
+        if self.settings_dirty(cx)||self.global_extensions.dirty()||self.global_extensions.busy(){return Ok(false);}
+        self.select_settings_profile(id,Some((revision,expected)),window,cx)
+    }
+    fn select_settings_profile(&mut self,id:String,exact:Option<(u64,&litshop_rpc::native_agent_settings_view::NativeAgentSettingsSnapshot)>,window:&mut Window,cx:&mut Context<Self>)->Result<bool>{
         anyhow::ensure!(self.config_open,"profile editing requires settings");
         anyhow::ensure!(self.test_return.is_none()&&self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
-        if !self.confirm_discard_settings(cx){return Ok(())}
-        let collapse=self.profile_expanded&&self.form.edit.as_ref().is_some_and(|(current,_)|current==&id);
-        self.reload()?;self.clear_review();
+        if !self.confirm_discard_settings(cx){return Ok(false);}
+        let collapse=exact.is_none()&&self.profile_expanded&&self.form.edit.as_ref().is_some_and(|(current,_)|current==&id);
+        self.reload()?;
+        if let Some((revision,expected))=exact{
+            anyhow::ensure!(expected.matches_registry(&self.registry)&&expected.matches_selection(&id,revision,None),i18n::text("agent.settings.stale"));
+            // Same confirmed Models category/native form; the host has
+            // already required no dirty/saving extensions or pending review.
+            self.settings_category=SettingsCategory::Models;
+            self.global_extensions.clear();
+            self.profile_list_viewport.reset();
+        }
+        self.clear_review();
         anyhow::ensure!(self.registry.profiles.iter().any(|p|p.id==id),i18n::text("agent.settings.missing"));
         self.reset_profile_form(Some(&id),window,cx);
         self.profile_expanded=!collapse;
         self.settings_page=if self.settings_category==SettingsCategory::Rules{SettingsPage::Prompt}else{SettingsPage::Connection};
-        self.settings_notice=None;Ok(())
+        self.settings_notice=None;Ok(true)
     }
     fn select_settings_category(&mut self,page:SettingsCategory,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         if page==self.settings_category{return Ok(())}
@@ -1030,6 +1059,10 @@ impl AgentWindow{
                 (h.local_id.clone(),h.remote_id.clone(),h.binding.clone(),*resume))})
     }
     fn review_profile_inner(&mut self,id:&str,managed_root:Option<PathBuf>)->Result<()>{
+        self.review_profile_inner_exact(id,managed_root,None)
+    }
+    fn review_profile_inner_exact(&mut self,id:&str,managed_root:Option<PathBuf>,expected:Option<&AgentProfile>)->Result<()>{
+        self.native_webview_independent_approval=None;
         self.chat_filing.cancel_open();
         anyhow::ensure!(self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
         self.review=None;self.grant_review=None;self.reviewed_workspace_policy=None;self.independent_review=None;self.independent_prompt=None;self.independent_children=None;self.lifecycle_launch=None;
@@ -1037,6 +1070,7 @@ impl AgentWindow{
 
         self.reload()?;
         let profile=self.registry.profiles.iter().find(|p|p.id==id).context("profile unavailable")?.clone();
+        anyhow::ensure!(expected.is_none_or(|saved|saved==&profile&&profile.enabled),"Native profile choice changed; review again");
         if !self.test_review{anyhow::ensure!(profile.cwd.is_none(),i18n::text("agent.history.project-cwd"));}
         let binding=self.launch_review_binding(&profile)?;
         let preparation=if binding.mode!=ResearchMode::None {
@@ -1260,6 +1294,11 @@ impl AgentWindow{
         // draft field which could be stale when lifecycle fallback activates.
         let archive_project=self.conversations.get(&id).and_then(|c|c.owner_project.clone());
         let independent=self.conversations.get(&id).is_some_and(|c|c.independent);
+        // A canonical chooser may have reviewed a real returned prior
+        // worker, or no worker. Re-observe the exact original terminal
+        // epoch and durable chat just before the original explicit approval
+        // can join/replace it. Never reap or start at chooser admission.
+        if let Some(proof)=self.native_webview_independent_approval.take(){proof.verify(self)?;}
         let c=self.conversations.get_mut(&id).context("conversation missing")?;
         anyhow::ensure!(!c.busy&&!c.connected&&c.local_history.is_none(),"conversation already connected or local history only");
         if self.manager.status(&id).is_some(){self.manager.forget_closed(&id)?;}
@@ -2616,6 +2655,8 @@ mod agent_composer_palette;
 mod settings_view;
 #[path="owner_rules_ui.rs"]
 mod owner_rules_ui;
+#[path="native_agent_settings_bridge.rs"]
+pub(crate) mod native_agent_settings_bridge;
 #[path="agent_settings_extensions_ui.rs"]
 mod settings_extensions;
 #[path="agent_catalog_ui.rs"]
@@ -2632,6 +2673,7 @@ mod study_project_ui;
 mod study_agent_roles_ui;
 #[path="study_scheduler_ui.rs"]
 mod study_scheduler_ui;
+pub(crate) use study_scheduler_ui::webview_actions;
 #[path="agent_project_review.rs"]
 mod project_review;
 #[path="agent_tool_presentation.rs"]

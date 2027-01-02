@@ -111,6 +111,9 @@ impl AgentWindow{
     fn decide_lifecycle_question(&mut self,review:&QuestionReview,answer:Option<OwnerAnswer>)->Result<()>{
         anyhow::ensure!(self.lifecycle_question_current(&review.binding),"question scope changed");self.lifecycle_questions.decide(review,answer)
     }
+    pub(crate) fn webview_lifecycle_attention(&self)->bool{
+        self.lifecycle_questions.pending.iter().any(|p|self.lifecycle_question_current(&p.review.binding)&&current(p))
+    }
     pub(super) fn render_lifecycle_question(&self,cx:&mut Context<Self>)->Option<Div>{let p=self.lifecycle_questions.pending.iter().find(|p|self.lifecycle_question_current(&p.review.binding)&&current(p))?;let review=p.review.clone();let live=p.live.clone();let deny=review.clone();Some(div().flex().items_center().gap_2().px_3().py_2().border_b_1().border_color(rgb(ds::LINE))
         .child(div().flex_1().min_w_0().text_sm().truncate().child(literal(&review.request.question)))
         .child(button("lifecycle-open",i18n::action("lifecycle.question")).on_click(cx.listener(move|this,_,window,cx|{let result=(||{anyhow::ensure!(this.lifecycle_question_current(&review.binding)&&live.load(Ordering::Acquire)&&Instant::now()<review.deadline,"question scope changed");owned_dialog::open(window,cx,DialogSpec::new(i18n::text("lifecycle.question"),620.,480.).min_size(420.,320.),{let review=review.clone();let live=live.clone();move|owner,window,cx|QuestionDialog::new(owner,review,live,None,window,cx)}).map(|_|())})();this.report(result,cx);})))

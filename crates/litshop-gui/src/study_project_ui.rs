@@ -4,7 +4,8 @@
 //! session access to the study, the literature library, or the workspace.
 use super::*;
 use gpui_component::Disableable;
-use std::path::Path;
+use std::{path::Path,rc::Rc};
+use super::webview_actions::NativeWebviewOwnerSelection;
 use litshop_research::study_scheduler::{StudyDashboard, read_study_dashboard};
 use litshop_plugins::turn_telemetry::{TurnStatistics,TurnTelemetryRecord,TurnTelemetryStore};
 use litshop_plugins::turn_transcript::{TranscriptRecord,TurnTranscriptStore};
@@ -123,6 +124,38 @@ impl TreeTaskTarget{
         data.is_some_and(|d|d.schedule.tasks.iter().any(|task|task.id==self.task_id))
     }
 }
+/// UI-thread only. Never pass the physical route predicate to the read worker.
+struct NativeProjectSelection{
+    root:PathBuf, target:NativeWebviewOwnerSelection, current:Rc<dyn Fn()->bool>,
+}
+impl NativeProjectSelection{
+    fn matches(&self,p:&OpenProject)->bool{
+        (self.current)()&&p.root==self.root&&project_target_matches(&self.target,&p.snapshot,p.dashboard.as_ref())
+    }
+}
+fn project_target_matches(target:&NativeWebviewOwnerSelection,snapshot:&StudySnapshot,dashboard:Option<&StudyDashboard>)->bool{
+    use NativeWebviewOwnerSelection as S;
+    match target{
+        S::Coordinator{project_id,generation,conversation_id,main_revision,..}=>snapshot.id==*project_id&&snapshot.generation==*generation&&conversation_id.is_some()==main_revision.is_some(),
+        S::Task{project_id,generation,task_id,task_revision,..}=>snapshot.id==*project_id&&snapshot.generation==*generation&&dashboard.is_some_and(|d|d.schedule.tasks.iter().any(|t|t.id==*task_id&&t.revision==*task_revision)),
+        S::Independent{..}=>false,
+    }
+}
+fn checked_webview_project(root:&Path,library:&Path,target:&NativeWebviewOwnerSelection)->Result<OpenProject>{
+    let store=StudyProject::open(root,library)?;
+    let project=opened_without_stats(&store)?;
+    let expected_root=match target{NativeWebviewOwnerSelection::Coordinator{root,..}|NativeWebviewOwnerSelection::Task{root,..}=>root,NativeWebviewOwnerSelection::Independent{..}=>anyhow::bail!(i18n::text("study.stale"))};
+    anyhow::ensure!(project.root==root&&expected_root==root&&project_target_matches(target,&project.snapshot,project.dashboard.as_ref()),i18n::text("study.stale"));
+    if let NativeWebviewOwnerSelection::Coordinator{conversation_id,main_revision,..}=target{
+        let actual=match std::fs::symlink_metadata(root.join("schedule")){
+            Ok(_)=>litshop_research::study_scheduler::read_main_coordinator(&store,&project.snapshot)?.main.map(|m|(m.conversation_id,m.revision)),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,
+            Err(e)=>return Err(e.into()),
+        };
+        anyhow::ensure!(actual.as_ref().map(|(id,_)|id)==conversation_id.as_ref()&&actual.as_ref().map(|(_,r)|*r)==*main_revision,i18n::text("study.stale"));
+    }
+    Ok(project)
+}
 #[derive(Default)]
 pub(super) struct ProjectUi {
     archive_owner: Option<gpui::WeakEntity<crate::Workbench>>,
@@ -147,6 +180,7 @@ pub(super) struct ProjectUi {
     selected_tree_task: Option<String>,
     open_task_requested:Option<TreeTaskTarget>,
     open_coordinator_requested:Option<(PathBuf,String,u64)>,
+    native_webview_pending:Option<NativeProjectSelection>,
     todo_collapsed: bool,
     work_current:WorkCache,
     work_graph:WorkCache,
@@ -199,8 +233,8 @@ impl ProjectUi {
         if self.graph_project.as_ref().is_some_and(|root|root!=&current.root){return None;}
         Some(current)
     }
-    pub(super) fn clear_local_task_selection(&mut self){self.selected_tree_task=None;self.open_task_requested=None;self.open_coordinator_requested=None;}
-    pub(super) fn confirm_local_task_selection(&mut self,task:&str){self.selected_tree_task=Some(task.to_owned());self.open_task_requested=None;self.open_coordinator_requested=None;}
+    pub(super) fn clear_local_task_selection(&mut self){self.native_webview_pending=None;self.selected_tree_task=None;self.open_task_requested=None;self.open_coordinator_requested=None;}
+    pub(super) fn confirm_local_task_selection(&mut self,task:&str){self.native_webview_pending=None;self.selected_tree_task=Some(task.to_owned());self.open_task_requested=None;self.open_coordinator_requested=None;}
     pub(super) fn current_effective_work(&self,library:&Path,binding:&project_review::ProjectBinding,lookup:&WorkLookup)->Option<&litshop_research::effective_work::EffectiveWorkSummary>{
         let p=self.current.as_ref()?;
         if self.busy()||!self.open||self.form.is_some()||p.root!=binding.root||p.snapshot.id!=binding.id||p.snapshot.generation!=binding.generation{return None}
@@ -325,6 +359,7 @@ impl ProjectUi {
         work: impl FnOnce() -> Result<ProjectReply> + Send + 'static,
     ) -> Result<()> {
         anyhow::ensure!(!self.busy(), i18n::text("study.busy"));
+        if self.native_webview_pending.take().is_some(){self.open_task_requested=None;self.open_coordinator_requested=None;}
         self.reference_sync.invalidate();
         self.generation = self
             .generation
@@ -363,6 +398,24 @@ impl ProjectUi {
         let pending = self.pending.take().expect("pending worker");
         if pending.generation != self.generation {
             return true;
+        }
+        // A stale physical owner may not install the completed background
+        // selection. The old native view stays intact; ordinary reads/writes
+        // retain their existing behavior.
+        if let Some(ticket)=self.native_webview_pending.as_ref(){
+            if !matches!(&result,Ok(ProjectReply::Selected(p)) if ticket.matches(p)){
+                self.native_webview_pending=None;
+                self.error=Some(i18n::text("study.stale").to_owned());return true;
+            }
+            let root=ticket.root.clone();
+            self.open=true;self.graph_project=None;self.group_references_open=false;
+            self.selected_tree_task=None;self.open_task_requested=None;self.open_coordinator_requested=None;
+            self.expanded_projects.insert(root.clone());
+            match &ticket.target{
+                NativeWebviewOwnerSelection::Coordinator{project_id,generation,..}=>self.open_coordinator_requested=Some((root,project_id.clone(),*generation)),
+                NativeWebviewOwnerSelection::Task{project_id,task_id,..}=>self.open_task_requested=Some(TreeTaskTarget{root,project_id:project_id.clone(),task_id:task_id.clone(),from_graph:false}),
+                NativeWebviewOwnerSelection::Independent{..}=>unreachable!("research selection only"),
+            }
         }
         match result {
             Ok(ProjectReply::List {
@@ -818,6 +871,7 @@ impl AgentWindow {
     pub(super) fn leave_project_view(&mut self) {
         self.chat_filing.cancel_open();
         self.project_ui.open = false;
+        self.project_ui.native_webview_pending=None;
         self.project_ui.graph_project=None;
         self.project_ui.selected_tree_task=None;
         self.project_ui.open_task_requested=None;self.project_ui.open_coordinator_requested=None;
@@ -1019,6 +1073,7 @@ impl AgentWindow {
     /// a task, or overrides the existing project-switch revocation policy.
     fn select_tree_target(&mut self,target:TreeTaskTarget)->Result<()>{
         if !self.conversation_navigation_enabled(){return Ok(());}
+        self.project_ui.native_webview_pending=None;
         self.chat_filing.cancel_open();
         anyhow::ensure!(target.graph_matches(self.current_group_board().map(|p|p.root.as_path())),i18n::text("study.stale"));
         let (index,row)=self.project_ui.rows.iter().enumerate().find(|(_,row)|target.matches_project(&row.root,&row.id)).context(i18n::text("study.not-found"))?;
@@ -1309,8 +1364,55 @@ impl AgentWindow {
                 div().text_xs().text_color(rgb(ds::DANGER)).child(approval_visible(error))
             }))
     }
+    /// Read-only first-use readiness. Actual exact project/navigation work
+    /// remains in native_webview_select_agent_target and its checked worker.
+    pub(crate) fn native_webview_target_primed(&self,target:&NativeWebviewOwnerSelection)->bool{
+        if !self.embedded||self.config_open||!self.conversation_navigation_enabled(){return false}
+        let (root,id,generation)=match target{
+            NativeWebviewOwnerSelection::Coordinator{root,project_id,generation,..}|NativeWebviewOwnerSelection::Task{root,project_id,generation,..}=>(root,project_id,*generation),
+            NativeWebviewOwnerSelection::Independent{..}=>return true,
+        };
+        if !self.project_ui.loaded||self.project_ui.busy(){return false}
+        let mut rows=self.project_ui.rows.iter().filter(|row|&row.id==id);
+        rows.next().is_some_and(|row|row.root==*root&&row.generation==generation)&&rows.next().is_none()
+    }
+    /// Reuse the native project selection worker and existing Coordinator/task
+    /// navigation. Resolve roots from the actual current catalog, never from
+    /// model/WebView-supplied path strings; no additional session/grant.
+    pub(crate) fn native_webview_select_agent_target(&mut self,target:&NativeWebviewOwnerSelection,current:Rc<dyn Fn()->bool>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.embedded&&self.conversation_navigation_enabled()&&!self.config_open&&current(),i18n::text("study.busy"));
+        let (expected_root,id,generation)=match target{
+            NativeWebviewOwnerSelection::Coordinator{root,project_id,generation,..}|NativeWebviewOwnerSelection::Task{root,project_id,generation,..}=>(root,project_id,*generation),
+            NativeWebviewOwnerSelection::Independent{catalog,chat_id,catalog_revision}=>return self.open_independent_chat_exact(catalog,chat_id,*catalog_revision,current,window,cx),
+        };
+        let mut rows=self.project_ui.rows.iter().filter(|r|&r.id==id);
+        let row=rows.next().context(i18n::text("study.not-found"))?;
+        anyhow::ensure!(rows.next().is_none()&&row.root==*expected_root&&row.generation==generation,i18n::text("study.stale"));
+        let root=row.root.clone();let library=self.library_root.clone();let worker_root=root.clone();let worker_target=target.clone();
+        self.chat_filing.cancel_open();
+        self.project_ui.launch(false,move||{
+            Ok(ProjectReply::Selected(checked_webview_project(&worker_root,&library,&worker_target)?))
+        })?;
+        self.project_ui.native_webview_pending=Some(NativeProjectSelection{root,target:target.clone(),current});
+        cx.notify();Ok(())
+    }
+    /// Non-rendered native owner bridge may finish only the exact navigation
+    /// ticket it originated, never a different pending native sidebar click.
+    pub(crate) fn drive_exact_webview_project_selection(&mut self,target:&NativeWebviewOwnerSelection,window:&mut Window,cx:&mut Context<Self>){
+        if self.project_ui.native_webview_pending.as_ref().is_some_and(|p|&p.target==target&&(p.current)()){
+            self.open_selected_task_if_requested(window,cx);
+        }
+    }
     pub(super) fn open_selected_task_if_requested(&mut self,window:&mut Window,cx:&mut Context<Self>){
         if self.project_ui.busy()||!self.conversation_navigation_enabled(){return;}
+        let native=self.project_ui.native_webview_pending.take();
+        if let Some(ticket)=native.as_ref(){
+            // Re-read current metadata at the actual native selection boundary,
+            // not merely the prior async snapshot. Never retarget revision.
+            let valid=self.project_ui.current.as_ref().is_some_and(|p|ticket.matches(p))
+                &&checked_webview_project(&ticket.root,&self.library_root,&ticket.target).is_ok()&&(ticket.current)();
+            if !valid{self.project_ui.open_task_requested=None;self.project_ui.open_coordinator_requested=None;self.project_ui.report(Err(anyhow!(i18n::text("study.stale"))));return}
+        }
         if let Some((root,id,generation))=self.project_ui.open_coordinator_requested.take(){
             if let Some(project)=self.project_ui.current.as_ref().filter(|p|p.root==root&&p.snapshot.id==id&&p.snapshot.generation==generation){
                 let name=project.snapshot.name.clone();self.select_native_coordinator(root,name,generation,window,cx);
@@ -1326,6 +1428,11 @@ impl AgentWindow {
         self.project_ui.selected_tree_task=Some(target.task_id.clone());
         self.project_ui.graph_project=None;
         self.open_scheduler_board(root.clone(),name,generation,window,cx);
+        if let Some(ticket)=native.as_ref(){
+            let valid=(ticket.current)()&&self.project_ui.current.as_ref().is_some_and(|p|
+                project_target_matches(&ticket.target,&p.snapshot,self.scheduler_ui.dashboard_for(&root).as_ref()));
+            if !valid{self.project_ui.selected_tree_task=None;self.project_ui.report(Err(anyhow!(i18n::text("study.stale"))));return}
+        }
         self.scheduler_ui.select_tree_task(&root,&target.task_id);
     }
 
@@ -2215,6 +2322,34 @@ mod tests {
         data.schedule.tasks.clear();assert!(!target.exists_in(Some(&data)));
         let tree=TreeTaskTarget{from_graph:false,..target};
         assert!(tree.graph_matches(None));assert!(tree.graph_matches(Some(other)));
+    }
+    #[test]
+    fn native_webview_selection_rechecks_actual_project_task_and_retired_route()->Result<()>{
+        use litshop_research::study_scheduler::{StudyStore,TaskSpec};
+        let temp=tempfile::tempdir()?;
+        let library=temp.path().join("library");let _lib=litshop_core::Library::open(&library)?;
+        let store=StudyProject::create(&temp.path().join("projects"),&library,"Native selection","")?;
+        let snap=store.snapshot()?;let root=store.root().to_path_buf();
+        let main=NativeWebviewOwnerSelection::Coordinator{root:root.clone(),project_id:snap.id.clone(),generation:snap.generation,conversation_id:None,main_revision:None};
+        assert!(checked_webview_project(&root,&library,&main).is_ok());
+        assert!(!root.join("schedule").exists(),"read selection must not initialize scheduler");
+        let control=root.join("schedule");std::fs::create_dir(&control)?;
+        let mut scheduler=StudyStore::create(&control,"Selected project","")?;
+        let spec=|prompt:&str|TaskSpec{title:"Task".into(),prompt:prompt.into(),dependencies:vec![],parent_id:None,prompt_config:None};
+        let task=scheduler.add_task(spec("Initial"))?;
+        let revision=scheduler.snapshot()?.tasks[0].revision;
+        let target=NativeWebviewOwnerSelection::Task{root:root.clone(),project_id:snap.id.clone(),generation:snap.generation,task_id:task.clone(),task_revision:revision};
+        let opened=checked_webview_project(&root,&library,&target)?;
+        let alive=Rc::new(std::cell::Cell::new(true));let flag=alive.clone();
+        let ticket=NativeProjectSelection{root:root.clone(),target:target.clone(),current:Rc::new(move||flag.get())};
+        assert!(ticket.matches(&opened));alive.set(false);assert!(!ticket.matches(&opened));
+        scheduler.edit_task(&task,revision,spec("Changed"))?;
+        assert!(checked_webview_project(&root,&library,&target).is_err());
+        let other=StudyProject::create(&temp.path().join("projects"),&library,"Other","")?;
+        assert!(checked_webview_project(other.root(),&library,&main).is_err());
+        store.update_metadata(snap.generation,"Changed generation","")?;
+        assert!(checked_webview_project(&root,&library,&main).is_err());
+        Ok(())
     }
     #[test]
     fn sidebar_parent_requires_exact_uuid_and_root_not_mutable_name_or_generation(){

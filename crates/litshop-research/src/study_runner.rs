@@ -1548,6 +1548,11 @@ impl StudyRunner {
     pub fn dashboard(&self) -> Result<crate::study_scheduler::StudyDashboard> {
         self.state().store.dashboard()
     }
+    /// Same verified in-memory scheduler head as the actual Coordinator and
+    /// both delegation formats, without a second writer or provider lookup.
+    pub fn board_snapshot(&self,project:&StudyProject,expected:&crate::study_project::StudySnapshot)->Result<crate::study_scheduler::StudyBoardSnapshot>{
+        self.state().store.board_snapshot(project,expected)
+    }
     /// Existing task-worker tick seam. The host may supply only a reviewed,
     /// independently isolated one-shot summary provider; stock ACP has no
     /// verified zero-tool isolation and remains unavailable (port None).
@@ -4510,6 +4515,24 @@ for line in sys.stdin:
         assert_eq!(before.tasks.len(),3);
         assert!(before.tasks.iter().all(|t|t.status==TaskStatus::Pending));
         assert_eq!(runner.active_count(),0);
+        // Actual controlled Coordinator ACP turn committed these children,
+        // independent of any graph/ordinary parent heuristic or new grant.
+        let board=runner.board_snapshot(&project,&p)?;
+        assert_eq!(board.dashboard.schedule,before);
+        assert_eq!(crate::study_scheduler::read_study_board(&project,&p)?,Some(board.clone()));
+        let main=board.coordinator.as_ref().context("Actual Coordinator board absent")?;
+        let progress=runner.native_coordinator_progress()?.context("Actual Coordinator progress absent")?;
+        let actor=progress.actor.as_ref().context("Actual Coordinator actor absent")?;
+        assert_eq!(main.conversation_id,actor.conversation_id);
+        assert_eq!(main.recorded_session_epoch.as_deref(),Some(actor.session_epoch.as_str()));
+        assert_eq!(board.delegations.len(),2);
+        for edge in &board.delegations{
+            let d=progress.delegations.get(&edge.child_task_id).context("Actual delegation absent")?;
+            assert_ne!(edge.child_task_id,other);
+            assert_eq!(edge.event_sequence,d.sequence);
+            assert_eq!(edge.origin,crate::study_scheduler::BoardDelegationOrigin::Coordinator{
+                conversation_id:actor.conversation_id.clone(),session_epoch:actor.session_epoch.clone(),project_generation:p.generation});
+        }
         let denied=runner.prepare_native_delegated_runs(&project,roles.clone(),2)?;
         assert!(runner.approve_native_delegated_runs(denied,false,None).is_err());
         runner.poll()?;assert_eq!(runner.snapshot()?,before);

@@ -115,3 +115,54 @@ test('actual ResearchView mounts the entire disabled composer and only authorize
    shell=cls(root,'composer-shell')[0];assert.deepEqual(buttons(shell).filter(n=>!n.disabled).map(n=>n.className),["iconbtn composer-capability-button","meta-control ring-button"]);buttons(shell).forEach(n=>n.click());assert.equal(intents.length,count);
  }finally{globalThis.document=oldDocument;globalThis.requestAnimationFrame=oldFrame}
 });
+
+test('native owner uses the canonical header and composer without acquiring ordinary command rights',async()=>{
+ const {ResearchView}=await import('../dist/research-view.js');
+ const {decodeNativeResearchView}=await import('../dist/native-research-contract.js');
+ const oldDocument=globalThis.document,oldFrame=globalThis.requestAnimationFrame;
+ globalThis.document={activeElement:null,defaultView:{navigator:{}},createElement:t=>{const node=new DomNode(t);node.ownerDocument=globalThis.document;return node}};
+ globalThis.requestAnimationFrame=f=>{f();return 0};
+ try{
+   const ordinaryRoot=new DomNode('main'),ownerRoot=new DomNode('main'),ordinaryIntents=[],ownerIntents=[];
+   const canonical=new ResearchView(ordinaryRoot,{send:m=>ordinaryIntents.push(m)});
+   const owner=new ResearchView(ownerRoot,{send:()=>assert.fail('owner acquired ordinary command route')});
+   const ordinary={projectId:'00000000-0000-4000-8000-000000000001',taskId:'00000000-0000-4000-8000-000000000002',revision:1,taskTitle:'研究任务',role:'verifier',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'task',projectTitle:'Research',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false}};
+   assert.ok(canonical.applyHostMessage({version:1,type:'research.snapshot',snapshot:ordinary}));
+   const raw={version:1,type:'nativeResearch.snapshot',revision:1,locale:'zh-CN',kind:'manual',role:'verifier',title:'研究任务',state:{phase:'ready',canStart:false,canSend:true,canStop:false,canClose:true,canReclaim:false,archiveFailed:false,workerReaped:false},messages:[],hasMore:false,busy:false};
+   let current=decodeNativeResearchView(raw),draft='';
+   assert.ok(current);
+   const render=()=>{const exact=current;const hdr=owner.renderNativeOwnerHeader(exact,{refresh:()=>ownerIntents.push([exact.revision,'refresh']),canRefresh:true,additional:[],isCurrent:()=>exact===current},render);const composer=owner.renderNativeOwnerComposer({view:exact,draft,isCurrent:()=>current===exact,onDraft:x=>{if(current===exact)draft=x},onIntent:(op,text)=>{assert.equal(current,exact);ownerIntents.push([exact.revision,op,text])},rerender:render,statusHint:'Ctrl+Enter 发送'});ownerRoot.replaceChildren(hdr.head,composer)};
+   render();
+   const shape=(n)=>[n.tagName,n.className,n.children.map(shape)];
+   let c=cls(ownerRoot,'composer-shell')[0],h=cls(ownerRoot,'task-head')[0];
+   assert.deepEqual(shape(c),shape(cls(ordinaryRoot,'composer-shell')[0]));
+   assert.deepEqual(shape(h),shape(cls(ordinaryRoot,'task-head')[0]));
+   assert.equal(cls(c,'context-unknown').length,1);
+   assert.deepEqual(cls(c,'quota-control').map(n=>n.children[0].textContent),['—%','—']);
+   assert.equal(label(c,'模型').disabled,true);
+   label(c,'能力').click();c=cls(ownerRoot,'composer-shell')[0];
+   assert.deepEqual(cls(c,'composer-capability-tab').map(x=>x.textContent),['MCP','Subagent','Skills','Workflow']);
+   assert.equal(cls(c,'composer-capability-unavailable')[0].textContent,'当前会话能力列表暂不可用');
+   label(c,'能力').click();c=cls(ownerRoot,'composer-shell')[0];cls(c,'ring-button')[0].click();c=cls(ownerRoot,'composer-shell')[0];
+   assert.deepEqual(cls(c,'context-breakdown')[0].children.filter(n=>n.tagName==='dd').map(n=>n.textContent),['—','—','—','—']);
+   assert.equal(ownerIntents.length,0);cls(c,'ring-button')[0].click();c=cls(ownerRoot,'composer-shell')[0];
+   let input=c.querySelector('textarea');input.value='核对原文';input.oninput();
+   let send=label(c,'发送');send.click();send.click();
+   assert.deepEqual(ownerIntents,[[1,'send','核对原文']]);
+   cls(c,'ring-button')[0].click();c=cls(ownerRoot,'composer-shell')[0];assert.equal(label(c,'发送').disabled,true);cls(c,'ring-button')[0].click();c=cls(ownerRoot,'composer-shell')[0];
+   const staleRefresh=label(h,'刷新'),staleSend=send;
+   current=decodeNativeResearchView({...raw,revision:2,state:{...raw.state,phase:'running',canSend:false,canStop:true}});render();
+   staleRefresh.click();staleSend.onclick();
+   assert.equal(ownerIntents.length,1);
+   c=cls(ownerRoot,'composer-shell')[0];label(c,'暂停').click();
+   assert.deepEqual(ownerIntents.at(-1),[2,'stop',undefined]);
+   current=decodeNativeResearchView({...raw,revision:3,state:{...raw.state,phase:'closed',canSend:false,canClose:false,workerReaped:true},canReplaceTask:true});render();
+   c=cls(ownerRoot,'composer-shell')[0];input=c.querySelector('textarea');input.value='/newtask extra';input.oninput();
+   assert.equal(input.getAttribute('aria-invalid'),'true');assert.equal(label(c,'发送').disabled,true);
+   input.value='/newtask';input.oninput();label(c,'新任务').click();
+   assert.deepEqual(ownerIntents.at(-1),[3,'newtask',undefined]);
+   current=decodeNativeResearchView({...raw,revision:4,state:{...raw.state,phase:'failed',canStart:true,canSend:false,canClose:false,workerReaped:true}});render();
+   c=cls(ownerRoot,'composer-shell')[0];label(c,'Agent').click();c=cls(ownerRoot,'composer-shell')[0];label(c,'连接 Agent').click();assert.deepEqual(ownerIntents.at(-1),[4,'start',undefined]);
+   assert.equal(ordinaryIntents.length,0);
+ }finally{globalThis.document=oldDocument;globalThis.requestAnimationFrame=oldFrame}
+});

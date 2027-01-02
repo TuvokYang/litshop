@@ -8,7 +8,7 @@ export interface NativeReadCapabilities extends BrowserCapabilities{
 }
 export interface NativeProjectPage extends ProjectPage{readonly nextToken?:string}
 export type NativeTaskReadFence=()=>((offerId:string|undefined)=>void)|undefined;
-const getRoutes=new Set(['capabilities','library','library/results','research','chats']);
+const getRoutes=new Set(['capabilities','library','library/results','research','chats','agent/settings']);
 const postRoutes=new Set(['library/page','library/results/page','library/select','research/page','research/select','research/task','research/task-details','research/evidence','research/events','research/coordinator','research/coordinator-history','research/task-history','research/handoffs','research/handoff-detail','chats/page','chats/read','clear']);
 const record=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const exact=(v:Record<string,unknown>,need:string[],optional:string[]=[])=>need.every(k=>Object.hasOwn(v,k))&&Object.keys(v).every(k=>need.includes(k)||optional.includes(k));
@@ -96,16 +96,16 @@ export class NativeReadHost extends BrowserReadHost{
  private caps?:NativeReadCapabilities;
  private projectSerial=0;
  private projectPage?:NativeProjectPage;
- private libraryPage?:{root:'library'|'results';page:NativeLibraryPage};
+ private heldLibraryPage?:{root:'library'|'results';page:NativeLibraryPage};
  private librarySerial=0;
  private viewRevision=0;
  private capabilityTail:Promise<void>=Promise.resolve();
  private capabilitySerial=0;
  constructor(nativeFetch:typeof fetch,private readonly readerStore:NativeReaderStore){
-  const pipe=new NativeReadPipe(nativeFetch,readerStore);super(pipe.fetch);
+  const pipe=new NativeReadPipe(nativeFetch,readerStore);super(pipe.fetch,'native-read');
   this.pipe=pipe;this.libraryReads=new PrivateNativeLibraryReads(pipe.fetch);
  }
- bindNativeTaskReadFence(fence:NativeTaskReadFence):()=>void{return this.pipe.bind(fence);}
+ override bindNativeTaskReadFence(fence:NativeTaskReadFence):()=>void{return this.pipe.bind(fence);}
  nativeCapabilities():NativeReadCapabilities|undefined{return this.caps;}
  override async capabilities(signal?:AbortSignal):Promise<NativeReadCapabilities>{
   this.caps=undefined;const serial=++this.capabilitySerial;
@@ -121,7 +121,7 @@ export class NativeReadHost extends BrowserReadHost{
    // Reuse the exact one actual capability response rather than making a
    // second custom-protocol call or synthesizing HTTP-only permissions.
    this.libraryReads.acceptCapabilities(raw);
-   return this.caps={...common,...flags};
+   return this.caps={...common,...flags,...(this.canReadAgentSettings()?{agentSettingsRead:true as const}:{agentSettingsRead:undefined})};
   }finally{finish();}
  }
  override async library(signal:AbortSignal=fallbackSignal(),token?:string,query?:string):Promise<LibraryPage>{
@@ -129,6 +129,7 @@ export class NativeReadHost extends BrowserReadHost{
   const page=await this.readLibrary('library',token,signal);
   return {items:page.items,hasMore:page.hasMore,...(page.nextToken?{nextToken:page.nextToken}:{})};
  }
+ override async libraryPage(token:string,signal?:AbortSignal):Promise<LibraryPage>{return this.library(signal,token);}
  override async sealedResults(token?:string,signal:AbortSignal=fallbackSignal()):Promise<SealedResultLibraryPage>{
   demand(this.caps?.sealedResearchResultList===true);
   const page=await this.readLibrary('results',token,signal);
@@ -136,14 +137,14 @@ export class NativeReadHost extends BrowserReadHost{
   return {items:page.items,hasMore:page.hasMore,examined:page.examined,unverified:page.unverified,...(page.nextToken?{nextToken:page.nextToken}:{})};
  }
  private async readLibrary(root:'library'|'results',token:string|undefined,signal:AbortSignal):Promise<NativeLibraryPage>{
-  demand(token===undefined||this.libraryPage?.root===root&&this.libraryPage.page.nextToken===token);
-  const mine=++this.librarySerial;this.libraryPage=undefined;this.readerStore.invalidateBeforeRead();
+  demand(token===undefined||this.heldLibraryPage?.root===root&&this.heldLibraryPage.page.nextToken===token);
+  const mine=++this.librarySerial;this.heldLibraryPage=undefined;this.readerStore.invalidateBeforeRead();
   const page=await this.libraryReads.page(root,token,signal);
-  demand(mine===this.librarySerial&&!signal.aborted);this.libraryPage={root,page};return page;
+  demand(mine===this.librarySerial&&!signal.aborted);this.heldLibraryPage={root,page};return page;
  }
  override async restoreLibrary(_token:string,_signal?:AbortSignal):Promise<LibraryPage>{throw new NativeLibraryReadError('http-unavailable');}
  override async selectItem(item:LibraryItemSummary,signal:AbortSignal=fallbackSignal(),requireSealed=false):Promise<LibraryHostMessage>{
-  const a=this.libraryPage,serial=this.librarySerial;
+  const a=this.heldLibraryPage,serial=this.librarySerial;
   demand(a&&a.page.items.some(row=>sameItem(row,item))&&requireSealed===(a.root==='results'));
   const row=a.page.items.find(row=>sameItem(row,item))!;
   // The internal select witness is derived only from the actually issued
@@ -155,7 +156,7 @@ export class NativeReadHost extends BrowserReadHost{
   const ticket=this.readerStore.beginSelection(snapshot,intent);demand(ticket);
   try{
    const raw=await this.libraryReads.select(row,signal);
-   demand(!signal.aborted&&this.libraryPage===a&&this.librarySerial===serial);
+   demand(!signal.aborted&&this.heldLibraryPage===a&&this.librarySerial===serial);
    const metadata=this.readerStore.completeSelection(ticket,raw);
    demand(metadata&&decodeLibraryHostMessage(metadata)?.type==='library.snapshot');
    return metadata;
@@ -166,7 +167,7 @@ export class NativeReadHost extends BrowserReadHost{
   }
  }
  override projects(signal:AbortSignal=fallbackSignal()):Promise<NativeProjectPage>{return this.readProjects(undefined,signal);}
- projectsPage(token:string,signal:AbortSignal=fallbackSignal()):Promise<NativeProjectPage>{return this.readProjects(token,signal);}
+ override projectsPage(token:string,signal:AbortSignal=fallbackSignal()):Promise<NativeProjectPage>{return this.readProjects(token,signal);}
  private async readProjects(token:string|undefined,signal:AbortSignal):Promise<NativeProjectPage>{
   const caps=this.caps;demand(caps&&(token===undefined||caps.researchPagination===true&&uuid(token)&&this.projectPage?.nextToken===token));
   const epoch=++this.projectSerial;this.projectPage=undefined;
@@ -187,7 +188,7 @@ export class NativeReadHost extends BrowserReadHost{
  override async createIndependentChat(_id:string,_signal?:AbortSignal):Promise<IndependentChatSummary>{throw new NativeLibraryReadError('http-unavailable');}
  override async assetsVersion(_signal?:AbortSignal):Promise<AssetsVersion>{throw new NativeLibraryReadError('http-unavailable');}
  override async clear(view:'library'|'research',signal?:AbortSignal):Promise<void>{
-  if(view==='library'){this.librarySerial++;this.libraryPage=undefined;}else{this.projectSerial++;this.projectPage=undefined;}
+  if(view==='library'){this.librarySerial++;this.heldLibraryPage=undefined;}else{this.projectSerial++;this.projectPage=undefined;}
   this.readerStore.invalidateBeforeRead();await super.clear(view,signal);
  }
 }

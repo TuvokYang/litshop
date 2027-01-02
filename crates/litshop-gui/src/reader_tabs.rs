@@ -123,8 +123,13 @@ pub struct Tabs {
     pending_mode: Option<HistoryMode>,
     pub pending_location: Option<Location>,
     pub(super) pending_memory:Option<crate::reader_view_memory::Memory>,
+    // Native host projections cannot survive a close/reopen ABA, even
+    // when the reopened attachment has the same logical Location key.
+    host_generation:u64,
 }
 impl Tabs {
+    pub(super) fn host_generation(&self)->u64{self.host_generation}
+    fn bump_host_generation(&mut self){self.host_generation=self.host_generation.saturating_add(1);}
     pub(super) fn reveal_editable_text(&self){self.strip_scroll.scroll_to_item(self.items.len());}
     pub(super) fn contains_location(&self,location:&Location)->bool{
         let key=location.key();self.items.iter().any(|item|item.key()==key)
@@ -159,6 +164,7 @@ impl Tabs {
             self.items.push(location.clone());
         }
         self.active = Some(key);
+        self.bump_host_generation();
     }
     fn commit(&mut self, location: Location) {
         let old = self.pending_previous.take().filter(|r| r != &location);
@@ -195,8 +201,9 @@ impl Tabs {
             self.strip_scroll.scroll_to_item(index);
         }
     }
-    pub(super) fn stage_default_previous(&mut self,previous:Option<Location>){self.pending_previous=previous;self.pending_mode=Some(HistoryMode::Normal);}
+    pub(super) fn stage_default_previous(&mut self,previous:Option<Location>){self.pending_previous=previous;self.pending_mode=Some(HistoryMode::Normal);self.bump_host_generation();}
     pub fn abort(&mut self) {
+        self.bump_host_generation();
         self.pending_previous = None;
         self.pending_mode = None;
         self.pending_location = None;
@@ -300,8 +307,16 @@ impl Workbench {
         self.media = None;
         self.tabs.active = None;
         // Management/detail pages do not overwrite the last reading cursor.
+        // A close/reopen also retires the exact native host generation.
+        self.tabs.bump_host_generation();
     }
     pub fn navigate_location(&mut self, location: Location, cx: &mut Context<Self>) -> Result<()> {
+        self.navigate_location_inner(location,None,cx)
+    }
+    pub(super) fn navigate_location_host_checked(&mut self,location:Location,host:crate::native_reader_host::ReaderSourceWitness,cx:&mut Context<Self>)->Result<()>{
+        self.navigate_location_inner(location,Some(host),cx)
+    }
+    fn navigate_location_inner(&mut self,location:Location,host:Option<crate::native_reader_host::ReaderSourceWitness>,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.guard_switch(cx), "先处理当前草稿或后台任务");
         let m = self.lib()?.load(&location.unit)?;
         let attach = m
@@ -320,19 +335,28 @@ impl Workbench {
                 "显示修订不存在或不属于原件版本"
             );
         }
+        if let Some(witness)=host.as_ref(){
+            let delta=match &location.cursor{Cursor::Pdf{delta,..}=>delta.as_deref(),Cursor::Publication{..}=>None,
+                Cursor::Media{..}=>anyhow::bail!("Native host media admission unavailable")};
+            witness.verify(&m,attach,delta)?;
+        }
         self.remember_reader_tab();
         self.tabs.pending_previous = self.current_location();
         self.tabs.pending_mode.get_or_insert(HistoryMode::Normal);
         self.tabs.pending_location = Some(location.clone());
+        self.tabs.bump_host_generation();
         self.services.open = false;
         self.organization.management = false;
-        self.select(location.unit.clone())?;
-        let result = match location.cursor.clone() {
-            Cursor::Pdf { delta, page, .. } => self.open_pdf(location.attachment, delta, page, cx),
-            Cursor::Publication { epub, chapter, .. } => {
+        if host.is_some(){self.select_loaded(m)?;}else{self.select(location.unit.clone())?;}
+        let result = match (location.cursor.clone(),host) {
+            (Cursor::Pdf { delta,page,.. },Some(witness))=>self.open_pdf_host_checked(location.attachment,delta,page,witness,cx),
+            (Cursor::Publication {epub,chapter,..},Some(witness))=>self.open_publication_host_checked(location.attachment,location.title,epub,chapter,witness,cx),
+            (Cursor::Media{..},Some(_))=>Err(anyhow!("Native host media admission unavailable")),
+            (Cursor::Pdf { delta, page, .. },None) => self.open_pdf(location.attachment, delta, page, cx),
+            (Cursor::Publication { epub, chapter, .. },None) => {
                 self.open_publication_at(location.attachment, location.title, epub, chapter, cx)
             }
-            Cursor::Media { .. } => self.open_media(location.attachment, location.title, cx),
+            (Cursor::Media { .. },None) => self.open_media(location.attachment, location.title, cx),
         };
         if result.is_err() {
             self.tabs.abort()
@@ -358,7 +382,16 @@ impl Workbench {
         }
         res
     }
-    fn close_reader_tabs(&mut self, key: &str, scope: CloseScope, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn close_reader_tabs_from_host(&mut self,key:&str,scope:crate::native_reader_host::ReaderHostCloseScope,
+        witnesses:&std::collections::BTreeMap<String,crate::native_reader_host::ReaderSourceWitness>,cx:&mut Context<Self>)->Result<()>{
+        use crate::native_reader_host::ReaderHostCloseScope as S;
+        let scope=match scope{S::This=>CloseScope::This,S::Others=>CloseScope::Others,S::All=>CloseScope::All,S::Left=>CloseScope::Left,S::Right=>CloseScope::Right};
+        self.close_reader_tabs_inner(key,scope,Some(witnesses),cx)
+    }
+    fn close_reader_tabs(&mut self,key:&str,scope:CloseScope,cx:&mut Context<Self>)->Result<()>{
+        self.close_reader_tabs_inner(key,scope,None,cx)
+    }
+    fn close_reader_tabs_inner(&mut self,key:&str,scope:CloseScope,host:Option<&std::collections::BTreeMap<String,crate::native_reader_host::ReaderSourceWitness>>,cx:&mut Context<Self>)->Result<()>{
         let Some(clicked) = self.tabs.items.iter().position(|t| t.key() == key) else {
             return Ok(()); // A stale menu cannot close a different tab.
         };
@@ -384,6 +417,18 @@ impl Workbench {
                 .or_else(||self.tabs.items.iter().enumerate().take(old).rev().find(|(i,_)|!scope.includes(clicked,*i)))
                 .map(|(_,location)|location.clone())
         }else{None};
+        // A native-host close may reopen the surviving neighbour only
+        // from its exact reviewed supported source. Verify before changing
+        // any tabs; ordinary native close keeps its existing path.
+        let replacement_host=match (host,replacement.as_ref()){
+            (Some(witnesses),Some(location))=>{
+                let witness=witnesses.get(&location.key()).context("Exact replacement reader unavailable")?.clone();
+                let m=self.lib()?.load(&location.unit)?;
+                witness.verify_location(&m,location)?;
+                Some(witness)
+            },
+            _=>None,
+        };
         if closes_active || self.comparison_open(){
             // Check once, before removing even an inactive tab in the range.
             if !self.guard_switch(cx) { return Ok(()); }
@@ -397,7 +442,11 @@ impl Workbench {
             i += 1;
             keep
         });
-        if let Some(location)=replacement{self.navigate_location(location,cx)?;}
+        self.tabs.bump_host_generation();
+        if let Some(location)=replacement{
+            if let Some(witness)=replacement_host{self.navigate_location_host_checked(location,witness,cx)?;}
+            else{self.navigate_location(location,cx)?;}
+        }
         Ok(())
     }
     pub fn cycle_reader_tab(&mut self, reverse: bool, cx: &mut Context<Self>) -> Result<()> {
@@ -723,6 +772,15 @@ mod tests {
         assert_eq!(tabs.open_literature_count(), 0);
     }
 
+    #[test]
+    fn host_tab_generation_retires_prior_same_location_projection(){
+        let mut tabs=Tabs::default();let loc=Location{unit:"u".into(),attachment:"a".into(),version:1,
+            title:"document".into(),cursor:Cursor::Pdf{delta:None,page:1,zoom:100,fit:true,offset_milli:0}};
+        tabs.record(loc.clone());let first=tabs.host_generation();
+        tabs.record(loc.clone());assert!(tabs.host_generation()>first);
+        let before=tabs.host_generation();tabs.abort();assert!(tabs.host_generation()>before);
+        assert_eq!(tabs.items[0],loc);
+    }
     #[test]
     fn opening_keeps_prior_visual_tab_until_actual_commit_or_abort() {
         let mut tabs=Tabs::default();

@@ -125,6 +125,9 @@ impl EditableTextTab{
     pub(super) fn active(&self)->bool{self.active&&self.document.is_some()}
     pub(super) fn dirty(&self,cx:&Context<Workbench>)->bool{self.document.as_ref().is_some_and(|d|d.exact_dirty(cx))}
     pub(super) fn saving(&self)->bool{self.document.as_ref().is_some_and(|d|d.saving)}
+    /// Only the existing native open/review callbacks may clear these
+    /// states. A future shell cannot bypass pending ordinary editor work.
+    pub(super) fn host_pending(&self)->bool{self.opening.is_some()||self.close_review}
     pub(super) fn title(&self)->Option<String>{self.document.as_ref().map(|d|d.source.path().file_name().map(|v|v.to_string_lossy().into_owned()).unwrap_or_default())}
     pub(super) fn deactivate(&mut self){self.active=false;self.opening=None;}
     fn clear(&mut self){*self=Self::default();}
@@ -538,6 +541,22 @@ impl Workbench{
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn host_pending_requires_actual_open_or_close_review_to_retire(){
+        let mut tab=EditableTextTab::default();
+        assert!(!tab.host_pending());
+        tab.opening=Some(Uuid::new_v4());
+        assert!(tab.host_pending());
+        // Native deactivation really cancels the opening ticket; the
+        // callback checks exact opening UUID and cannot install late.
+        tab.deactivate();
+        assert!(!tab.host_pending());
+        tab.close_review=true;
+        assert!(tab.host_pending());
+        tab.deactivate();
+        assert!(tab.host_pending()); // hiding is not consent/discard
+        tab.close_review=false;
+        assert!(!tab.host_pending());
+    }
     #[test]fn editable_text_dirty_tracks_saved_text_not_edit_mode_or_encoding_label(){
         let old=TextEncoding::Utf8.decode_strict("old\r\n".as_bytes()).unwrap();
         assert!(!draft_is_dirty(Some(&old),"old\r\n"));

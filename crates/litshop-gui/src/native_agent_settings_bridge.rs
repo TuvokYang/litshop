@@ -1,0 +1,278 @@
+//! Native settings WebView adapter for the EXISTING physical AgentWindow.
+ //! The default browser stays unauthenticated/read-only; this host never
+ //! accepts a path, model configuration payload, permission approval or save.
+ //! A future physical owner must bind the same Window/Workbench, take a
+ //! bounded read job off the UI lane, and conceal its WebView before native
+ //! form handoff. No new platform IPC route is registered here.
+use super::*;
+use litshop_rpc::native_agent_settings_view::{NativeAgentSettingsRead,NativeAgentSettingsSnapshot};
+use litshop_plugins::execution_result_guard::ResultGuard;
+use serde::Deserialize;
+use serde_json::{json,Value};
+use std::{collections::BTreeSet,path::PathBuf,sync::{Arc,atomic::Ordering}};
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct OwnerScope{
+    window:u64,
+    library:PathBuf,
+    library_epoch:Arc<()>,
+    actor:Arc<std::sync::atomic::AtomicBool>,
+}
+impl OwnerScope{
+    fn capture(owner:&AgentWindow,window:&Window,cx:&App)->Option<Self>{
+        if !owner.config_open||owner.add_profile_dialog||owner.closing.load(Ordering::Acquire){return None;}
+        let workbench=owner.settings_owner.as_ref()?.upgrade()?;
+        let wb=workbench.read(cx);
+        if wb.root!=owner.library_root||wb.profiles.superseded_target().is_some(){return None;}
+        Some(Self{window:window.window_handle().window_id().as_u64(),library:wb.root.clone(),
+            library_epoch:wb.library_open_epoch.clone(),actor:owner.closing.clone()})
+    }
+    fn same(&self,other:&Self)->bool{
+        self.window==other.window&&self.library==other.library&&Arc::ptr_eq(&self.library_epoch,&other.library_epoch)&&
+            Arc::ptr_eq(&self.actor,&other.actor)&&!self.actor.load(Ordering::Acquire)
+    }
+}
+fn can_handoff(owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>)->bool{
+    owner.config_open&&!owner.add_profile_dialog&&!owner.closing.load(Ordering::Acquire)&&window.is_window_active()&&
+        !crate::owned_dialog::active(window,cx)&&owner.pending_delete.is_none()&&owner.launch_review_job.is_none()&&owner.review.is_none()&&
+        owner.test_return.is_none()&&!owner.global_extensions.busy()&&!owner.global_extensions.dirty()&&!owner.settings_dirty(cx)
+}
+
+/// A trusted physical host chooses whether it can reveal the existing native
+/// forms before dispatch. This is NOT a renderer capability request and does
+/// not authorize a profile edit, deletion, launch, resource change or grant.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum NativeSettingsPresentation{ReadOnly,NativeFormHandoff}
+pub(crate) struct NativeSettingsReadJob{
+    ticket:Arc<()>,reader:Option<Arc<NativeAgentSettingsRead>>,guard:ResultGuard,view_id:String,revision:u64,locale:String,
+}
+pub(crate) struct NativeSettingsReadCompletion{
+    ticket:Arc<()>,result:Result<(Arc<NativeAgentSettingsRead>,NativeAgentSettingsSnapshot)>,
+}
+impl NativeSettingsReadJob{
+    /// Called on a background lane, not during GPUI render/borrow or WebView
+    /// callback. Root identity and registry rechecks are inside the real RPC
+    /// owner projection, with no additional writer or provider.
+    pub(crate) fn run(self)->NativeSettingsReadCompletion{
+        let result=(||{
+            let read=match self.reader{Some(r)=>r,None=>Arc::new(NativeAgentSettingsRead::open_device()?)};
+            let snapshot=read.read(&self.locale,&self.view_id,self.revision,&self.guard)?;
+            Ok((read,snapshot))
+        })();
+        NativeSettingsReadCompletion{ticket:self.ticket,result}
+    }
+}
+
+#[derive(Debug,Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub(crate) struct NativeSettingsIntent{
+    version:u8,
+    #[serde(rename="type")]
+    kind:IntentKind,
+    view_id:String,
+    expected_revision:u64,
+    request_id:String,
+    command:NativeSettingsCommand,
+}
+#[derive(Debug,Deserialize,PartialEq,Eq)]
+enum IntentKind{#[serde(rename="agent.settings.review")] Review}
+#[derive(Debug,Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+enum NativeSettingsCommand{
+    AddProfile{},
+    EditProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
+    DeleteProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
+    SetRole{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,role:AgentRoleKind,enabled:bool},
+}
+impl NativeSettingsCommand{
+    fn matches(&self,snapshot:&NativeAgentSettingsSnapshot)->bool{
+        match self{
+            Self::AddProfile{}=>snapshot.value()["profiles"].as_array().is_some_and(|p|p.len()<64),
+            Self::EditProfile{profile_id,profile_revision}|Self::DeleteProfile{profile_id,profile_revision}=>
+                snapshot.matches_selection(profile_id,*profile_revision,None),
+            Self::SetRole{profile_id,profile_revision,role,enabled}=>
+                snapshot.matches_selection(profile_id,*profile_revision,Some((*role,*enabled))),
+        }
+    }
+}
+fn request_uuid(s:&str)->Option<Uuid>{
+    let id=Uuid::parse_str(s).ok()?;
+    (id.get_version_num()==4&&id.to_string()==s).then_some(id)
+}
+struct Presented{
+    snapshot:NativeAgentSettingsSnapshot,
+    view_id:String,
+    revision:u64,
+    handoff:bool,
+}
+struct Pending{ticket:Arc<()>,view_id:String,revision:u64,mode:NativeSettingsPresentation}
+pub(crate) struct NativeAgentSettingsBridge{
+    scope:OwnerScope,
+    guard:ResultGuard,
+    reader:Option<Arc<NativeAgentSettingsRead>>,
+    revision:u64,
+    pending:Option<Pending>,
+    presented:Option<Presented>,
+    seen:BTreeSet<Uuid>,
+    issued_handoff:Option<Arc<std::sync::atomic::AtomicBool>>,
+    retired:bool,
+}
+impl NativeAgentSettingsBridge{
+    pub(crate) fn new(owner:&AgentWindow,window:&Window,cx:&mut Context<AgentWindow>)->Option<Self>{
+        let scope=OwnerScope::capture(owner,window,cx)?;
+        let guard=super::shared_reader_result_guard(cx);
+        Some(Self{scope,guard,reader:None,revision:0,pending:None,presented:None,seen:BTreeSet::new(),issued_handoff:None,retired:false})
+    }
+    fn revoke_handoff(&mut self){if let Some(token)=self.issued_handoff.take(){token.store(false,Ordering::Release);}}
+    pub(crate) fn retire(&mut self){
+        self.revoke_handoff();self.retired=true;self.pending=None;self.presented=None;self.reader=None;
+    }
+    fn current(&mut self,owner:&AgentWindow,window:&Window,cx:&App)->bool{
+        if self.retired||!OwnerScope::capture(owner,window,cx).is_some_and(|s|self.scope.same(&s)){
+            self.retire();return false;
+        }
+        true
+    }
+    pub(crate) fn begin_read(&mut self,owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>,locale:&str,mode:NativeSettingsPresentation)->Option<NativeSettingsReadJob>{
+        if !self.current(owner,window,cx)||!matches!(locale,"zh-CN"|"en-US")||self.pending.is_some()||self.revision>=litshop_rpc::MAX_SAFE_ID{return None;}
+        self.revoke_handoff();self.presented=None;self.revision+=1;
+        let view_id=Uuid::new_v4().to_string();let ticket=Arc::new(());
+        self.pending=Some(Pending{ticket:ticket.clone(),view_id:view_id.clone(),revision:self.revision,mode});
+        Some(NativeSettingsReadJob{ticket,reader:self.reader.clone(),guard:self.guard.clone(),view_id,revision:self.revision,locale:locale.into()})
+    }
+    /// Return only sanitized closed settings display. An unavailable/stale
+    /// result clears authority; never expose raw exception/paths or pretend
+    /// an empty registry was read. Capability flags mean native FORM request
+    /// availability, not immediate mutation or reviewer authority.
+    pub(crate) fn complete_read(&mut self,owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>,completion:NativeSettingsReadCompletion)->Option<Value>{
+        if !self.current(owner,window,cx)||!self.pending.as_ref().is_some_and(|p|Arc::ptr_eq(&p.ticket,&completion.ticket)){return None;}
+        let pending=self.pending.take()?;
+        let (reader,snapshot)=completion.result.ok()?;
+        reader.verify_device_path().ok()?;
+        let mut value=snapshot.value().clone();
+        let handoff=pending.mode==NativeSettingsPresentation::NativeFormHandoff&&can_handoff(owner,window,cx)&&self.seen.len()<256;
+        if handoff{
+            value["capabilities"]["addProfile"]=json!(value["profiles"].as_array().is_some_and(|p|p.len()<64));
+            value["capabilities"]["editProfile"]=json!(true);
+            value["capabilities"]["deleteProfile"]=json!(true);
+            value["capabilities"]["editRoles"]=json!(true);
+        }
+        // Keep live credential guard through final UI-side release. No
+        // native form data or profile secrets are on this lane.
+        self.guard.check_json(&value).ok()?;
+        self.guard.check_bytes(&serde_json::to_vec(&value).ok()?).ok()?;
+        self.reader=Some(reader);
+        self.presented=Some(Presented{snapshot,view_id:pending.view_id,revision:pending.revision,handoff});
+        Some(value)
+    }
+    /// Consume exactly one matching current view before taking over the
+    /// actual native form. No action in the physical WebView callback; the
+    /// host must conceal that surface and return the move-only handoff to
+    /// the same actual native settings owner on its UI lane.
+    pub(crate) fn prepare(&mut self,owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>,intent:NativeSettingsIntent)->Option<NativeSettingsFormHandoff>{
+        if !self.current(owner,window,cx)||!can_handoff(owner,window,cx)||self.seen.len()>=256{return None;}
+        let id=request_uuid(&intent.request_id)?;
+        let view=self.presented.as_ref()?;
+        if intent.version!=1||intent.kind!=IntentKind::Review||intent.view_id!=view.view_id||intent.expected_revision!=view.revision||
+            !view.handoff||self.seen.contains(&id)||!intent.command.matches(&view.snapshot){return None;}
+        let reader=self.reader.clone()?;
+        let view=self.presented.take()?;
+        self.revoke_handoff();self.seen.insert(id);
+        // Bounded existing registry read and exact guard recheck. No catalog
+        // scan, provider launch, or modal side effect is done here.
+        reader.verify_current(&view.snapshot,&self.guard).ok()?;
+        let token=Arc::new(std::sync::atomic::AtomicBool::new(true));self.issued_handoff=Some(token.clone());
+        Some(NativeSettingsFormHandoff{scope:self.scope.clone(),reader,snapshot:view.snapshot,guard:self.guard.clone(),command:intent.command,token})
+    }
+}
+
+impl Drop for NativeAgentSettingsBridge{fn drop(&mut self){self.retire();}}
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+pub(crate) enum NativeSettingsHandoffOutcome{Rejected,FormOpened,NativeHandlerFailed}
+/// Host-only move-only receipt from prepare. Not a save approval, and
+/// never embedded in a renderer reply. The physical adapter calls dispatch
+/// only after actually making the existing GPUI settings form visible.
+pub(crate) struct NativeSettingsFormHandoff{
+    scope:OwnerScope,
+    reader:Arc<NativeAgentSettingsRead>,
+    snapshot:NativeAgentSettingsSnapshot,
+    guard:ResultGuard,
+    command:NativeSettingsCommand,
+    token:Arc<std::sync::atomic::AtomicBool>,
+}
+impl NativeSettingsFormHandoff{
+    pub(crate) fn dispatch(self,owner:&mut AgentWindow,window:&mut Window,cx:&mut Context<AgentWindow>)->NativeSettingsHandoffOutcome{
+        if !self.token.swap(false,Ordering::AcqRel)||!OwnerScope::capture(owner,window,cx).is_some_and(|s|self.scope.same(&s))||!can_handoff(owner,window,cx)||
+            self.reader.verify_current(&self.snapshot,&self.guard).is_err(){return NativeSettingsHandoffOutcome::Rejected;}
+        let run=(||->Result<bool>{
+            use NativeSettingsCommand::*;
+            match self.command{
+                AddProfile{}=>{
+                    open_agent_add_owned(owner.library_root.clone(),window,cx)?;
+                },
+                EditProfile{profile_id,profile_revision}=>{
+                    if !owner.open_settings_profile_exact(profile_id,profile_revision,&self.snapshot,window,cx)?{return Ok(false);}
+                },
+                DeleteProfile{profile_id,profile_revision}=>{
+                    if !owner.open_settings_profile_exact(profile_id,profile_revision,&self.snapshot,window,cx)?{return Ok(false);}
+                    // Existing delete confirmation; do NOT call confirm_profile_delete.
+                    owner.remove_profile(window,cx)?;
+                },
+                SetRole{profile_id,profile_revision,role,enabled}=>{
+                    if !owner.open_settings_profile_exact(profile_id,profile_revision,&self.snapshot,window,cx)?{return Ok(false);}
+                    anyhow::ensure!(owner.form.roles.allows(role)!=enabled,"Saved role changed");
+                    // Only the existing visible native draft. The user's
+                    // actual Save in this form and its existing registry CAS
+                    // are the sole persistence path.
+                    owner.form.roles.set(role,enabled);
+                    owner.settings_notice=None;
+                }
+            }
+            cx.notify();Ok(true)
+        })();
+        match run{
+            Ok(true)=>NativeSettingsHandoffOutcome::FormOpened,
+            Ok(false)=>NativeSettingsHandoffOutcome::Rejected,
+            Err(error)=>{owner.report(Err(error),cx);NativeSettingsHandoffOutcome::NativeHandlerFailed},
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn settings_handoff_wire_rejects_generic_permission_or_scope_and_profile_payload(){
+        let base=json!({"version":1,"type":"agent.settings.review","viewId":"fixture-view","expectedRevision":1,
+            "requestId":"11111111-1111-4111-8111-111111111111","command":{"kind":"set_role","profileId":"profile-1","profileRevision":2,"role":"researcher","enabled":false}});
+        let good:NativeSettingsIntent=serde_json::from_value(base.clone()).unwrap();
+        assert!(request_uuid(&good.request_id).is_some());
+        for command in [
+            json!({"kind":"add_profile","program":"/private"}),
+            json!({"kind":"set_role","profileId":"profile-1","profileRevision":2,"role":"researcher","enabled":false,"approved":true}),
+            json!({"kind":"edit_profile","profileId":"profile-1","profileRevision":2,"program":"/private"}),
+            json!({"kind":"answer_permission","reviewId":"a","reviewRevision":1,"optionId":"approve"}),
+            json!({"kind":"set_workspace_policy","operation":"execute","scope":"outside","enabled":true}),
+            json!({"kind":"set_resource","resourceId":"a","resourceRevision":1,"level":"global","enabled":true}),
+        ]{
+            let mut invalid=base.clone();invalid["command"]=command;
+            assert!(serde_json::from_value::<NativeSettingsIntent>(invalid).is_err());
+        }
+        for (key,value) in [("scope",json!({"projectId":"p","generation":1})),("approved",json!(true)),("path",json!("/private")),("type",json!("agent.settings.commit"))]{
+            let mut invalid=base.clone();invalid[key]=value;
+            assert!(serde_json::from_value::<NativeSettingsIntent>(invalid).is_err());
+        }
+        assert!(request_uuid("not-an-id").is_none());
+    }
+    #[test]
+    fn exact_settings_owner_scope_does_not_rebind_a_reopened_library_or_actor(){
+        let a=OwnerScope{window:3,library:PathBuf::from("fixture"),library_epoch:Arc::new(()),actor:Arc::new(std::sync::atomic::AtomicBool::new(false))};
+        assert!(a.same(&a.clone()));
+        assert!(!a.same(&OwnerScope{library_epoch:Arc::new(()),..a.clone()}));
+        assert!(!a.same(&OwnerScope{actor:Arc::new(std::sync::atomic::AtomicBool::new(false)),..a.clone()}));
+        assert!(!a.same(&OwnerScope{library:PathBuf::from("different"),..a.clone()}));
+        assert!(!a.same(&OwnerScope{window:4,..a.clone()}));
+        a.actor.store(true,Ordering::Release);assert!(!a.same(&a));
+    }
+}

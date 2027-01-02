@@ -308,13 +308,13 @@ pub fn nav_action(
 ) -> Stateful<Div> {
     let tip = label.full;
     let selected = label.selected;
-    let foreground = if selected { 0x202020 } else { MUTED };
+    let foreground = crate::native_theme::workbench_nav_ink_key(selected);
     div().id(id).tab_index(0).w(px(56.)).h(px(52.)).flex_shrink_0()
         .flex().flex_col().items_center().justify_center().gap_1()
         .rounded_lg().border_1().border_color(rgb(SIDEBAR))
         .text_xs().text_color(rgb(foreground)).cursor_pointer()
-        .when(selected, |el| el.bg(rgb(0xE3E3E3)))
-        .hover(|s| s.bg(rgb(0xE9E9E9)))
+        .when(selected, |el| el.bg(crate::native_theme::workbench_nav_active()))
+        .hover(move|s| s.bg(crate::native_theme::workbench_nav_hover(selected)))
         .focus(|s| s.border_color(rgb(ACCENT)).bg(rgb(ACCENT_HOVER)))
         .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .child(icon(name, foreground, 20.))
@@ -351,6 +351,38 @@ mod tests {
         let agent=include_str!("design/icons/agent.svg");
         assert!(agent.contains("<rect")&&agent.contains("currentColor"));
         assert!(!agent.contains("M12 3.5 14.7 9"));
+    }
+    #[test]
+    fn shared_native_command_glyphs_are_exact_webview_assets(){
+        // Byte identity is stronger than path/name or visual similarity.
+        // Native-only reader, annotation, model-add and window icons are
+        // deliberately not substituted by the shared command assets.
+        macro_rules! same {
+            ($($name:literal),+ $(,)?) => {$(
+                let path=concat!("lit/icons/",$name,".svg");
+                let embedded=gpui::AssetSource::load(&DesignAssets,path).unwrap().unwrap();
+                let canonical=include_bytes!(concat!("../../../ui/webview/static/icons/",$name,".svg"));
+                assert_eq!(embedded.as_ref(),&canonical[..],"{path}");
+            )+};
+        }
+        same!("add","agent-coordinator","agent-executor","agent-researcher",
+            "agent-reviewer","agent-verifier","agent-writer","agent","app-mark",
+            "at-sign","attachment","bell-off","bell","chat","check","chevron-down",
+            "chevron-right","clock","close","code-file","compose","copy","document",
+            "folder","grid","highlight","info","library","list","lit-unit","mic",
+            "more","note","pdf","quick-assistant","refresh","region","research",
+            "search","send","settings","shield","stop","trash");
+        use sha2::{Digest,Sha256};
+        for (name,sha) in [
+            ("bell","4c14c1666090e9b42637173ed853f85d8ef4c37d9809c6955b23a15a6f980ab2"),
+            ("copy","5ea997512e0f55795f7b4919df90fda23f1e83ba266420f49918250545f20268"),
+            ("refresh","a0e44f7133d7f13d7909dbf1afeff7cb4dd920e328e2ea7ecc5d0f996402ad00"),
+            ("trash","ef779d758367c1a7facc67644f3ce9f83b3fac05179f310dd8506f5b5cd99220"),
+        ]{
+            let path=format!("lit/icons/{name}.svg");
+            let embedded=gpui::AssetSource::load(&DesignAssets,&path).unwrap().unwrap();
+            assert_eq!(format!("{:x}",Sha256::digest(embedded.as_ref())),sha,"confirmed {name}");
+        }
     }
     #[test]
     fn icon_bundle_is_unique_embedded_vector_only() {
