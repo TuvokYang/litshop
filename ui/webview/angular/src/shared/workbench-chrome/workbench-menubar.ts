@@ -19,8 +19,9 @@ export class WorkbenchMenubar{
   effect(()=>{const locale=this.locale(),availability=this.availability(),native=this.nativeAvailability();untracked(()=>this.store.update(locale,availability,!!this.root.querySelector('.popup')?.contains(this.root.ownerDocument.activeElement),native));});
   afterRenderEffect({write:()=>{const f=this.store.focusRequest();if(f)this.root.querySelector<HTMLButtonElement>(f.entry===undefined?`[data-menu="${f.menu}"]`:`[data-menu-entry="${f.menu}:${f.entry}"]`)?.focus({preventScroll:true});}});
  }
- protected toggle(menu:number,event?:Event){const opening=this.store.open()!==menu;this.store.toggle(menu);if(opening)this.nativeOwner?.requestMenu(event);}
- protected triggerKey(e:KeyboardEvent,menu:number){const old=this.store.open();if(!e.isComposing&&this.store.triggerKey(menu,e.key)){e.preventDefault();if(old===undefined&&this.store.open()!==undefined)this.nativeOwner?.requestMenu(e);}}
+ private isSettingsMenu(menu:number):boolean{return !!this.store.menus().find(row=>row.index===menu)?.entries.some(entry=>entry.nativeAction==='agent-settings');}
+ protected toggle(menu:number,event?:Event){const opening=this.store.open()!==menu;this.store.toggle(menu);if(opening)this.nativeOwner?.requestMenu(event,this.isSettingsMenu(menu));}
+ protected triggerKey(e:KeyboardEvent,menu:number){const old=this.store.open();if(!e.isComposing&&this.store.triggerKey(menu,e.key)){e.preventDefault();if(old===undefined&&this.store.open()!==undefined)this.nativeOwner?.requestMenu(e,this.isSettingsMenu(this.store.open()??menu));}}
  protected itemKey(e:KeyboardEvent,menu:number,index:number){if(!e.isComposing&&this.store.itemKey(menu,index,e.key))e.preventDefault();}
  protected activate(menu:number,index:number,event:Event){const native=this.nativeAvailability();if(native){const action=this.store.activateNative(menu,index,native);if(action)this.nativeOwner?.activate(native,action,event);return;}const action=this.store.activate(menu,index,this.availability());if(action)this.activated.emit(action);}
  protected outside(e:PointerEvent){if(e.target instanceof Node&&!this.root.contains(e.target))this.store.close();}

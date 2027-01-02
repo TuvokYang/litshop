@@ -7,7 +7,7 @@ import {NATIVE_CHROME_OWNER} from '../native-workbench/native-chrome-owner';
 import { BrowserWorkbenchStore } from './browser-workbench-store';
 import {DOCUMENT} from '@angular/common';
 import {BROWSER_READ_HOST} from '../../core/read-only-library-port';
-import {prepareNativeSettingsOwner} from '../native-settings';
+import {prepareNativeSettingsOwner} from '../native-settings/native-settings-owner';
 
 /** UI projection and exact event routing for one read-only workbench scope.
  * No calculation or authorization is performed by its Angular templates. */

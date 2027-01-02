@@ -89,10 +89,10 @@ export class NativeChromeOwner{
  setLocale(locale:WorkbenchLocale):void{if(this.locale()!==locale){this.locale.set(locale);this.menuChanged();}}
  /** Explicit top-menu open only. Read request is capability discovery for
   * this exact native owner; it cannot dispatch a menu operation. */
- requestMenu(event?:Event):boolean{
+ requestMenu(event?:Event,settingsMenu=false):boolean{
   if(!this.started||this.destroyed||!this.menu)return false;
   this.menuChanged();this.menu.request();
-  if(trusted(event)&&this.handlers?.refreshSettingsCapability&&!this.handlers.settingsReadable()){void this.handlers.refreshSettingsCapability().then(allowed=>{if(allowed&&!this.destroyed)this.restoreSettingsRead();});}return true;
+  if(settingsMenu&&trusted(event)&&this.handlers?.refreshSettingsCapability&&!this.handlers.settingsReadable()){void this.handlers.refreshSettingsCapability().then(allowed=>{if(allowed&&!this.destroyed)this.restoreSettingsRead();});}return true;
  }
  /** Prepare the current actual desktop projection. Root may call this on
   * its reactive mode/locale/changed signal. No unknown commands are added. */
