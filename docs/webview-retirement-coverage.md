@@ -124,3 +124,49 @@ role/presentation, two-phase conveyor, topology, history, artifact digests,
 model metadata and native menu) and migrate their imports to the canonical
 shared modules. They still provide useful regression coverage even when
 their old DOM wrapper has no production dependencies.
+
+## Verified follow-up: January 2, 2027
+
+This section supersedes the stale coverage statements above, not the
+retirement requirement. At the global built-in capability checkpoint,
+the complete Angular suite ran against actual compatible local daemon
+projections: **51 files, 283 tests passed, zero skipped**. The browser
+preview production AOT build and service build succeeded. That daemon is
+a compatible assembled build, not the entire latest backend, and jsdom
+is not physical browser acceptance.
+
+The next focused run passed **8 files, 76 tests**, including the updated
+Rules modal and the following direct historical behavior mappings:
+
+- `board-task-history.spec.ts`: existing ordered task history and actual
+  board-task selection (four tests in the complete run).
+- `event-track.spec.ts`: existing admission failure/retry and conflicting
+  receipt checks, plus the new keyboard interruption of in-flight wheel
+  animation, wrong pointer rejection and exact rail navigation.
+- `research-conversation.spec.ts`: existing archived-completion assertions,
+  actual structured task clipboard payload, permanent title/overview
+  revision handling, late clipboard result, and coordinator statistics
+  modal with exact main conversation history, generation/revision fences,
+  focus restoration and no live command. Project-level coordinator history
+  can now chart when selected using its actual separate main identity;
+  task-level child history remains separately fenced.
+- `library-panel.spec.ts`: same item ID with changed revision, old-page
+  retirement/external focus, actual empty metadata and reviewed DOI
+  affordance, sparse sealed research result pagination and honest archive
+  versus current/scientific validation state.
+- `quick-assistant.spec.ts`: exact compact control order, plain/inert text,
+  active stop inside composer, actual owner-bound actions and no fabricated
+  completion card.
+- `native-reader-store.spec.ts`: malformed owner edges, consume before
+  reentrant post, old completion cannot settle a new request, and late
+  callback cannot revive the destroyed owner.
+
+Retain all historical source and tests until corresponding acceptance is
+met. The old physical browser tests remain intentionally retained; exact
+real browser PDF/HTML rendering and return-to-view, drag, resize, IME,
+focus and native clipboard/pointer inputs still need physical execution.
+Current component tests do not establish full physical read-port worker
+queue/revocation/teardown. The actual permanent-title scheduler fixture
+must be run against the complete current backend after source freeze.
+The user requested all remaining functionality complete before merging;
+the feature branch is not released to dev.

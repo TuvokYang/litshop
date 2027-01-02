@@ -19,6 +19,9 @@ pub use probe_choices::NativeProbeChoices;
 #[path="native_global_builtin.rs"]
 mod global_builtin;
 pub use global_builtin::NativeGlobalBuiltinPublication;
+use litshop_research::owner_rule_policy::{OwnerRuleEditReview,OwnerRuleEditFailure};
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum NativeGlobalRulesPublication{Applied,Rejected,Uncertain}
 
 pub struct NativeAgentSettingsRead {
     owner:AgentSettingsOwner,
@@ -29,6 +32,7 @@ pub struct NativeAgentSettingsSnapshot {
     registry:AgentRegistry,
     value:Value,
     global_builtins:Option<global_builtin::GlobalBuiltinWitness>,
+    global_rules:Option<OwnerRuleEditReview>,
 }
 impl NativeAgentSettingsSnapshot {
     pub fn value(&self)->&Value{&self.value}
@@ -37,6 +41,11 @@ impl NativeAgentSettingsSnapshot {
     pub fn has_global_builtin_choices(&self)->bool{self.global_builtins.is_some()}
     pub fn matches_global_builtin(&self,id:&str,revision:u64,enabled:bool)->bool{
         self.global_builtins.as_ref().and_then(|w|w.change(id,revision,enabled)).is_some()
+    }
+    pub fn has_global_rules_review(&self)->bool{self.global_rules.is_some()}
+    pub fn matches_global_rules(&self,revision:u64,rules:&[String])->bool{
+        self.global_rules.as_ref().is_some_and(|r|r.expected_revision()==revision&&r.current_rules()!=rules&&
+            rules.len()<=8&&rules.iter().all(|s|!s.trim().is_empty()&&s.len()<=1024&&!s.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t'))))
     }
     /// Only the actual GUI owner passes a current exact negotiated probe.
     /// No provider/raw option ID is serialized or accepted here.
@@ -165,9 +174,9 @@ impl NativeAgentSettingsRead{
         // Global device Rules only. Research/Task rules require their own
         // independently bound research owner and never leak into this view.
         // A corrupt/unavailable optional layer remains absent, not invented.
-        if let Ok((saved_revision,rules))=self.owner.read_global_rules_display(guard){
-            value["ownerRules"]=json!([{"level":"global","savedRevision":saved_revision.to_string(),"rules":rules}]);
-        }
+        let global_rules=if let Ok((saved_revision,rules,review))=self.owner.read_global_rules_display(guard){
+            value["ownerRules"]=json!([{"level":"global","savedRevision":saved_revision.to_string(),"rules":rules}]);Some(review)
+        }else{None};
         ensure!(safe_numbers(&value),"Agent settings numeric bound");
         guard.check_json(&value)?;
         let bytes=serde_json::to_vec(&value)?;
@@ -177,7 +186,7 @@ impl NativeAgentSettingsRead{
         ensure!(same_registry(&registry,&actual),"Device settings changed");
         self.owner.verify_controls(None)?;
         let global_builtins=global_builtin::GlobalBuiltinWitness::capture(&value,revision);
-        Ok(NativeAgentSettingsSnapshot{registry,value,global_builtins})
+        Ok(NativeAgentSettingsSnapshot{registry,value,global_builtins,global_rules})
     }
     /// Re-check exact held config identity + registry semantics immediately
     /// before an existing native form handoff. Does not grant save authority.
@@ -252,6 +261,33 @@ impl NativeAgentSettingsRead{
             self.owner.verify_global_extension_controls().is_ok()&&current();
         if !verify(){return NativeGlobalBuiltinPublication::Rejected}
         global_builtin::publish(&self.owner.registry_path(),change,verify)
+    }
+    /// Exact device-owned global Rules Apply, moves the original catalog/root
+    /// revision witness captured at presentation. Never re-prepares a
+    /// successor review or changes an active prompt / research task.
+    pub fn apply_global_rules(&self,snapshot:NativeAgentSettingsSnapshot,revision:u64,rules:Vec<String>,guard:&ResultGuard,current:impl Fn()->bool)->NativeGlobalRulesPublication{
+        let Ok(expected)=default_registry_path()else{return NativeGlobalRulesPublication::Rejected};
+        self.apply_global_rules_expected(&expected,snapshot,revision,rules,guard,current)
+    }
+    fn apply_global_rules_expected(&self,expected:&Path,mut snapshot:NativeAgentSettingsSnapshot,revision:u64,rules:Vec<String>,guard:&ResultGuard,current:impl Fn()->bool)->NativeGlobalRulesPublication{
+        use NativeGlobalRulesPublication::*;
+        if !snapshot.matches_global_rules(revision,&rules)||!current()||self.verify_expected_registry(expected).is_err()||
+            self.verify_snapshot(&snapshot,guard).is_err(){return Rejected}
+        let Some(review)=snapshot.global_rules.take()else{return Rejected};
+        let Ok(review)=review.with_proposed_rules(rules,guard)else{return Rejected};
+        // Existing review verifies the pinned physical catalog in the SQL
+        // transaction. Also retain the original config owner/view throughout
+        // admission, including after a SQLite busy wait. No re-preparation
+        // against a newer profile/root or Rules revision.
+        let verify=||current()&&self.verify_expected_registry(expected).is_ok()&&
+            self.verify_snapshot(&snapshot,guard).is_ok()&&current();
+        match review.approve_global_guarded_if(true,guard,&verify){
+            Ok(receipt) if receipt.changed&&revision.checked_add(1)==Some(receipt.revision)=>{
+                if self.verify_expected_registry(expected).is_ok(){Applied}else{Uncertain}
+            },
+            Err(OwnerRuleEditFailure::BeforeCommit{..})=>Rejected,
+            _=>Uncertain,
+        }
     }
     fn verify_snapshot(&self,snapshot:&NativeAgentSettingsSnapshot,guard:&ResultGuard)->Result<()>{
         let actual=self.owner.read_registry()?;
@@ -612,4 +648,25 @@ mod tests{
         Ok(())
     }
 
+
+    #[test]
+    fn actual_global_rules_same_held_view_cas_and_no_new_registry()->Result<()>{
+        use NativeGlobalRulesPublication::*;
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;let registry=root.join("agent-profiles.json");
+        let read=NativeAgentSettingsRead::at_existing_root(&root)?;let guard=ResultGuard::default();
+        let held=read.read_current("en-US","original",1,&guard)?;
+        assert!(held.has_global_rules_review());assert_eq!(std::fs::read_dir(&root)?.count(),0);
+        let stale=read.read_current("en-US","other",2,&guard)?;
+        assert_eq!(read.apply_global_rules_expected(&registry,held,0,vec!["Exact first rule".into()],&guard,||true),Applied);
+        assert_eq!(read.apply_global_rules_expected(&registry,stale,0,vec!["Stale overwrite".into()],&guard,||true),Rejected);
+        let fresh=read.read_current("en-US","fresh",3,&guard)?;
+        assert_eq!(fresh.value()["ownerRules"],json!([{"level":"global","savedRevision":"1","rules":["Exact first rule"]}]));
+        assert!(!registry.exists());
+        assert_eq!(read.apply_global_rules_expected(&registry,fresh,1,vec!["Revoked".into()],&guard,||false),Rejected);
+        let fresh=read.read_current("en-US","fresh2",4,&guard)?;
+        assert_eq!(read.apply_global_rules_expected(&registry,fresh,1,vec![],&guard,||true),Applied);
+        let fresh=read.read_current("en-US","cleared",5,&guard)?;
+        assert_eq!(fresh.value()["ownerRules"],json!([{"level":"global","savedRevision":"2","rules":[]}]));
+        Ok(())
+    }
 }

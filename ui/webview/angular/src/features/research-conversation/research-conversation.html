@@ -7,7 +7,7 @@
      @if(vm.header.feedback){<small role="status">{{vm.header.feedback}}</small>}
      <ng-content select="[conversation-header-extra]"/>
      <span class="spacer"></span>
-     <button type="button" class="statistics" [attr.aria-label]="vm.en?'API statistics':'API 统计'" aria-haspopup="dialog" [title]="vm.apiStatistics.tooltip" (click)="store.openStatistics(vm.scope)">
+     <button type="button" class="statistics" [attr.aria-label]="vm.en?'API statistics':'API 统计'" aria-haspopup="dialog" [attr.aria-expanded]="store.statisticsOpen()" [title]="vm.apiStatistics.tooltip" (click)="store.openStatistics(vm.scope)">
        <img litIcon src="icons/chart.svg"><span>{{vm.header.usage.compact || '—'}}</span>
      </button>
    </div>

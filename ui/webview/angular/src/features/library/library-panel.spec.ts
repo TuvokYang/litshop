@@ -106,6 +106,75 @@ describe('scoped library through its Angular UI', () => {
     expect(element.querySelector('button.lit-row, .library-more')).toBeNull();
     expect(q('.lit-row').tagName).toBe('DIV');
   });
+  it('retires a changed record revision and old next-page capability without moving outside focus',async()=>{
+    const {fixture,q,intents,element}=await mounted();
+    const oldRow=q<HTMLButtonElement>('.lit-row'),oldNext=q<HTMLButtonElement>('.library-next');
+    const outside=document.createElement('button');document.body.append(outside);
+    try {
+      oldRow.focus();expect(document.activeElement).toBe(oldRow);
+      const replacement={...article,revision:'42'};
+      // Host state changes before Angular renders: old controls must never
+      // retarget the same ID under a newer revision or a retired page.
+      expect(fixture.componentInstance.applyHostMessage(wrap({...page,viewRevision:5,items:[replacement],hasMore:false}))).toBe(true);
+      oldRow.click();oldNext.click();expect(intents).toEqual([]);
+      await fixture.whenStable();expect(q('.lit-row')).not.toBe(oldRow);
+      expect(element.querySelector('.library-next')).toBeNull();expect(document.activeElement).not.toBe(oldRow);
+      oldRow.click();oldNext.click();expect(intents).toEqual([]);
+      outside.focus();
+      expect(fixture.componentInstance.applyHostMessage(wrap({...page,viewRevision:6,items:[replacement],hasMore:false}))).toBe(true);
+      await fixture.whenStable();expect(document.activeElement).toBe(outside);
+      q<HTMLButtonElement>('.lit-row').click();expect(intents).toHaveLength(1);
+      expect(intents[0]).toMatchObject({expectedViewRevision:6,command:{kind:'select_item',itemId:article.id,expectedRevision:'42'}});
+    }finally{outside.remove()}
+  });
+  it('renders exact metadata and addable fields, never fills absent or read-only fields, localizes only item type labels',async()=>{
+    const editable:LibrarySnapshot={...page,pageListing:undefined,query:undefined,canReviewMetadata:true,selectedItemId:article.id,
+      detail:{summary:article,creators:['Author'],date:'2026',doi:'',attachments:2,notes:1,annotations:0,
+       manifestSha256:manifest,editable:{title:article.title,creators:['Author'],date:'2026',tags:['Research'],collections:[],doi:''}}};
+    const {fixture,q,element,intents}=await mounted(editable);
+    const metadata=()=>[...element.querySelectorAll('.shared-library-inspector dl dt')].map(node=>node.textContent?.trim());
+    expect(metadata()).toEqual(['Title','Authors','Date','Tags']);
+    expect([...element.querySelectorAll('.library-field .library-value')].map(node=>node.textContent?.trim())).toEqual(['Article','Author','2026','Research']);
+    q<HTMLButtonElement>('button[aria-haspopup="menu"]').click();await fixture.whenStable();
+    expect([...element.querySelectorAll('[role="menuitem"]')].map(node=>node.textContent?.trim())).toEqual(['Publication','Type','DOI','URL','Abstract','Collections']);
+    const doi=[...element.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(node=>node.textContent?.trim()==='DOI')!;
+    doi.click();await fixture.whenStable();
+    expect(intents).toHaveLength(1);expect(intents[0]?.command).toEqual({kind:'review_field',itemId:article.id,expectedRevision:article.revision,expectedManifestSha256:manifest,field:'doi',action:'add'});
+    expect(metadata()).toEqual(['Title','Authors','Date','Tags']); // no optimistic insert
+    const readonly:LibrarySnapshot={...editable,viewRevision:5,locale:'zh-CN',canReviewMetadata:false,
+      detail:{summary:article,creators:[],itemType:'journalArticle',attachments:2,notes:0,annotations:1}};
+    expect(fixture.componentInstance.applyHostMessage(wrap(readonly))).toBe(true);await fixture.whenStable();
+    expect(metadata()).toEqual(['标题','类型']);
+    expect([...element.querySelectorAll('.library-field .library-value')].map(node=>node.textContent?.trim())).toEqual(['Article','期刊论文']);
+    expect(element.querySelector('.library-add-menu,.library-field button')).toBeNull();
+    // A malformed owner pushes neither guessed metadata nor raw path.
+    expect(fixture.componentInstance.applyHostMessage(wrap({...readonly,viewRevision:6,detail:{...readonly.detail!,path:'/private'} as LibrarySnapshot['detail']}))).toBe(false);
+    expect(metadata()).toEqual(['标题','类型']);expect(intents).toHaveLength(1);
+    expect(fixture.componentInstance.applyHostMessage(wrap({...readonly,viewRevision:6,detail:{...readonly.detail!,itemType:'unmappedCustomType'}}))).toBe(true);
+    await fixture.whenStable();expect([...element.querySelectorAll('.library-field .library-value')].map(n=>n.textContent?.trim())).toEqual(['Article','unmappedCustomType']);
+  });
+  it('retains sealed archive fact distinctions and allows truthful sparse continuation without ordinary fallback',async()=>{
+    const sparse:LibrarySnapshot={viewRevision:4,locale:'en-US',mode:'list_detail',items:[],canSelect:true,canSearch:false,canReviewMetadata:false,hasMore:true,resultListing:true};
+    const {fixture,q,intents,element}=await mounted(sparse);
+    expect(element.querySelector('.library-empty')?.textContent).toContain('No verified results on this page. Continue to the next page.');
+    expect(element.querySelector('.lit-row,input[type=search],.library-add-menu')).toBeNull();
+    q<HTMLButtonElement>('.library-next').click();expect(intents[0]?.command).toEqual({kind:'load_more'});
+    const result={itemRevision:article.revision,completedTasks:2,invalidatedTasks:1,doneTodos:3,invalidatedTodos:1,pendingTodos:1,runningTodos:1,
+      fileRoles:[{role:'final_report',count:1},{role:'script',count:1}],attachedRefs:1,missingRefs:1,detachedRefs:1,referenceVersions:5,
+      remoteWorkspaceSnapshotRecorded:true,residentService:{status:'failed',attemptCount:'3',reservedBeforeFirstLaunch:false}} as const;
+    const sealed:LibrarySnapshot={...sparse,viewRevision:5,locale:'zh-CN',items:[article],hasMore:false,selectedItemId:article.id,
+      detail:{summary:article,creators:[],itemType:'researchResult',attachments:2,notes:0,annotations:0,
+      researchResult:{...result,fileRoles:[...result.fileRoles]}}};
+    expect(fixture.componentInstance.applyHostMessage(wrap(sealed))).toBe(true);await fixture.whenStable();
+    const archive=()=>q<HTMLElement>('.library-result-summary').textContent??'';
+    for(const literal of ['封存成果','失败','不代表科学验证通过','不表示当前可用','未结束运行记录 1','关联 1','失联 1','历史版本 5'])expect(archive()).toContain(literal);
+    expect(element.querySelector('.library-next,.library-field button,.library-add-menu,input[type=search],iframe,object')).toBeNull();
+    expect(fixture.componentInstance.applyHostMessage(wrap({...sealed,viewRevision:6,canReviewMetadata:true}))).toBe(false);
+    expect(archive()).toContain('不代表科学验证通过');
+    const reserved={...sealed,viewRevision:6,locale:'en-US' as const,detail:{...sealed.detail!,researchResult:{...sealed.detail!.researchResult!,residentService:{status:'pending' as const,attemptCount:'0',reservedBeforeFirstLaunch:true}}}};
+    expect(fixture.componentInstance.applyHostMessage(wrap(reserved))).toBe(true);await fixture.whenStable();
+    expect(archive()).toContain('Reserved, not started');expect(intents).toHaveLength(1);
+  });
   it('scopes metadata review to the current manifest, supports Escape, and leaves commits to the host', async () => {
     const inspect: LibrarySnapshot = {...page, pageListing:undefined, canReviewMetadata:true,
       selectedItemId:article.id, detail:{summary:article, creators:[], editable:{title:article.title,creators:[],tags:[],collections:[]},

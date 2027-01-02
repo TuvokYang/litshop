@@ -51,8 +51,10 @@ export class AgentSettingsStore {
     }:undefined;
     const rules=s&&module==='rules'&&this.owner?(['global','research','task'] as const).map(level=>{
       const layer=s.ownerRules?.find(r=>r.level===level),zh=lang==='zh-CN';
-      return {key:level,label:(level==='research'?(zh?'研究':'Research'):t[level])+ (layer?.title?' · '+layer.title:''),
-        info:layer?(zh?'已保存版本 ':'Saved revision ')+layer.savedRevision+' · '+(zh?'只读':'Read only'):(zh?'未选中或不可读':'Not selected or unavailable'),rules:layer?.rules??[]};
+      const edit=level==='global'&&layer&&this.nativeForm&&!this.readOnly&&s.nativeGlobalRules===true?
+        btn(zh?'编辑':'Edit',s,{kind:'review_global_rules',savedRevision:layer.savedRevision},busy):undefined;
+      return {key:level,edit,label:(level==='research'?(zh?'研究':'Research'):t[level])+ (layer?.title?' · '+layer.title:''),
+        info:layer?(zh?'已保存版本 ':'Saved revision ')+layer.savedRevision+' · '+(edit?(zh?'全局默认':'Global default'):(zh?'只读':'Read only')):(zh?'未选中或不可读':'Not selected or unavailable'),rules:layer?.rules??[]};
     }):undefined;
     const policy=s?.scope?.workspaceId&&s.workspacePolicy!==undefined?s.workspacePolicy.map(row=>({
       key:row.operation,label:operationNames[lang][row.operation],

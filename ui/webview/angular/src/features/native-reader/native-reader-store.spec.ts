@@ -132,6 +132,39 @@ describe('scoped private native reader presentation adapter (not physical reader
   }finally{vi.useRealTimers();}
  });
 
+ it('rejects malformed actual owner edges, consumes before a synchronous post and ignores an old result or death callback',()=>{
+  let deliver:((raw:unknown)=>void)|undefined,closed=0,reentered:boolean|undefined;
+  const sent:NativeReaderOpen[]=[];
+  let serial=0;let store:NativeReaderStore;
+  const port:NativeReaderOwnerPort={subscribe(callback){deliver=callback;return()=>{closed++;}},
+   postMessage(wire){sent.push(wire);
+    if(wire.requestId===1)reentered=store.openDocument(serial,pdf,{isTrusted:true});
+   }};
+  TestBed.configureTestingModule({providers:[NativeReaderStore,{provide:NATIVE_READER_OWNER_PORT,useValue:port}]});
+  store=TestBed.inject(NativeReaderStore);
+  const edge=(raw:unknown)=>deliver!(raw);
+  edge({version:1,type:'workbench.reader.ready',extra:true});expect(store.connected()).toBe(false);
+  edge({version:1,type:'workbench.reader.ready'});const firstEpoch=store.readinessEpoch();
+  const first=store.beginSelection(listing,intent)!;serial=first.serial;
+  store.completeSelection(first,response);
+  edge({version:1,type:'workbench.reader.clear',extra:true});expect(store.view()?.serial).toBe(serial);
+  expect(store.openDocument(serial,pdf,{isTrusted:true})).toBe(true);expect(reentered).toBe(false);expect(sent).toHaveLength(1);
+  edge({version:1,type:'workbench.reader.result',requestId:1,outcome:'admitted',path:'/private'});expect(store.opening()).toBe(true);
+  edge({version:1,type:'workbench.reader.ready'});expect(store.readinessEpoch()).toBeGreaterThan(firstEpoch);
+  expect(store.view()).toBeNull();expect(store.openDocument(serial,pdf,{isTrusted:true})).toBe(false);
+  const next=store.beginSelection(listing,intent)!;
+  const newer={...response,snapshot:{...response.snapshot,nativeReader:{...nativeReader,owner:'321e1794-9eeb-4f19-b41a-1aa1ac00c493',viewRevision:13}}};
+  store.completeSelection(next,newer);expect(store.openDocument(next.serial,pdf,{isTrusted:true})).toBe(true);
+  edge({version:1,type:'workbench.reader.result',requestId:1,outcome:'rejected'});expect(store.opening()).toBe(true);expect(store.admission()).toBeNull();
+  edge({version:1,type:'workbench.reader.result',requestId:2,outcome:'admitted'});expect(store.admission()).toBe('admitted');expect(store.opening()).toBe(false);
+  expect(store.openDocument(next.serial,pdf,{isTrusted:true})).toBe(false);expect(sent.map(wire=>wire.requestId)).toEqual([1,2]);
+  TestBed.resetTestingModule();expect(closed).toBe(1);
+  // Deliberately call a callback kept by the fake boundary after unsubscribe.
+  // A late WebView IPC event must not revive the destroyed service.
+  edge({version:1,type:'workbench.reader.ready'});expect(store.connected()).toBe(false);expect(store.view()).toBeNull();
+  expect(store.beginSelection(listing,intent)).toBeUndefined();expect(sent).toHaveLength(2);
+ });
+
  it('binds private saved records to the exact independently numbered local presentation only',()=>{
   const {store,edge}=setup();edge('ready');
   const ticket=store.beginSelection(listing,intent)!;

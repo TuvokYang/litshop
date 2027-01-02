@@ -86,6 +86,7 @@ export interface SettingsSnapshot {
   addAgentChoices?:AddAgentChoice[];
   nativeMcpManager?:true;
   nativeGlobalBuiltin?:true;
+  nativeGlobalRules?:true;
   mcpPresets?:SavedMcpPreset[];
   ownerRules?:OwnerRuleLayer[];
   version:1;viewId:string;revision:number;locale:'zh-CN'|'en-US';scope?:ScopeIdentity;
@@ -105,6 +106,7 @@ export type SettingsCommand=
  |{kind:'open_mcp_manager'}
  // Native-only local draft signal; not an IPC write command.
  |{kind:'review_global_builtin';resourceId:string;resourceRevision:number;enabled:boolean}
+ |{kind:'review_global_rules';savedRevision:string}
  |{kind:'edit_profile'|'delete_profile';profileId:string;profileRevision:number}
  |{kind:'set_role';profileId:string;profileRevision:number;role:AgentRole;enabled:boolean}
  |{kind:'set_workspace_policy';operation:PolicyOperation;scope:'inside'|'outside';enabled:boolean}
@@ -214,10 +216,12 @@ function builtinResource(row:ResourceRow,revision:number):boolean{
    !row.editable&&row.applied===undefined&&row.effective===row.selected&&!!row.name.trim();
 }
 export function decodeAgentSettings(value:unknown,ownerChannel:boolean,nativeForm=false):SettingsSnapshot|undefined {
-  if(!only(value,['version','viewId','revision','locale','scope','profiles','roleBindings','resources','workspacePolicy','capabilities','pending','ownerRules','mcpPresets','addAgentChoices','nativeMcpManager','nativeGlobalBuiltin'])||value.version!==1||!id(value.viewId)||!pos(value.revision)||!one(value.locale,['zh-CN','en-US'])||!opt(value.scope,identity)||!opt(value.profiles,x=>rows(x,64,profile,'id'))||!opt(value.roleBindings,x=>rows(x,256,roleBinding,'id'))||!opt(value.resources,x=>rows(x,1536,resource,'id'))||!opt(value.workspacePolicy,x=>rows(x,6,workspace,'operation'))||!only(value.capabilities,capabilityKeys)||!capabilityKeys.every(k=>bool((value.capabilities as Record<string,unknown>)[k]))||!opt(value.pending,pending)||value.ownerRules!==undefined&&(!ownerChannel||!rows(value.ownerRules,3,validOwnerRuleLayer,'level')))return;
+  if(!only(value,['version','viewId','revision','locale','scope','profiles','roleBindings','resources','workspacePolicy','capabilities','pending','ownerRules','mcpPresets','addAgentChoices','nativeMcpManager','nativeGlobalBuiltin','nativeGlobalRules'])||value.version!==1||!id(value.viewId)||!pos(value.revision)||!one(value.locale,['zh-CN','en-US'])||!opt(value.scope,identity)||!opt(value.profiles,x=>rows(x,64,profile,'id'))||!opt(value.roleBindings,x=>rows(x,256,roleBinding,'id'))||!opt(value.resources,x=>rows(x,1536,resource,'id'))||!opt(value.workspacePolicy,x=>rows(x,6,workspace,'operation'))||!only(value.capabilities,capabilityKeys)||!capabilityKeys.every(k=>bool((value.capabilities as Record<string,unknown>)[k]))||!opt(value.pending,pending)||value.ownerRules!==undefined&&(!ownerChannel||!rows(value.ownerRules,3,validOwnerRuleLayer,'level')))return;
   const s=value as unknown as SettingsSnapshot,c=s.capabilities;
   if(Object.hasOwn(value,'nativeGlobalBuiltin')&&(!ownerChannel||!nativeForm||value.nativeGlobalBuiltin!==true||s.scope!==undefined||
      c.editResource||!s.resources?.length||s.resources.length>16||s.resources.some(row=>!builtinResource(row,s.revision))))return;
+  if(Object.hasOwn(value,'nativeGlobalRules')&&(!ownerChannel||!nativeForm||value.nativeGlobalRules!==true||s.scope!==undefined||
+    c.editResource||s.ownerRules?.length!==1||s.ownerRules[0]?.level!=='global'))return;
   if(Object.hasOwn(value,'nativeMcpManager')&&(!ownerChannel||!nativeForm||value.nativeMcpManager!==true||s.scope!==undefined))return;
   if(value.addAgentChoices!==undefined&&(!ownerChannel||!nativeForm||s.scope!==undefined||!c.addProfile||
     !rows(value.addAgentChoices,5,x=>only(x,['preset','status'])&&one(x.preset,addAgentPresets)&&
@@ -248,7 +252,7 @@ export function decodeNativeAgentSettingsOwnerSnapshot(raw:unknown):SettingsSnap
 }
 export function decodeNativeAgentSettingsReadOnlySnapshot(raw:unknown):SettingsSnapshot|undefined{
  const next=decodeNativeAgentSettingsOwnerSnapshot(raw);
- return next&&next.nativeMcpManager===undefined&&next.nativeGlobalBuiltin===undefined&&next.addAgentChoices===undefined&&Object.values(next.capabilities).every(value=>value===false)?next:undefined;
+ return next&&next.nativeMcpManager===undefined&&next.nativeGlobalBuiltin===undefined&&next.nativeGlobalRules===undefined&&next.addAgentChoices===undefined&&Object.values(next.capabilities).every(value=>value===false)?next:undefined;
 }
 const sameIdentity=(a:ScopeIdentity|undefined,b:ScopeIdentity|undefined)=>
   a===undefined?b===undefined:b!==undefined&&a.projectId===b.projectId&&a.generation===b.generation&&a.workspaceId===b.workspaceId&&a.taskId===b.taskId&&a.taskRevision===b.taskRevision;
@@ -261,6 +265,8 @@ export function matchSettingsIntent(s:SettingsSnapshot,value:unknown,ownerChanne
   const c=value.command,cap=s.capabilities;
   if(c.kind==='add_profile'&&cap.addProfile&&only(c,['kind']))return c as SettingsCommand;
   if(c.kind==='add_profile_preset'&&nativeForm&&cap.addProfile&&s.scope===undefined&&only(c,['kind','preset'])&&s.addAgentChoices?.some(x=>x.preset===c.preset))return c as SettingsCommand;
+  if(c.kind==='review_global_rules'&&nativeForm&&s.scope===undefined&&s.nativeGlobalRules===true&&!cap.editResource&&
+     only(c,['kind','savedRevision'])&&s.ownerRules?.length===1&&s.ownerRules[0]?.level==='global'&&c.savedRevision===s.ownerRules[0]?.savedRevision)return c as SettingsCommand;
   if(c.kind==='review_global_builtin'&&nativeForm&&s.scope===undefined&&s.nativeGlobalBuiltin===true&&!cap.editResource&&
      only(c,['kind','resourceId','resourceRevision','enabled'])&&bool(c.enabled)){
     const row=s.resources?.find(row=>row.id===c.resourceId&&row.revision===c.resourceRevision&&builtinResource(row,s.revision));

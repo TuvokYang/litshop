@@ -1,7 +1,7 @@
 //! The native UI bridge has already scrubbed and verified the real device
 //! projection. This second gate extracts only its closed handoff authority;
 //! it does not accept a renderer snapshot, a raw profile or a path.
-use crate::protocol::{SettingsCapabilities,SettingsProfile,SettingsProjection,MAX_SETTINGS_SNAPSHOT,settings_role,settings_builtin_id};
+use crate::protocol::{SettingsCapabilities,SettingsProfile,SettingsProjection,MAX_SETTINGS_SNAPSHOT,settings_role,settings_builtin_id,settings_owner_rule_revision,settings_owner_rule_rows};
 use serde_json::Value;
 use std::collections::{BTreeMap,BTreeSet};
 fn fields(v:&Value,names:&[&str])->bool{v.as_object().is_some_and(|m|m.keys().all(|k|names.contains(&k.as_str())))}
@@ -32,7 +32,7 @@ fn safe_probe_label(kind:&str,value:&str)->bool{
 pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
  if bytes.is_empty()||bytes.len()>MAX_SETTINGS_SNAPSHOT-2048{return None}
  let v:Value=serde_json::from_slice(bytes).ok()?;
- if !fields(&v,&["version","viewId","revision","locale","profiles","capabilities","resources","ownerRules","mcpPresets","addAgentChoices","nativeMcpManager","nativeGlobalBuiltin"])||
+ if !fields(&v,&["version","viewId","revision","locale","profiles","capabilities","resources","ownerRules","mcpPresets","addAgentChoices","nativeMcpManager","nativeGlobalBuiltin","nativeGlobalRules"])||
   v.get("version")?.as_u64()?!=1||!matches!(v.get("locale")?.as_str()?,"zh-CN"|"en-US"){return None}
  let c=v.get("capabilities")?;if !fields(c,&["addProfile","editProfile","deleteProfile","editRoles","editResource","editWorkspacePolicy","reviewPending"])||
   c.as_object()?.len()!=7||c.get("editResource")?.as_bool()?||c.get("editWorkspacePolicy")?.as_bool()?||c.get("reviewPending")?.as_bool()?{return None}
@@ -81,7 +81,17 @@ pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
   }
  }
  if global_builtin&&global_builtins.is_empty(){return None}
- if let Some(r)=v.get("ownerRules"){let rows=r.as_array()?;if rows.len()>1||rows.iter().any(|x|!fields(x,&["level","savedRevision","rules"])||x.get("level").and_then(Value::as_str)!=Some("global")){return None}}
+ let rules_layer=if let Some(r)=v.get("ownerRules"){
+  let rows=r.as_array()?;if rows.len()>1{return None}
+  if let Some(x)=rows.first(){
+   if !fields(x,&["level","savedRevision","rules"])||x.as_object()?.len()!=3||x.get("level")?.as_str()? !="global"{return None}
+   let revision=settings_owner_rule_revision(x.get("savedRevision")?.as_str()?)?;
+   let rules=x.get("rules")?.as_array()?.iter().map(|s|s.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
+   if !settings_owner_rule_rows(&rules)||(revision==0&&!rules.is_empty()){return None}
+   Some((revision,rules))
+  }else{None}
+ }else{None};
+ let global_rules=match v.get("nativeGlobalRules"){None=>None,Some(Value::Bool(true))=>Some(rules_layer?),_=>return None};
  if let Some(r)=v.get("mcpPresets"){let rows=r.as_array()?;if rows.len()>64||rows.iter().any(|x|!fields(x,&["name","kind","state"])||x.get("kind").and_then(Value::as_str)!=Some("outbound")||x.get("state").and_then(Value::as_str)!=Some("saved")){return None}}
  let mut add_presets=BTreeSet::new();
  if let Some(value)=v.get("addAgentChoices"){
@@ -94,7 +104,7 @@ pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
    if !add_presets.insert(preset.to_owned()){return None}
   }
  }
- let projection=SettingsProjection{view_id:v.get("viewId")?.as_str()?.into(),revision:v.get("revision")?.as_u64()?,profiles,capabilities,add_presets,global_builtins};
+ let projection=SettingsProjection{view_id:v.get("viewId")?.as_str()?.into(),revision:v.get("revision")?.as_u64()?,profiles,capabilities,add_presets,global_builtins,global_rules};
  Some((v,projection))
 }
 #[cfg(test)]mod tests{
@@ -152,4 +162,17 @@ pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
   assert!(parse(&absent).unwrap().1.global_builtins.is_empty());
  }
 
+
+ #[test]fn owner_rules_write_marker_requires_one_real_global_revision(){
+  let v=json!({"version":1,"viewId":"view-1","revision":1,"locale":"zh-CN","profiles":[],
+  "capabilities":{"addProfile":false,"editProfile":false,"deleteProfile":false,"editRoles":false,"editResource":false,"editWorkspacePolicy":false,"reviewPending":false},
+  "nativeGlobalRules":true,"ownerRules":[{"level":"global","savedRevision":"0","rules":[]}]});
+  let parse=|v:&Value|checked_snapshot(&serde_json::to_vec(v).unwrap());
+  assert_eq!(parse(&v).unwrap().1.global_rules,Some((0,vec![])));
+  let mut bad=v.clone();bad["ownerRules"][0]["level"]=json!("task");assert!(parse(&bad).is_none());
+  let mut bad=v.clone();bad["ownerRules"][0]["rules"]=json!(["Invented revision zero"]);assert!(parse(&bad).is_none());
+  let mut bad=v.clone();bad["ownerRules"][0]["savedRevision"]=json!(0);assert!(parse(&bad).is_none());
+  let mut bad=v.clone();bad.as_object_mut().unwrap().remove("ownerRules");assert!(parse(&bad).is_none());
+  let mut read=v.clone();read.as_object_mut().unwrap().remove("nativeGlobalRules");assert!(parse(&read).unwrap().1.global_rules.is_none());
+ }
 }

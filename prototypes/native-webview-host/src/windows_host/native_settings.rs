@@ -6,7 +6,7 @@ use super::{denied,exact_hwnd,rect,response,failure,install_filters,ProvisionalV
 use super::native_menu::{bounded_text,no_additional_objects};
 use super::owner_guard::{NativePin,OwnerState,PrivateContainer,SurfacePermit,OwnerBinding};
 use super::native_settings_snapshot::checked_snapshot;
-use crate::protocol::{self,SettingsGate,SettingsRequest,SettingsReview,SettingsDefaultsResult,SettingsGlobalBuiltinResult,parse_settings_request,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT};
+use crate::protocol::{self,SettingsGate,SettingsRequest,SettingsReview,SettingsDefaultsResult,SettingsGlobalBuiltinResult,SettingsGlobalRulesResult,parse_settings_request,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT};
 use raw_window_handle::HasWindowHandle;
 use serde_json::json;
 use std::{borrow::Cow,cell::{Cell,RefCell},rc::Rc,sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
@@ -209,12 +209,27 @@ impl SettingsSurface{
   lane.queue=Some(SettingsJob{request:SettingsRequest::Read{binding},body:None,ticket:Arc::new(()),live:Arc::new(AtomicBool::new(true)),permit,deadline:Instant::now()+TTL});
   Ok(true)
  }
+ pub fn complete_global_rules(&mut self,job:SettingsJob,result:SettingsGlobalRulesResult)->Result<bool>{
+  let SettingsRequest::Review{review,..}=job.request()else{return Ok(false)};
+  if !result.matches(review)||!self.lane.borrow().exact(&job)||!self.lane.borrow().gate.review_current(review){return Ok(false)}
+  let review=review.clone();let binding=self.lane.borrow().gate.binding().to_owned();
+  let value=json!({"version":1,"type":"agent.settings.owner.global-rules-result","binding":binding,"viewId":review.view_id,"requestId":review.request_id,
+    "outcome":match result{SettingsGlobalRulesResult::Applied=>"applied",SettingsGlobalRulesResult::Rejected=>"rejected",SettingsGlobalRulesResult::Uncertain=>"uncertain"}});
+  let Some(view)=self.view.as_ref()else{return Ok(false)};let _call=self.owner.call(false)?;
+  if !post(view,value)?{self.lane.borrow_mut().retire();return Ok(false)}
+  let mut lane=self.lane.borrow_mut();
+  if !lane.consume(&job)||!lane.gate.global_rules_result(&review,result){lane.retire();return Ok(false)}
+  let Some(permit)=lane.owner.read_permit()else{lane.retire();return Ok(false)};
+  let binding=lane.gate.binding().to_owned();
+  lane.queue=Some(SettingsJob{request:SettingsRequest::Read{binding},body:None,ticket:Arc::new(()),live:Arc::new(AtomicBool::new(true)),permit,deadline:Instant::now()+TTL});
+  Ok(true)
+ }
  /// Host already holds the exact existing bridge's move-only form receipt.
  /// Consume projection, conceal real HWND before the caller dispatches native
  /// form, and never let a renderer-supplied token authorize persistence.
  pub fn conceal_for_review(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,job:SettingsJob)->Result<bool>{
   let SettingsRequest::Review{review,..}=job.request()else{return Ok(false)};
-  if matches!(&review.command,protocol::SettingsCommand::ApplyProfileDefaults{..}|protocol::SettingsCommand::ApplyProfileConfiguration{..}|protocol::SettingsCommand::ApplyGlobalBuiltin{..}){return Ok(false)}
+  if matches!(&review.command,protocol::SettingsCommand::ApplyProfileDefaults{..}|protocol::SettingsCommand::ApplyProfileConfiguration{..}|protocol::SettingsCommand::ApplyGlobalBuiltin{..}|protocol::SettingsCommand::ApplyGlobalRules{..}){return Ok(false)}
   self.check(window,owner)?;
   if !self.lane.borrow().exact(&job)||!self.lane.borrow().gate.review_current(review){return Ok(false)}
   let review=review.clone();

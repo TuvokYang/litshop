@@ -21,7 +21,10 @@ const normalize=(v:string)=>v.replace(/([\d.])K\b/g,'$1k');
 function exactHistory(s:Snapshot,h:History|null|undefined,c:CoordinatorSnapshot|null|undefined):History|undefined{
  if(!h||h.projectId!==s.projectId||h.viewRevision!==s.revision)return;
  if('taskId'in h&&h.taskId===s.taskId&&s.progress?.selection==='task'&&h.generation===s.progress.projectGeneration&&h.attemptId===s.progress.lastAttemptId&&s.progress.attempts?.some(a=>a.id===h.attemptId))return h;
- if('conversationId'in h&&c?.main&&s.taskId===c.main.conversationId&&c.projectId===s.projectId&&c.viewRevision===s.revision&&c.generation===h.generation&&c.main.conversationId===h.conversationId&&c.main.revision===h.mainRevision)return h;
+ if('conversationId'in h&&c?.main&&c.projectId===s.projectId&&c.viewRevision===s.revision&&c.generation===h.generation&&c.main.conversationId===h.conversationId&&c.main.revision===h.mainRevision&&(
+   s.progress===undefined&&s.taskId===c.main.conversationId||
+   s.progress?.selection==='project'&&s.progress.projectGeneration===c.generation&&(s.taskId===s.projectId||s.taskId===c.main.conversationId)
+ ))return h;
  return;
 }
 /** Native/preview owners have already decoded snapshots. Recheck exact

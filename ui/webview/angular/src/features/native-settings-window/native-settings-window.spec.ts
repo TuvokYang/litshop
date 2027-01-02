@@ -3,6 +3,7 @@ import {afterEach,describe,it,expect,vi} from 'vitest';
 import {agentRoles,decodeAgentSettings,decodeNativeAgentSettingsReadOnlySnapshot,decodeNativeAgentSettingsOwnerSnapshot,matchSettingsIntent} from '../../../../src/agent-settings-contract.js';
 import {matchNativeDefaults,matchNativeProbe,type NativeDefaultsIntent,type NativeProbeIntent} from './native-profile-defaults';
 import {matchNativeGlobalBuiltin,type NativeGlobalBuiltinIntent} from './native-global-builtin';
+import {matchNativeGlobalRules,type NativeGlobalRulesIntent} from './native-global-rules';
 import type {SettingsSnapshot,SettingsIntent} from '../../../../src/agent-settings-contract.js';
 import {NATIVE_SETTINGS_WINDOW_OWNER,NativeSettingsWindowOwner,prepareNativeSettingsWindowOwner,NATIVE_SETTINGS_WINDOW_URL} from './native-settings-window-owner';
 import {NativeSettingsWindow} from './native-settings-window';
@@ -500,6 +501,60 @@ describe('Dedicated native packaged Global builtin preference Apply',()=>{
   f.emit(actualResult(id(41),'applied'));await settle();expect(f.owner.phase()).toBe('refreshing');expect(f.owner.snapshot()).toBeNull();
   const actual:SettingsSnapshot={...state,viewId:id(42),revision:2,resources:[{...resource,revision:2,selected:false,effective:false}]};
   f.emit(snapshot(actual));await settle();expect(f.owner.snapshot()).toEqual(actual);expect(f.sent).toHaveLength(2);
+  instance.destroy();
+ });
+});
+
+describe('Dedicated native global Rules Apply',()=>{
+ const state:SettingsSnapshot={...initial,nativeGlobalRules:true,ownerRules:[{level:'global',savedRevision:'7',rules:['Original']}]};
+ const local=(requestId:string)=>intent(state,requestId,{kind:'review_global_rules',savedRevision:'7'});
+ const apply=(requestId:string,rules=['Exact new rule']):NativeGlobalRulesIntent=>({version:1,type:'agent.settings.review',viewId:state.viewId,expectedRevision:state.revision,requestId,
+  command:{kind:'apply_global_rules',savedRevision:'7',rules}});
+ const result=(requestId:string,outcome:'applied'|'rejected'|'uncertain')=>({version:1,type:'agent.settings.owner.global-rules-result',binding,viewId:state.viewId,requestId,outcome});
+ it('isolates native rule review, rejects stale/foreign/invalid rows, and settles only the matching actual result',()=>{
+  expect(decodeAgentSettings(state,true)).toBeUndefined();expect(decodeNativeAgentSettingsOwnerSnapshot(state)).toEqual(state);
+  expect(decodeNativeAgentSettingsOwnerSnapshot({...state,ownerRules:[]})).toBeUndefined();
+  expect(decodeNativeAgentSettingsReadOnlySnapshot({...state,capabilities:{editProfile:false,editRoles:false,deleteProfile:false,addProfile:false,editResource:false,editWorkspacePolicy:false,reviewPending:false}})).toBeUndefined();
+  expect(matchSettingsIntent(state,local(id(70)),true)).toBeUndefined();
+  expect(matchSettingsIntent(state,apply(id(70)),true,true)).toBeUndefined();
+  expect(matchNativeGlobalRules(state,apply(id(70)))).toEqual(apply(id(70)).command);
+  for(const rules of [['Original'],[' '],['中'.repeat(342)],Array(9).fill('row'),['\u0000']])expect(matchNativeGlobalRules(state,apply(id(70),rules))).toBeUndefined();
+  for(const extra of [{scope:'global'},{savedRevision:'6'},{approved:true},{path:'private'}])
+   expect(matchNativeGlobalRules(state,{...apply(id(70)),command:{...apply(id(70)).command,...extra}})).toBeUndefined();
+  const f=fixture();f.emit(ready());f.owner.start();f.emit(snapshot(state));unitActualActivation(f.owner);const epoch=f.owner.epoch();
+  expect(f.owner.request(local(id(70)),click(),epoch)).toBe(false);
+  expect(f.owner.request(apply(id(70)),click(),epoch)).toBe(true);expect(f.owner.phase()).toBe('applying');
+  expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:apply(id(70))});
+  f.emit(defaultsResult('applied',id(70)));f.emit(ended(state.viewId,id(70)));f.emit({...result(id(70),'applied'),type:'agent.settings.owner.global-builtin-result'});f.emit(result(id(71),'applied'));
+  expect(f.owner.result()).toBeNull();expect(f.owner.phase()).toBe('applying');
+  f.emit(result(id(70),'uncertain'));expect(f.owner.result()).toBe('uncertain');expect(f.owner.phase()).toBe('refreshing');
+  f.emit(result(id(70),'applied'));expect(f.owner.result()).toBe('uncertain');
+  const fresh:SettingsSnapshot={...state,viewId:id(72),revision:2,ownerRules:[{level:'global',savedRevision:'8',rules:['Exact new rule']}]};
+  f.emit(snapshot(fresh));expect(f.owner.snapshot()).toEqual(fresh);expect(f.sent).toHaveLength(2);
+  expect(f.owner.request(apply(id(70)),click(),epoch)).toBe(false);f.owner.dispose();
+ });
+ it('actual Angular Rules modal retains old saved text until Apply/readback, and Cancel does not write',async()=>{
+  supplyDialogPlatform();const f=fixture();f.emit(ready());unitActualActivation(f.owner);
+  TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});
+  const instance=TestBed.createComponent(NativeSettingsWindow);const settle=async()=>{instance.detectChanges();await instance.whenStable();instance.detectChanges()};await settle();f.emit(snapshot(state));await settle();
+  const root=instance.nativeElement as HTMLElement;
+  [...root.querySelectorAll<HTMLButtonElement>('.agent-settings-nav button')].find(b=>b.textContent?.trim()==='Rules')!.click();await settle();
+  expect(root.querySelector('.agent-rule-text')?.textContent).toContain('Original');
+  expect([...root.querySelectorAll<HTMLButtonElement>('.agent-settings-actions button')].some(b=>b.textContent?.trim()==='Edit')).toBe(true);
+  const component=instance.componentInstance as unknown as {nativeIntent(e:{intent:SettingsIntent;activation:Event},epoch:number):void};
+  const open=(requestId:string)=>component.nativeIntent({intent:local(requestId),activation:click()},f.owner.epoch());
+  const dialog=()=>root.querySelector<HTMLDialogElement>('lit-native-global-rules-modal dialog')!;
+  const button=(name:string)=>Array.from(dialog().querySelectorAll<HTMLButtonElement>('.rules-actions button')).find(b=>b.textContent?.trim()===name)!;
+  const text=(value:string)=>{const input=dialog().querySelector<HTMLTextAreaElement>('textarea')!;input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));};
+  open(id(73));await settle();expect(dialog().open).toBe(true);expect(button('Apply').disabled).toBe(true);
+  text('Cancelled');await settle();expect(button('Apply').disabled).toBe(false);button('Cancel').click();await settle();
+  expect(dialog()).toBeNull();expect(f.sent).toHaveLength(1);expect(root.querySelector('.agent-rule-text')?.textContent).toContain('Original');
+  open(id(74));await settle();text('中'.repeat(342));await settle();expect(button('Apply').disabled).toBe(true);
+  text('Exact new rule');await settle();expect(button('Apply').disabled).toBe(false);button('Apply').click();await settle();
+  expect(dialog()).toBeNull();expect(f.owner.phase()).toBe('applying');expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:apply(id(74))});
+  f.emit(result(id(74),'applied'));await settle();expect(f.owner.snapshot()).toBeNull();
+  const fresh:SettingsSnapshot={...state,viewId:id(75),revision:2,ownerRules:[{level:'global',savedRevision:'8',rules:['Exact new rule']}]};
+  f.emit(snapshot(fresh));await settle();expect(f.owner.snapshot()).toEqual(fresh);expect(f.sent).toHaveLength(2);
   instance.destroy();
  });
 });

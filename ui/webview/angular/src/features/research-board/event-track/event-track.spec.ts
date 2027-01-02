@@ -157,3 +157,24 @@ describe('Angular event track DOM',()=>{
   expect(root.querySelectorAll('[data-event-key]')).toHaveLength(3);
  });
 });
+
+describe('event track owner interruption',()=>{
+ afterEach(()=>TestBed.resetTestingModule());
+ it('keyboard interrupts pending wheel and wrong pointer cannot move a real rail',async()=>{
+  const {store,clock}=setup();
+  expect(store.apply(batch(0,12,1),view(1))).toBe(true);await clock.step(RESERVE_MS);
+  store.ownerScroll(48);expect(store.scrollTop()).toBe(48);
+  expect(store.wheel(60,0)).toBe(true);await clock.step(130);
+  expect(store.scrollTop()).toBeGreaterThan(48);expect(store.scrollTop()).toBeLessThan(108);
+  expect(store.key('Escape',false)).toBe(false);
+  expect(store.key('Home',false)).toBe(true);expect(store.scrollTop()).toBe(0);
+  await clock.step(260);expect(store.scrollTop()).toBe(0);
+  const rail=store.rail()!;expect(store.startRail(7,rail.start,false)).toBe(true);
+  expect(store.moveRail(8,rail.end)).toBe(false);expect(store.releaseRail(8)).toBe(false);expect(store.scrollTop()).toBe(0);expect(store.dragging()).toBe(true);
+  expect(store.moveRail(7,rail.end)).toBe(true);expect(store.scrollTop()).toBe(rail.maximum);
+  expect(store.releaseRail(7)).toBe(true);expect(store.dragging()).toBe(false);
+  expect(store.key('ArrowUp',false)).toBe(true);expect(store.scrollTop()).toBeLessThan(rail.maximum);
+  expect(store.key('End',false)).toBe(true);expect(store.scrollTop()).toBe(rail.maximum);
+  const before=store.scrollTop();expect(store.moveRail(7,rail.start)).toBe(false);expect(store.scrollTop()).toBe(before);
+ });
+});

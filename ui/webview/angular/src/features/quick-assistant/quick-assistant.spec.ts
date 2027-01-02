@@ -99,6 +99,46 @@ describe('QuickAssistant with its private owner', () => {
     expect(test.root.querySelector('textarea')).toBeNull();
   });
 
+  it('keeps avatar, compact action order and live stop inside composer; exact reply and tool actions never become completion cards',async()=>{
+    const {root,fixture,apply,editor,enter,intents}=test;
+    const label=(name:string)=>root.querySelector<HTMLButtonElement>('button[aria-label="'+name+'"]');
+    const committed:QuickAssistantSnapshot['messages']=[{role:'user',text:'Question'},{role:'assistant',text:'<script>not executable</script>'}];
+    await apply(snapshot(1,{messages:committed}));
+    expect(root.querySelectorAll('.qa-history article')).toHaveLength(2);
+    expect(root.querySelector('[aria-label="助手回复"]')?.textContent).toBe('<script>not executable</script>');
+    expect(root.querySelector('.qa-history script')).toBeNull();
+    expect([...root.querySelectorAll('.qa-actions button')].map(node=>node.getAttribute('aria-label'))).toEqual(['引用','添加附件','新对话']);
+    expect(root.querySelector('.qa-header [aria-label="新对话"],.qa-actions [aria-label="发送"]')).toBeNull();
+    expect(root.querySelector('.qa-avatar img')?.getAttribute('src')).toMatch(/icons\/quick-assistant\.svg$/);
+    expect(root.querySelector('.qa-input-box [aria-label="发送"]')).toBe(label('发送'));
+    enter(editor(),'Ask');await fixture.whenStable();label('发送')!.click();
+    await apply(snapshot(2,{messages:[...committed,{role:'user',text:'Ask'}],phase:'running',canSend:false,canStop:true,canNew:false,canAttach:false,canReference:false,
+      activeText:'Actual progress',context:{used:0,size:32768},ack:{request:1,accepted:true}}));
+    expect(root.querySelector('[aria-label="正在回复"]')?.textContent).toBe('Actual progress');
+    expect(root.querySelector('[aria-label="助手回复"]')?.textContent).toBe('<script>not executable</script>');
+    expect(root.querySelector('.qa-context')?.getAttribute('aria-label')).toBe('上下文 0 / 32,768');
+    expect(root.querySelector('.qa-context-known')).not.toBeNull();
+    expect(label('新对话')?.disabled).toBe(true);expect(label('引用')?.disabled).toBe(true);expect(label('添加附件')?.disabled).toBe(true);
+    expect(label('发送')).toBeNull();
+    expect(root.querySelector('.qa-input-box [aria-label="暂停"]')).toBe(label('暂停'));
+    const stop=label('暂停')!;stop.click();stop.click();
+    expect(intents.map(i=>[i.operation,i.revision,i.request])).toEqual([['send',1,1],['stop',2,2]]);
+    // Genuine settlement does not insert a completion card or permit the
+    // detached rendered Stop to target a later round.
+    expect(fixture.componentInstance.applyHostSnapshot(snapshot(3,{ack:{request:2,accepted:true},messages:[...committed,{role:'user',text:'Ask'},{role:'assistant',text:'Final reply'}]}))).toBe(true);
+    stop.click();await fixture.whenStable();expect(intents).toHaveLength(2);
+    expect(root.querySelector('[aria-label="正在回复"]')).toBeNull();
+    expect([...root.querySelectorAll('[aria-label="助手回复"]')].at(-1)?.textContent).toBe('Final reply');
+    expect(root.querySelector('.completion,.api-result-card')).toBeNull();
+    label('引用')!.click();expect(intents[2]).toEqual({version:1,type:'quickAssistant.intent',binding,thread,revision:3,request:3,operation:'reference'});
+    await apply(snapshot(4,{ack:{request:3,accepted:true}}));
+    label('添加附件')!.click();expect(intents[3]).toEqual({version:1,type:'quickAssistant.intent',binding,thread,revision:4,request:4,operation:'attach'});
+    await apply(snapshot(5,{ack:{request:4,accepted:true}}));
+    label('新对话')!.click();expect(intents[4]).toEqual({version:1,type:'quickAssistant.intent',binding,thread,revision:5,request:5,operation:'new'});
+    await apply(snapshot(6,{thread:'new-actual-thread-0002',ack:{request:5,accepted:true}}));
+    expect(editor().value).toBe('');
+  });
+
   it('rejects an outdated rendered button instead of sending with newer authority', async () => {
     await test.apply(snapshot(5));
     test.enter(test.editor(), '一次');

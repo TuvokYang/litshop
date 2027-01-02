@@ -228,8 +228,9 @@ export class EventTrackStore implements OnDestroy{
  }
  releaseRail(id:number):boolean{if(this.drag?.id!==id)return false;this.drag=undefined;this.dragActive.set(false);return true;}
  key(key:string,shift:boolean):boolean{
-  const height=this.measured().height,top=this.scrollTop();
   if(!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Home','End',' '].includes(key))return false;
+  this.interruptOwner();
+  const height=this.measured().height,top=this.scrollTop();
   const delta=['ArrowDown','ArrowRight'].includes(key)?ROW_HEIGHT:['ArrowUp','ArrowLeft'].includes(key)?-ROW_HEIGHT:key==='PageDown'||key===' '&&!shift?height:-height;
   this.ownerScroll(key==='Home'?0:key==='End'?this.logicalExtent():top+delta);return true;
  }

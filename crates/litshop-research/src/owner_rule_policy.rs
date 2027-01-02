@@ -192,7 +192,11 @@ impl CommitProgress{
     #[cfg(test)]
     fn hook(&mut self,phase:CommitTestPhase)->Result<()>{if let Some(h)=self.hook.as_mut(){h(phase)?}Ok(())}
 }
-struct WriteAdmission<'a>{cancellation:&'a OwnerRuleEditCancellation,progress:&'a mut CommitProgress}
+struct WriteAdmission<'a>{cancellation:&'a OwnerRuleEditCancellation,progress:&'a mut CommitProgress,current:&'a dyn Fn()->bool}
+fn check_current(cancellation:&OwnerRuleEditCancellation,current:&dyn Fn()->bool)->Result<()>{
+    if !current(){let _=cancellation.cancel();}
+    cancellation.check()
+}
 
 struct Db{conn:Connection,path:PathBuf,root:CatalogRoot,identity:(u64,u64)}
 impl Db{
@@ -201,7 +205,7 @@ impl Db{
     }
     fn open_with_wait(path:&Path,root:&CatalogRoot,expected:Option<(u64,u64)>,wait:Duration,mut admission:Option<WriteAdmission<'_>>)->Result<Option<Self>>{
         let writable=admission.is_some();
-        if let Some(a)=admission.as_ref(){a.cancellation.check()?;}
+        if let Some(a)=admission.as_ref(){check_current(a.cancellation,a.current)?;}
         ensure!(identity(path,root)?==expected,"Owner rules store changed; reopen review");
         if expected.is_none()&&!writable{return Ok(None)}
         let created=expected.is_none();
@@ -211,7 +215,7 @@ impl Db{
             #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
             let a=admission.as_mut().context("Owner rule initialization requires reviewed writer")?;
             #[cfg(test)] a.progress.hook(CommitTestPhase::BeforeCreate)?;
-            root.verify(path)?;a.cancellation.check()?;
+            root.verify(path)?;check_current(a.cancellation,a.current)?;
             // Even a failed create/sync may leave a file. Track that
             // possibility before the first mutating system call.
             a.progress.catalog_initialization_attempted=true;
@@ -220,7 +224,7 @@ impl Db{
         }else{expected.context("Missing owner rules catalog")?};
         let current=identity(path,root)?.context("Owner rules store unavailable")?;
         ensure!(observed==current,"Owner rules store changed before open");
-        if let Some(a)=admission.as_ref(){a.cancellation.check()?;}
+        if let Some(a)=admission.as_ref(){check_current(a.cancellation,a.current)?;}
         let mode=if writable{OpenFlags::SQLITE_OPEN_READ_WRITE}else{OpenFlags::SQLITE_OPEN_READ_ONLY};
         let mut conn=Connection::open_with_flags(path,mode|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         ensure!(identity(path,root)?==Some(current),"Owner rules store changed during open");
@@ -229,16 +233,16 @@ impl Db{
         if writable{conn.pragma_update(None,"synchronous","FULL")?;}
         if created{
             let a=admission.as_mut().context("Owner rule initialization requires reviewed writer")?;
-            a.cancellation.check()?;
+            check_current(a.cancellation,a.current)?;
             let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            a.cancellation.check()?;
+            check_current(a.cancellation,a.current)?;
             ensure!(identity(path,root)?==Some(current)&&tx.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0))?==0
                 &&tx.query_row("SELECT count(*) FROM sqlite_schema",[],|r|r.get::<_,i64>(0))?==0,"Foreign owner rules catalog");
             tx.execute_batch(&format!("{TABLE_SQL}; PRAGMA application_id={APP_ID}; PRAGMA user_version=1;"))?;
             validate_catalog(&tx)?;
             #[cfg(test)] a.progress.hook(CommitTestPhase::BeforeSchemaCommit)?;
             ensure!(identity(path,root)?==Some(current),"Owner rules parent or catalog changed before schema commit");
-            a.cancellation.check()?;
+            check_current(a.cancellation,a.current)?;
             // This is only the empty schema, not the rules row commit.
             // Cancellation may still win until the latter is admitted.
             tx.commit()?;
@@ -384,10 +388,18 @@ impl OwnerRuleEditReview{
     pub fn approve_global_guarded(self,approved:bool,guard:&ResultGuard)->OwnerRuleEditResult{
         self.approve_global_with_progress(approved,guard,CommitProgress::default())
     }
-    fn approve_global_with_progress(self,approved:bool,guard:&ResultGuard,mut progress:CommitProgress)->OwnerRuleEditResult{
+    /// Private native physical owner supplies a live worker witness. This is
+    /// the same held review and SQLite CAS, not a new rule writer or RPC.
+    pub fn approve_global_guarded_if(self,approved:bool,guard:&ResultGuard,current:&dyn Fn()->bool)->OwnerRuleEditResult{
+        self.approve_global_checked(approved,guard,CommitProgress::default(),current)
+    }
+    fn approve_global_with_progress(self,approved:bool,guard:&ResultGuard,progress:CommitProgress)->OwnerRuleEditResult{
+        self.approve_global_checked(approved,guard,progress,&||true)
+    }
+    fn approve_global_checked(self,approved:bool,guard:&ResultGuard,mut progress:CommitProgress,current:&dyn Fn()->bool)->OwnerRuleEditResult{
         let result=(||{
             ensure!(approved&&self.project.is_none(),"Explicit owner global rule review required");
-            self.commit_inner(guard,&mut progress)
+            self.commit_inner(guard,&mut progress,current)
         })();
         let cancelled=self.cancellation.settle();
         result.map_err(|_|progress.failure(cancelled))
@@ -399,7 +411,7 @@ impl OwnerRuleEditReview{
             let fence=self.project.as_ref().context("Owner research/task review required")?;
             fence.project.try_with_reviewed_snapshot(&fence.snapshot,||{
                 ensure!(project_scope(&fence.project,&fence.snapshot,store,fence.task.as_deref())?==(self.scope,fence.task_revision),"Owner rule scope or task revision changed");
-                self.commit_inner(guard,&mut progress)
+                self.commit_inner(guard,&mut progress,&||true)
             })
         })();
         // Includes the project fence's post-callback validation. A row
@@ -412,20 +424,20 @@ impl OwnerRuleEditReview{
     fn commit(self,guard:&ResultGuard)->Result<OwnerRuleEditReceipt>{
         self.approve_global(true,guard)
     }
-    fn commit_inner(&self,guard:&ResultGuard,progress:&mut CommitProgress)->Result<OwnerRuleEditReceipt>{
-        self.cancellation.check()?;validate_text(&self.next,guard)?;
+    fn commit_inner(&self,guard:&ResultGuard,progress:&mut CommitProgress,current:&dyn Fn()->bool)->Result<OwnerRuleEditReceipt>{
+        check_current(&self.cancellation,current)?;validate_text(&self.next,guard)?;
         // Unchanged proposals still consume the review but do not create a
         // store, advance a revision, or cause a prompt refresh.
         if self.next==self.expected.rows[0].rules{
             let (identity,rows)=read_rows_with_wait(&self.path,&self.root,&[self.scope],guard,self.wait)?;
             ensure!(self.expected==Rows{identity,rows},"Owner rules changed; review again");
-            self.cancellation.begin_commit()?;
+            check_current(&self.cancellation,current)?;self.cancellation.begin_commit()?;
             return Ok(OwnerRuleEditReceipt{revision:self.expected.rows[0].revision,changed:false});
         }
-        let mut db=Db::open_with_wait(&self.path,&self.root,self.expected.identity,self.wait,Some(WriteAdmission{cancellation:&self.cancellation,progress}))?.context("Owner rule writer unavailable")?;
-        self.cancellation.check()?;db.verify()?;
+        let mut db=Db::open_with_wait(&self.path,&self.root,self.expected.identity,self.wait,Some(WriteAdmission{cancellation:&self.cancellation,progress,current}))?.context("Owner rule writer unavailable")?;
+        check_current(&self.cancellation,current)?;db.verify()?;
         let tx=db.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        self.cancellation.check()?;
+        check_current(&self.cancellation,current)?;
         // Recheck the same physical parent and leaf inside the write lock,
         // not only when opening the connection.
         ensure!(identity(&db.path,&db.root)?==Some(db.identity),"Owner rules parent or catalog changed before write");
@@ -435,7 +447,7 @@ impl OwnerRuleEditReview{
         if prior.revision==0{ensure!(tx.query_row("SELECT count(*) FROM owner_rule",[],|r|r.get::<_,i64>(0))?<MAX_ROWS,"Owner rule catalog full");}
         let revision=prior.revision.checked_add(1).context("Owner rule revision overflow")?;
         let text=payload(&self.next)?;let sha=digest(&text);
-        self.cancellation.check()?;
+        check_current(&self.cancellation,current)?;
         tx.execute("INSERT INTO owner_rule(scope,revision,payload,digest) VALUES(?1,?2,?3,?4)
             ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,digest=excluded.digest",
             params![self.scope.key(),revision,text,sha])?;
@@ -445,7 +457,7 @@ impl OwnerRuleEditReview{
         // A single atomic transition is the admission linearization. A
         // cancel accepted before it prevents tx.commit(); after it, cancel
         // does not pretend to roll back an in-flight SQLite commit.
-        self.cancellation.begin_commit()?;
+        check_current(&self.cancellation,current)?;self.cancellation.begin_commit()?;
         progress.row_commit_attempted=true;
         tx.commit()?;
         let receipt=OwnerRuleEditReceipt{revision,changed:true};
@@ -812,6 +824,25 @@ mod tests{
         fs::write(&path,b"foreign catalog")?;
         assert!(OwnerRuleEditReview::prepare_global(&registry,one("Ordinary rule"),&guard).is_err());
         assert_eq!(fs::read(path)?,b"foreign catalog");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod physical_owner_rules_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    #[test]
+    fn actual_global_owner_revocation_after_staged_row_preserves_previous_rules()->Result<()>{
+        let dir=tempfile::tempdir()?;let registry=dir.path().join("agent-profiles.json");let guard=ResultGuard::default();
+        OwnerRuleEditReview::prepare_global(&registry,vec!["Original".into()],&guard)?.approve_global(true,&guard)?;
+        let held=OwnerRuleEditReview::prepare_global(&registry,vec!["New global".into()],&guard)?;
+        let live=Arc::new(AtomicBool::new(true));let other=live.clone();
+        let progress=CommitProgress{hook:Some(Box::new(move|phase|{if phase==CommitTestPhase::BeforeRowCommit{other.store(false,Ordering::Release);}Ok(())})),..Default::default()};
+        let result=held.approve_global_checked(true,&guard,progress,&||live.load(Ordering::Acquire));
+        assert!(matches!(result,Err(OwnerRuleEditFailure::BeforeCommit{cancelled:true,..})));
+        let fresh=OwnerRuleEditReview::prepare_global(&registry,vec![],&guard)?;
+        assert_eq!(fresh.expected_revision(),1);assert_eq!(fresh.current_rules(),&["Original".to_owned()]);
         Ok(())
     }
 }

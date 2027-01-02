@@ -1,5 +1,5 @@
 import {TestBed,DeferBlockBehavior} from '@angular/core/testing';
-import {describe,it,expect,afterEach} from 'vitest';
+import {describe,it,expect,afterEach,vi} from 'vitest';
 import type {ResearchSnapshot,CommandEnvelope} from '../../../../src/contracts.js';
 import {RESEARCH_COMPOSER_HOST} from '../research-composer/composer-store';
 import {ResearchConversation} from './research-conversation';
@@ -177,4 +177,61 @@ describe('Exact archived API completion card',()=>{
   expect(body.querySelector('script,iframe,object')).toBeNull();
   fixture.destroy();
  });
+});
+
+it('copies only exact task reference and ignores a retired clipboard receipt',async()=>{
+ const original=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+ const written:string[]=[];let resolvePending:(()=>void)|undefined;
+ const writeText=vi.fn(async(text:string)=>{written.push(text);});
+ Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText}});
+ vi.stubGlobal('ClipboardItem',undefined);
+ const sent:CommandEnvelope[]=[];
+ TestBed.configureTestingModule({imports:[ResearchConversation],providers:[{provide:RESEARCH_COMPOSER_HOST,useValue:{send:(v:CommandEnvelope)=>sent.push(v)}}]});
+ const fixture=TestBed.createComponent(ResearchConversation),root:HTMLElement=fixture.nativeElement;
+ const draw=async()=>{fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();};
+ const p={...progress(),permanentTitle:'提取证据',committedSummary:{source:{projectId,projectGeneration:'1',taskId,taskRevision:'1',sourceRevision:'2',attemptId},profile:{profileId:'recorded-profile',profileRevision:'1'},title:'提取证据',overview:'真实摘要',committedAtMs:1100,legacyText:false}};
+ const button=()=>root.querySelector<HTMLButtonElement>('button[aria-label="复制任务引用"]')!;
+ const decode=(v:string)=>{expect(v.startsWith('litshop-task-ref:v1:')).toBe(true);const bytes=Uint8Array.from(atob(v.split(':')[2]!.replace(/-/g,'+').replace(/_/g,'/')),ch=>ch.charCodeAt(0));return JSON.parse(new TextDecoder().decode(bytes));};
+ try{
+  fixture.componentRef.setInput('snapshot',snapshot(3,{progress:p,taskTitle:'原始任务标题'}));await draw();
+  expect(root.querySelector('.task-title')?.textContent).toBe('提取证据');expect(root.querySelector('.task-title')?.getAttribute('title')).toBe('原始任务标题');
+  button().click();await vi.waitFor(()=>{fixture.detectChanges();expect(root.querySelector('[role="status"]')?.textContent).toBe('已复制任务引用');});
+  expect(decode(written[0]!)).toEqual({version:1,kind:'task',projectId,projectGeneration:'1',taskId,taskRevision:'1',title:'提取证据',role:'executor',summary:'真实摘要',status:'running'});
+  const stale=fixture.componentInstance.store.view()!.scope;
+  const {committedSummary:_old,...retry}=p;
+  fixture.componentRef.setInput('snapshot',snapshot(4,{progress:{...retry,taskRevision:'2'},status:'pending',taskTitle:'原始任务标题',canSend:false}));await draw();
+  await fixture.componentInstance.store.copy(stale);expect(written).toHaveLength(1);
+  writeText.mockImplementationOnce(text=>{written.push(text);return new Promise<void>(resolve=>{resolvePending=resolve;});});
+  button().click();expect(decode(written[1]!)).toEqual({version:1,kind:'task',projectId,projectGeneration:'1',taskId,taskRevision:'2',title:'提取证据',role:'executor',status:'pending'});
+  fixture.componentRef.setInput('snapshot',snapshot(5,{taskId:'7304eb65-955b-43c8-a852-2c95ff1a654d',progress:progress(),taskTitle:'另一任务',canSend:false}));await draw();
+  resolvePending!();await draw();expect(root.querySelector('[role="status"]')).toBeNull();
+  writeText.mockRejectedValueOnce(new Error('clipboard denied'));button().click();await vi.waitFor(()=>{fixture.detectChanges();expect(root.querySelector('[role="status"]')?.textContent).toBe('复制失败');});
+  expect(sent).toEqual([]);
+ }finally{fixture.destroy();vi.unstubAllGlobals();if(original)Object.defineProperty(navigator,'clipboard',original);else Reflect.deleteProperty(navigator,'clipboard');}
+});
+
+it('opens genuine coordinator statistics from project selection, retires stale history and restores focus',async()=>{
+ const mainId='7304eb65-955b-43c8-a852-2c95ff1a654d';
+ const project:ResearchSnapshot={projectId,taskId:projectId,revision:3,taskTitle:'Research',locale:'zh-CN',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'project',projectTitle:'Research',projectGeneration:'1',taskCounts:{done:0,total:1},todoCounts:{done:0,total:1},transcriptAvailable:false}};
+ const coordinator={projectId,generation:'1',viewRevision:3,main:{conversationId:mainId,revision:'2',phase:'active',name:'Coordinator',title:'真实协调',summary:'实际规划',todoCounts:{done:0,total:0},todos:[],delegations:[],hasMoreDelegations:false}};
+ const history={projectId,generation:'1',viewRevision:3,conversationId:mainId,mainRevision:'2',availability:'available',totalTurns:1,hasMore:false,turns:[{index:0,startedMs:1000,endedMs:2000,outcome:'completed',profileName:'Configured',userText:'核对方案',assistantText:'完成核对',metrics:{observedModelCalls:1,tokenBasis:'provider_turn',inputTotal:100,write:20,readCache:0,writeCache:0,elapsedMs:1000}}]};
+ const sent:CommandEnvelope[]=[];
+ TestBed.configureTestingModule({imports:[ResearchConversation],providers:[{provide:RESEARCH_COMPOSER_HOST,useValue:{send:(v:CommandEnvelope)=>sent.push(v)}}]});
+ const fixture=TestBed.createComponent(ResearchConversation),root:HTMLElement=fixture.nativeElement;
+ const draw=async()=>{fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();};
+ fixture.componentRef.setInput('snapshot',project);fixture.componentRef.setInput('coordinator',coordinator);fixture.componentRef.setInput('history',history);await draw();
+ const stats=root.querySelector<HTMLButtonElement>('button[aria-label="API 统计"]')!,dialog=root.querySelector<HTMLDialogElement>('dialog')!;
+ Object.defineProperties(dialog,{showModal:{value:()=>{dialog.open=true;},configurable:true},close:{value:()=>{dialog.open=false;},configurable:true}});
+ expect(root.querySelector('.task-title')?.textContent).toBe('真实协调');expect(stats.textContent).toContain('TPM:7.20k');
+ expect(fixture.componentInstance.store.view()!.header.reference).toEqual({version:1,kind:'coordinator',projectId,projectGeneration:'1',conversationId:mainId,mainRevision:'2',title:'真实协调',role:'coordinator',summary:'实际规划'});
+ stats.focus();stats.click();await draw();expect(dialog.open).toBe(true);expect(stats.getAttribute('aria-expanded')).toBe('true');
+ expect(root.querySelectorAll('.aps-hit')).toHaveLength(1);root.querySelector('.aps-hit')!.dispatchEvent(new Event('pointerenter'));await draw();expect(root.querySelector('.aps-point')?.textContent).toContain('输入 100');
+ expect(root.querySelector('.aps-summary')?.textContent).toContain('已记录历时');
+ fixture.componentRef.setInput('snapshot',{...project,revision:4});fixture.componentRef.setInput('coordinator',{...coordinator,viewRevision:4,main:{...coordinator.main,revision:'3'}});await draw();
+ expect(dialog.open).toBe(true);expect(root.querySelectorAll('.aps-hit')).toHaveLength(0);expect(stats.textContent).toContain('TPM:—');
+ fixture.componentRef.setInput('history',{...history,viewRevision:4,mainRevision:'3',generation:'2'});await draw();expect(root.querySelectorAll('.aps-hit')).toHaveLength(0);
+ fixture.componentRef.setInput('history',{...history,viewRevision:4,mainRevision:'3'});await draw();expect(root.querySelectorAll('.aps-hit')).toHaveLength(1);
+ root.querySelector<HTMLButtonElement>('.lit-modal-close')!.focus();dialog.dispatchEvent(new Event('cancel',{cancelable:true}));await draw();
+ expect(dialog.open).toBe(false);expect(stats.getAttribute('aria-expanded')).toBe('false');expect(document.activeElement).toBe(stats);expect(sent).toEqual([]);
+ fixture.destroy();
 });

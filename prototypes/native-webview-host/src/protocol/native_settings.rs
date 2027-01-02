@@ -1,9 +1,12 @@
 //! Dedicated device settings presentation protocol. No generic IPC, profile
-//! configuration, permission decision, path, secret, or persistence command.
-//! A consumed receipt requests an existing native FORM, never a save.
+//! arbitrary configuration, permission decision, path or secret command.
+//! A consumed receipt is a native form request or a named explicit Apply.
 use std::collections::{BTreeMap,BTreeSet};
 pub const SETTINGS_ENTRY:&str="/settings/settings.html";
-pub const MAX_SETTINGS_REQUEST:usize=2048;
+// Only dedicated global Rules Apply can exceed the old ordinary 2KiB
+// bound. Eight UTF-8 1024-byte rules may be sixfold JSON escaped.
+const ORDINARY_SETTINGS_REQUEST:usize=2048;
+pub const MAX_SETTINGS_REQUEST:usize=52*1024;
 pub const MAX_SETTINGS_SNAPSHOT:usize=512*1024;
 const MAX_SAFE:u64=9_007_199_254_740_991;
 pub fn valid_settings_binding(s:&str)->bool{s.len()==64&&s.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))&&s.bytes().any(|c|c!=b'0')}
@@ -33,6 +36,7 @@ pub enum SettingsCommand{
  AddProfilePreset{preset:String},
  OpenMcpManager,
  ApplyGlobalBuiltin{resource_id:String,resource_revision:u64,enabled:bool},
+ ApplyGlobalRules{saved_revision:u64,rules:Vec<String>},
  EditProfile{profile_id:String,profile_revision:u64},
  ReviewProfileProbe{profile_id:String,profile_revision:u64},
  DeleteProfile{profile_id:String,profile_revision:u64},
@@ -50,14 +54,14 @@ pub enum SettingsRequest{Read{binding:String},Review{binding:String,review:Setti
 impl SettingsRequest{
  pub fn binding(&self)->&str{match self{Self::Read{binding}|Self::Review{binding,..}=>binding}}
 }
-#[derive(Clone,Copy)]enum Token<'a>{Text(&'a str),Int(u64),Bool(bool),Object(&'a[u8])}
+#[derive(Clone,Copy)]enum Token<'a>{Text(&'a str),Int(u64),Bool(bool),Object(&'a[u8]),Array(&'a[u8])}
 type Fields<'a>=Vec<(&'a str,Token<'a>)>;
 struct Parser<'a>{b:&'a[u8],p:usize}
 impl<'a>Parser<'a>{
  fn ws(&mut self){while self.b.get(self.p).is_some_and(|c|matches!(c,b' '|b'\t'|b'\n'|b'\r')){self.p+=1}}
  fn take(&mut self,c:u8)->Option<()>{self.ws();if self.b.get(self.p)!=Some(&c){return None}self.p+=1;Some(())}
  // Keep the original bounded JSON string span; only the optional display
- // name decoder may interpret escapes/Unicode. Keywords, IDs, role names
+ // name and owner rule decoders may interpret escapes/Unicode. Keywords, IDs, role names
  // and all keys reject escaped spellings, duplicate/unknown fields.
  fn text(&mut self)->Option<&'a str>{
   self.take(b'"')?;let start=self.p;
@@ -76,11 +80,21 @@ impl<'a>Parser<'a>{
   self.ws();match self.b.get(self.p).copied()?{
    b'"'=>self.text().map(Token::Text),
    b'{'=>{let start=self.p;self.object(depth+1)?;Some(Token::Object(&self.b[start..self.p]))},
+   b'['=>{let start=self.p;self.rule_array()?;Some(Token::Array(&self.b[start..self.p]))},
    b'1'..=b'9'=>{let start=self.p;while self.b.get(self.p).is_some_and(u8::is_ascii_digit){self.p+=1}
      let n=std::str::from_utf8(&self.b[start..self.p]).ok()?.parse().ok()?;safe_revision(n).then_some(Token::Int(n))},
    b't' if self.b.get(self.p..self.p+4)==Some(b"true")=>{self.p+=4;Some(Token::Bool(true))},
    b'f' if self.b.get(self.p..self.p+5)==Some(b"false")=>{self.p+=5;Some(Token::Bool(false))},
    _=>None,
+  }
+ }
+ // Only a bounded array of JSON string tokens: no generic nested values.
+ fn rule_array(&mut self)->Option<Vec<&'a str>>{
+  self.take(b'[')?;self.ws();let mut out=Vec::new();
+  if self.b.get(self.p)==Some(&b']'){self.p+=1;return Some(out)}
+  loop{
+   if out.len()>=8{return None}out.push(self.text()?);self.ws();
+   match self.b.get(self.p)?{b']'=>{self.p+=1;return Some(out)},b','=>self.p+=1,_=>return None}
   }
  }
  fn object(&mut self,depth:usize)->Option<Fields<'a>>{
@@ -101,6 +115,36 @@ fn safe_configuration_name(name:&str)->bool{
  !["sk-","sk_","aiza","ghp_","gho_","github_pat_","bearer ","authorization:","password=","password:","secret=","secret:","api_key=","apikey=","api key:","access_token=","refresh_token=","token=","-----begin","eyj","x-amz-signature"].iter().any(|p|lower.contains(p))
 }
 fn four_hex(chars:&mut std::str::Chars<'_>)->Option<u32>{let mut n=0;for _ in 0..4{n=n*16+chars.next()?.to_digit(16)?;}Some(n)}
+pub(crate) fn owner_rule_revision(s:&str)->Option<u64>{
+ let n=s.parse::<u64>().ok()?;(n.to_string()==s).then_some(n)
+}
+pub(crate) fn owner_rule_rows(rows:&[String])->bool{
+ rows.len()<=8&&rows.iter().all(|s|!s.trim().is_empty()&&s.len()<=1024&&!s.chars().any(|c|c.is_control()&&!matches!(c,'\n'|'\r'|'\t')))
+}
+fn decode_rule(raw:&str)->Option<String>{
+ let mut out=String::new();let mut chars=raw.chars();
+ while let Some(c)=chars.next(){
+  if c!='\\'{out.push(c);continue}
+  match chars.next()?{
+   '"'=>out.push('"'),'\\'=>out.push('\\'),'/'=>out.push('/'),'n'=>out.push('\n'),'r'=>out.push('\r'),'t'=>out.push('\t'),
+   'u'=>{
+    let first=four_hex(&mut chars)?;
+    let code=if (0xd800..=0xdbff).contains(&first){
+     if chars.next()!=Some('\\')||chars.next()!=Some('u'){return None}
+     let second=four_hex(&mut chars)?;if !(0xdc00..=0xdfff).contains(&second){return None}
+     0x10000+(first-0xd800)*0x400+(second-0xdc00)
+    }else{first};
+    out.push(char::from_u32(code)?);
+   },_=>return None,
+  }
+ }
+ Some(out)
+}
+fn decode_rules(f:&Fields<'_>,k:&str)->Option<Vec<String>>{
+ let Token::Array(x)=get(f,k)? else{return None};let mut p=Parser{b:x,p:0};
+ let rows=p.rule_array()?.into_iter().map(decode_rule).collect::<Option<Vec<_>>>()?;
+ (p.p==x.len()&&owner_rule_rows(&rows)).then_some(rows)
+}
 fn profile_name(raw:&str)->Option<String>{
  let mut out=String::new();let mut chars=raw.chars();
  while let Some(c)=chars.next(){
@@ -128,7 +172,7 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
  let top=fields(bytes)?;if number(&top,"version")?!=1{return None}
  let binding=text(&top,"binding")?;if !valid_settings_binding(binding){return None}let binding=binding.into();
  match text(&top,"type")?{
-  "agent.settings.owner.read" if top.len()==3=>Some((SettingsRequest::Read{binding},None)),
+  "agent.settings.owner.read" if top.len()==3&&bytes.len()<=ORDINARY_SETTINGS_REQUEST=>Some((SettingsRequest::Read{binding},None)),
   "agent.settings.owner.request" if top.len()==4=>{
    let raw=object(&top,"intent")?;let f=fields(raw)?;
    if f.len()!=6||number(&f,"version")?!=1||text(&f,"type")?!="agent.settings.review"{return None}
@@ -138,6 +182,7 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
    let command=match text(&c,"kind")?{
     "add_profile" if c.len()==1=>SettingsCommand::AddProfile,
     "open_mcp_manager" if c.len()==1=>SettingsCommand::OpenMcpManager,
+    "apply_global_rules" if c.len()==3=>SettingsCommand::ApplyGlobalRules{saved_revision:owner_rule_revision(text(&c,"savedRevision")?)?,rules:decode_rules(&c,"rules")?},
     "apply_global_builtin" if c.len()==4=>{
      let resource_id=text(&c,"resourceId")?;if !builtin_id(resource_id){return None}
      SettingsCommand::ApplyGlobalBuiltin{resource_id:resource_id.to_owned(),resource_revision:number(&c,"resourceRevision")?,enabled:boolean(&c,"enabled")?}
@@ -173,6 +218,7 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
      SettingsCommand::ApplyProfileConfiguration{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?,name,enabled:boolean(&c,"enabled")?,timeout_seconds:timeout,context_budget:budget,roles,choices}
     },_=>return None,
    };
+   if bytes.len()>ORDINARY_SETTINGS_REQUEST&&!matches!(&command,SettingsCommand::ApplyGlobalRules{..}){return None}
    Some((SettingsRequest::Review{binding,review:SettingsReview{view_id,revision,request_id:request_id.into(),command}},Some(raw)))
   },_=>None,
  }
@@ -182,10 +228,11 @@ pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) name:String
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct SettingsCapabilities{pub(crate) add:bool,pub(crate) edit:bool,pub(crate) delete:bool,pub(crate) roles:bool,pub(crate) mcp_manager:bool,pub(crate) global_builtin:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revision:u64,pub(crate) profiles:BTreeMap<String,SettingsProfile>,pub(crate) capabilities:SettingsCapabilities,pub(crate) add_presets:BTreeSet<String>,pub(crate) global_builtins:BTreeMap<String,(u64,bool)>}
+pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revision:u64,pub(crate) profiles:BTreeMap<String,SettingsProfile>,pub(crate) capabilities:SettingsCapabilities,pub(crate) add_presets:BTreeSet<String>,pub(crate) global_builtins:BTreeMap<String,(u64,bool)>,pub(crate) global_rules:Option<(u64,Vec<String>)>}
 impl SettingsProjection{
  fn valid(&self)->bool{
   safe_id(&self.view_id)&&safe_revision(self.revision)&&self.profiles.len()<=64&&
+   self.global_rules.as_ref().is_none_or(|(revision,rows)|(*revision>0||rows.is_empty())&&owner_rule_rows(rows))&&
    (if self.capabilities.global_builtin{!self.global_builtins.is_empty()&&self.global_builtins.len()<=16&&self.global_builtins.iter().all(|(id,(revision,_))|builtin_id(id)&&*revision==self.revision)}else{self.global_builtins.is_empty()})&&
    (!self.capabilities.add||self.profiles.len()<64)&&(self.add_presets.is_empty()||self.capabilities.add&&self.add_presets.len()==5&&self.add_presets.iter().all(|p|add_preset(p)))&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&!p.name.trim().is_empty()&&p.name.len()<=256&&p.timeout_seconds.is_none_or(|n|(1..=3600).contains(&n))&&p.context_budget.is_none_or(|n|n>0)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v))&&p.probe_choices.iter().all(|(k,(selected,max))|matches!(k.as_str(),"model"|"thinking")&&*selected>=1&&*selected<=*max&&(2..=65).contains(max)))
  }
@@ -194,6 +241,7 @@ impl SettingsProjection{
   match &r.command{
    SettingsCommand::AddProfile=>self.capabilities.add,
    SettingsCommand::OpenMcpManager=>self.capabilities.mcp_manager,
+   SettingsCommand::ApplyGlobalRules{saved_revision,rules}=>self.global_rules.as_ref().is_some_and(|(revision,previous)|revision==saved_revision&&previous!=rules&&owner_rule_rows(rules)),
    SettingsCommand::ApplyGlobalBuiltin{resource_id,resource_revision,enabled}=>self.capabilities.global_builtin&&
      self.global_builtins.get(resource_id).is_some_and(|(revision,selected)|revision==resource_revision&&selected!=enabled),
    SettingsCommand::AddProfilePreset{preset}=>self.capabilities.add&&self.add_presets.contains(preset),
@@ -232,6 +280,11 @@ pub enum SettingsGlobalBuiltinResult{Applied,Rejected,Uncertain}
 impl SettingsGlobalBuiltinResult{
  pub(crate) fn matches(self,r:&SettingsReview)->bool{matches!(&r.command,SettingsCommand::ApplyGlobalBuiltin{..})}
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum SettingsGlobalRulesResult{Applied,Rejected,Uncertain}
+impl SettingsGlobalRulesResult{
+ pub(crate) fn matches(self,r:&SettingsReview)->bool{matches!(&r.command,SettingsCommand::ApplyGlobalRules{..})}
+}
 /// One physical document, one binding, one outstanding operation. Clear or
 /// retirement cannot rearm a consumed view; only a strictly newer real
 /// snapshot after explicit host read/return may grant FORM handoff controls.
@@ -263,12 +316,15 @@ impl SettingsGate{
   if !self.review_current(r){return false}self.review=None;self.reading=true;true
  }
  pub(crate) fn review_ended(&mut self,r:&SettingsReview)->bool{
-  !matches!(&r.command,SettingsCommand::ApplyProfileDefaults{..}|SettingsCommand::ApplyProfileConfiguration{..}|SettingsCommand::ApplyGlobalBuiltin{..})&&self.settle_review(r)
+  !matches!(&r.command,SettingsCommand::ApplyProfileDefaults{..}|SettingsCommand::ApplyProfileConfiguration{..}|SettingsCommand::ApplyGlobalBuiltin{..}|SettingsCommand::ApplyGlobalRules{..})&&self.settle_review(r)
  }
  pub(crate) fn defaults_result(&mut self,r:&SettingsReview,result:SettingsDefaultsResult)->bool{
   result.matches(r)&&self.settle_review(r)
  }
  pub(crate) fn global_builtin_result(&mut self,r:&SettingsReview,result:SettingsGlobalBuiltinResult)->bool{
+  result.matches(r)&&self.settle_review(r)
+ }
+ pub(crate) fn global_rules_result(&mut self,r:&SettingsReview,result:SettingsGlobalRulesResult)->bool{
   result.matches(r)&&self.settle_review(r)
  }
  pub(crate) fn clear(&mut self,revision:u64)->bool{
@@ -281,7 +337,7 @@ impl SettingsGate{
  use super::*;
  fn bind()->String{"a".repeat(64)}
  fn request(kind:&str)->String{format!(r#"{{"version":1,"type":"agent.settings.owner.request","binding":"{}","intent":{{"version":1,"type":"agent.settings.review","viewId":"view-a","expectedRevision":3,"requestId":"11111111-1111-4111-8111-111111111111","command":{kind}}}}}"#,bind())}
- fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,name:"Saved".into(),enabled:true,timeout_seconds:Some(180),context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()]),probe_choices:BTreeMap::new()})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true,mcp_manager:false,global_builtin:false},add_presets:BTreeSet::new(),global_builtins:BTreeMap::new()}}
+ fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,name:"Saved".into(),enabled:true,timeout_seconds:Some(180),context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()]),probe_choices:BTreeMap::new()})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true,mcp_manager:false,global_builtin:false},add_presets:BTreeSet::new(),global_builtins:BTreeMap::new(),global_rules:None}}
  fn read()->SettingsRequest{SettingsRequest::Read{binding:bind()}}
  #[test]fn mcp_manager_is_a_distinct_current_one_use_form_not_apply(){
   let wire=request(r#"{"kind":"open_mcp_manager"}"#);let(r,_)=parse_settings_request(wire.as_bytes()).unwrap();
@@ -442,4 +498,33 @@ impl SettingsGate{
   assert!(g.publish(projection(4)));assert!(!g.offer(&apply));
  }
 
+
+ #[test]fn actual_rules_apply_requires_exact_rule_witness_and_distinct_receipt(){
+  let wire=r#"{"kind":"apply_global_rules","savedRevision":"0","rules":["保持边界","Line\nTwo","quoted \"value\"","UTF-16 \ud83d\ude00"]}"#;
+  let parse=|s:&str|parse_settings_request(request(s).as_bytes()).map(|(r,_)|r);
+  let apply=parse(wire).unwrap();let SettingsRequest::Review{review,..}=&apply else{panic!("expected review")};
+  assert_eq!(review.command,SettingsCommand::ApplyGlobalRules{saved_revision:0,rules:vec!["保持边界".into(),"Line\nTwo".into(),"quoted \"value\"".into(),"UTF-16 😀".into()]});
+  let make=|p|{let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());assert!(g.publish(p));g};
+  assert!(!make(projection(3)).offer(&apply));
+  let mut shown=projection(3);shown.global_rules=Some((0,vec![]));
+  for bad in [
+   wire.replace(r#""savedRevision":"0""#,r#""savedRevision":0"#),
+   wire.replace(r#""savedRevision":"0""#,r#""savedRevision":"00""#),
+   wire.replace(r#""savedRevision":"0""#,r#""savedRevision":"0","scope":"global""#),
+   wire.replace(r#""savedRevision":"0""#,r#""savedRevision":"0","path":"private""#),
+   wire.replace("保持边界",r#"\u0000"#),
+   wire.replace("保持边界",&"中".repeat(342)),
+   wire.replace("保持边界",r#"\ud800"#),
+  ]{assert!(parse(&bad).is_none(),"{bad}");}
+  let stale=parse(&wire.replace(r#""savedRevision":"0""#,r#""savedRevision":"1""#)).unwrap();assert!(!make(shown.clone()).offer(&stale));
+  let unchanged=parse(r#"{"kind":"apply_global_rules","savedRevision":"0","rules":[]}"#).unwrap();assert!(!make(shown.clone()).offer(&unchanged));
+  let long=format!(r#"{{"kind":"apply_global_rules","savedRevision":"0","rules":["{}","{}","{}"]}}"#,"a".repeat(1024),"b".repeat(1024),"c".repeat(1024));
+  assert!(request(&long).len()>ORDINARY_SETTINGS_REQUEST&&parse(&long).is_some());
+  let ordinary=request(r#"{"kind":"add_profile"}"#)+" ".repeat(ORDINARY_SETTINGS_REQUEST).as_str();
+  assert!(parse_settings_request(ordinary.as_bytes()).is_none());
+  let mut gate=make(shown);assert!(gate.offer(&apply));assert!(!gate.offer(&apply));
+  assert!(!gate.review_ended(review));assert!(!gate.global_builtin_result(review,SettingsGlobalBuiltinResult::Applied));
+  assert!(gate.global_rules_result(review,SettingsGlobalRulesResult::Uncertain));assert!(!gate.global_rules_result(review,SettingsGlobalRulesResult::Applied));
+  assert!(gate.publish(projection(4)));assert!(!gate.offer(&apply));
+ }
 }

@@ -6,7 +6,7 @@
  //! bounded read job off the UI lane, and conceal its WebView before native
  //! form handoff. No new platform IPC route is registered here.
 use super::*;
-use litshop_rpc::native_agent_settings_view::{NativeAgentSettingsRead,NativeAgentSettingsSnapshot,NativeProbeChoices,NativeGlobalBuiltinPublication};
+use litshop_rpc::native_agent_settings_view::{NativeAgentSettingsRead,NativeAgentSettingsSnapshot,NativeProbeChoices,NativeGlobalBuiltinPublication,NativeGlobalRulesPublication};
 use litshop_plugins::execution_result_guard::ResultGuard;
 use serde::Deserialize;
 use serde_json::{json,Value};
@@ -122,12 +122,18 @@ fn native_configuration_changed(snapshot:&NativeAgentSettingsSnapshot,id:&str,re
         defaults_changed(snapshot,id,revision,config.context_budget,config.roles)
 }
 fn optional_profile_name<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<String>,D::Error>{String::deserialize(d).map(Some)}
+fn canonical_rule_revision<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<u64,D::Error>{
+    let text=String::deserialize(d)?;
+    let n=text.parse::<u64>().map_err(serde::de::Error::custom)?;
+    if n.to_string()!=text{return Err(serde::de::Error::custom("noncanonical rule revision"))}Ok(n)
+}
 #[derive(Debug,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum NativeSettingsCommand{
     AddProfile{},
     AddProfilePreset{preset:String},
     OpenMcpManager{},
+    ApplyGlobalRules{#[serde(rename="savedRevision",deserialize_with="canonical_rule_revision")] saved_revision:u64,rules:Vec<String>},
     ApplyGlobalBuiltin{#[serde(rename="resourceId")] resource_id:String,#[serde(rename="resourceRevision")] resource_revision:u64,enabled:bool},
     EditProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     ReviewProfileProbe{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
@@ -144,6 +150,7 @@ impl NativeSettingsCommand{
     fn matches(&self,snapshot:&NativeAgentSettingsSnapshot,probes:&BTreeMap<String,PresentedProbe>,mcp_manager:bool)->bool{
         match self{
             Self::OpenMcpManager{}=>mcp_manager,
+            Self::ApplyGlobalRules{saved_revision,rules}=>snapshot.matches_global_rules(*saved_revision,rules),
             Self::ApplyGlobalBuiltin{resource_id,resource_revision,enabled}=>snapshot.matches_global_builtin(resource_id,*resource_revision,*enabled),
             Self::AddProfile{}|Self::AddProfilePreset{..}=>snapshot.value()["profiles"].as_array().is_some_and(|p|p.len()<64),
             Self::EditProfile{profile_id,profile_revision}|Self::DeleteProfile{profile_id,profile_revision}=>
@@ -243,6 +250,7 @@ impl NativeAgentSettingsBridge{
         // actor; generic editResource remains false and every row inert
         // on all other renderer/owner channels.
         if handoff&&snapshot.has_global_builtin_choices(){value["nativeGlobalBuiltin"]=json!(true);}
+        if handoff&&snapshot.has_global_rules_review(){value["nativeGlobalRules"]=json!(true);}
         let mut add_presets=BTreeSet::new();
         if handoff&&value["capabilities"]["addProfile"].as_bool()==Some(true){
             let choices=owner.catalog.add_agent_choices();
@@ -294,7 +302,7 @@ impl NativeAgentSettingsBridge{
         // its full registry/root/guard verifications on the owned worker.
         // The exact physical view + current owner admission above is still
         // mandatory, and the worker checks all storage before writing.
-        if !matches!(&intent.command,NativeSettingsCommand::ApplyGlobalBuiltin{..}){
+        if !matches!(&intent.command,NativeSettingsCommand::ApplyGlobalBuiltin{..}|NativeSettingsCommand::ApplyGlobalRules{..}){
             reader.verify_current(&view.snapshot,&self.guard).ok()?;
         }
         let token=Arc::new(std::sync::atomic::AtomicBool::new(true));self.issued_handoff=Some(token.clone());
@@ -334,7 +342,26 @@ impl NativeGlobalBuiltinJob{
         self.token.store(false,Ordering::Release);result
     }
 }
+pub(crate) struct NativeGlobalRulesJob{
+    scope:OwnerScope,reader:Arc<NativeAgentSettingsRead>,snapshot:NativeAgentSettingsSnapshot,
+    guard:ResultGuard,token:Arc<std::sync::atomic::AtomicBool>,revision:u64,rules:Vec<String>,
+}
+impl NativeGlobalRulesJob{
+    pub(crate) fn run(self,physical_current:impl Fn()->bool)->NativeGlobalRulesPublication{
+        let current=||self.token.load(Ordering::Acquire)&&self.scope.worker_current()&&physical_current();
+        let result=if current(){self.reader.apply_global_rules(self.snapshot,self.revision,self.rules,&self.guard,current)}
+            else{NativeGlobalRulesPublication::Rejected};
+        self.token.store(false,Ordering::Release);result
+    }
+}
 impl NativeSettingsFormHandoff{
+    pub(crate) fn global_rules_job(self,owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>)->Option<NativeGlobalRulesJob>{
+        if !self.token.load(Ordering::Acquire)||!OwnerScope::capture(owner,window,cx).is_some_and(|s|self.scope.same(&s))||!can_handoff(owner,window,cx){return None}
+        let NativeSettingsCommand::ApplyGlobalRules{saved_revision,rules}=self.command else{return None};
+        if !self.snapshot.matches_global_rules(saved_revision,&rules){return None}
+        Some(NativeGlobalRulesJob{scope:self.scope,reader:self.reader,snapshot:self.snapshot,guard:self.guard,token:self.token,revision:saved_revision,rules})
+    }
+
     /// Check the actual borrowed native actor one final time before
     /// moving the exact receipt to its owned worker. No blocking I/O here.
     pub(crate) fn global_builtin_job(self,owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>)->Option<NativeGlobalBuiltinJob>{
@@ -451,7 +478,7 @@ impl NativeSettingsFormHandoff{
                     owner.settings_notice=None;
                 }
                 // A commit command cannot be reinterpreted as a form review.
-                ApplyProfileDefaults{..}|ApplyProfileConfiguration{..}|ApplyGlobalBuiltin{..}=>return Ok(false),
+                ApplyProfileDefaults{..}|ApplyProfileConfiguration{..}|ApplyGlobalBuiltin{..}|ApplyGlobalRules{..}=>return Ok(false),
             }
             cx.notify();Ok(true)
         })();

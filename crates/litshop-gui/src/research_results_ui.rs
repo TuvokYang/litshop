@@ -21,12 +21,24 @@ use litshop_research::{
     study_workspace::{EntryKind, WorkspaceList},
 };
 
+mod task_artifacts;
+
 const RESULT_PAGE: usize = litshop_core::MAX_RESEARCH_RESULT_CANDIDATES;
 const RESULT_BACK_PAGES:usize=128;
 const REFERENCE_PAGE: usize = 24;
 const PUBLISHED_PREVIEW_BYTES:u64=2*1024*1024;
 fn label(key: &str) -> &'static str {
     i18n::text(key)
+}
+fn local_result(zh:&'static str,en:&'static str)->&'static str{
+    if i18n::locale()==i18n::Locale::ZhCn{zh}else{en}
+}
+fn archived_status(status:&str)->&'static str{
+    label(match status{
+        "pending"=>"study.task.pending","claimed"=>"study.task.claimed","running"=>"study.task.running",
+        "completed"=>"study.task.succeeded","failed"=>"study.task.failed","cancelled"=>"study.task.cancelled",
+        "interrupted"=>"study.task.interrupted","invalidated"=>"study.task.invalidated",_=>"result.loading",
+    })
 }
 fn role_key(role: ResultFileRole) -> &'static str {
     match role {
@@ -130,6 +142,8 @@ enum Reply {
     Results(ResultListRequest, SealedResultPage),
     Detail(ResultSelection),
     PublishedPreview{unit_id:String,revision:u64,review_sha256:String,path:String,bytes:Vec<u8>},
+    TaskArtifactsPrepared(task_artifacts::PreparedReply),
+    TaskArtifactRead(task_artifacts::ReadReply),
     Plan(ResultRestorePlan),
 }
 struct Pending {
@@ -209,6 +223,8 @@ pub(super) struct Dialog {
     results: Option<SealedResultPage>,
     result_request: ResultListRequest,
     detail: Option<ResultSelection>,
+    task_artifacts: task_artifacts::Controller,
+    task_artifact_page: usize,
     plan: Option<ResultRestorePlan>,
 }
 impl Dialog {
@@ -263,6 +279,8 @@ impl Dialog {
             results: None,
             result_request: ResultListRequest::default(),
             detail: None,
+            task_artifacts:Default::default(),
+            task_artifact_page:0,
             plan: None,
         };
         if embedded {
@@ -374,6 +392,7 @@ impl Dialog {
         self.projects.clear();
         self.unavailable = 0;
         self.detail = None;
+        self.task_artifacts.clear();self.task_artifact_page=0;
         self.plan = None;
         let root = self.library.clone();
         let guard = self.lifetime.guard();
@@ -614,14 +633,14 @@ impl Dialog {
     }
     fn revoke_library_view(&mut self,cx:&mut Context<Self>){
         if self.revoked{return}
-        self.revoked=true;self.lifetime.cancel();self.discard_review();self.results=None;self.detail=None;self.plan=None;
+        self.revoked=true;self.lifetime.cancel();self.discard_review();self.results=None;self.detail=None;self.task_artifacts.clear();self.task_artifact_page=0;self.plan=None;
         self.projects.clear();self.files=None;self.proposals.clear();self.project=None;
         self.error=Some(label("result.library-changed").into());cx.notify();
     }
     fn list_results(&mut self, request:ResultListRequest, cx: &mut Context<Self>) {
         if self.busy() {return;}
         if !self.current_library(cx){self.fail(label("result.library-changed"),cx);return}
-        self.discard_review();self.screen=Screen::Results;self.detail=None;self.plan=None;self.results=None;
+        self.discard_review();self.screen=Screen::Results;self.detail=None;self.task_artifacts.clear();self.task_artifact_page=0;self.plan=None;self.results=None;
         let guard=self.lifetime.guard();let library=self.library.clone();
         // Exact indexed read-only native reader. Never acquire Workbench's
         // library writer or scan all ordinary literature just to list results.
@@ -664,6 +683,29 @@ impl Dialog {
             let bytes=service::read_selected_sealed_result_file(lib,&expected,&path,PUBLISHED_PREVIEW_BYTES,true,&||guard.current()&&!control.cancelled())?;
             Ok((Reply::PublishedPreview{unit_id:expected.unit_id,revision:expected.revision,review_sha256:expected.review_sha256,path,bytes},jobs::Outcome{skip_refresh:true,..Default::default()}))
         },cx);
+    }
+    /// Explicit result-detail task choice. The controller, not the widget,
+    /// owns exact archive identities, opaque aliases and one-use read work.
+    fn select_archived_task_artifacts(&mut self,intent:task_artifacts::Intent,cx:&mut Context<Self>){
+        if self.busy()||self.screen!=Screen::Detail||!self.current_library(cx){return}
+        let Some(detail)=self.detail.as_ref()else{return};
+        let root=self.publication_target.as_ref().filter(|target|target.id==detail.summary.project_id).map(|target|target.root.clone());
+        let Some(work)=self.task_artifacts.select(detail,intent)else{return};
+        let guard=self.lifetime.guard();
+        if !self.writer("result.verifying",move|lib,control|{
+            let reply=work.run(lib,root,&||guard.current()&&!control.cancelled());
+            Ok((Reply::TaskArtifactsPrepared(reply),jobs::Outcome{skip_refresh:true,..Default::default()}))
+        },cx){self.task_artifacts.fail_pending();cx.notify();}
+    }
+    fn read_archived_task_artifact(&mut self,intent:task_artifacts::Intent,cx:&mut Context<Self>){
+        if self.busy()||self.screen!=Screen::Detail||!self.current_library(cx){return}
+        let Some(detail)=self.detail.as_ref()else{return};
+        let Some(work)=self.task_artifacts.take_read(detail,intent)else{return};
+        let guard=self.lifetime.guard();
+        if !self.writer("result.verifying",move|lib,control|{
+            let reply=work.run(lib,&||guard.current()&&!control.cancelled());
+            Ok((Reply::TaskArtifactRead(reply),jobs::Outcome{skip_refresh:true,..Default::default()}))
+        },cx){self.task_artifacts.fail_pending();cx.notify();}
     }
     fn open_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.screen != Screen::Detail||!self.current_library(cx) {
@@ -767,6 +809,7 @@ impl Dialog {
                 }
             }
             Ok(Reply::Committed(ArchiveCommitOutcome::Published { selection })) => {
+                self.task_artifacts.bind(&selection);self.task_artifact_page=0;
                 self.detail = Some(selection);
                 self.reference_page = 0;
                 self.plan = None;
@@ -796,6 +839,7 @@ impl Dialog {
                 self.results=Some(page);self.result_request=request;self.screen=Screen::Results;
             }
             Ok(Reply::Detail(d)) => {
+                self.task_artifacts.bind(&d);self.task_artifact_page=0;
                 self.detail = Some(d);
                 self.preview=None;
                 self.plan = None;
@@ -812,10 +856,17 @@ impl Dialog {
                     self.preview=Some((path,text));
                 }
             }
+            Ok(Reply::TaskArtifactsPrepared(reply))=>{
+                if self.screen==Screen::Detail{if let Some(detail)=self.detail.as_ref(){let _=self.task_artifacts.install(detail,reply);}}
+            }
+            Ok(Reply::TaskArtifactRead(reply))=>{
+                if self.screen==Screen::Detail{if let Some(detail)=self.detail.as_ref(){let _=self.task_artifacts.install_read(detail,reply);}}
+            }
             Ok(Reply::Plan(p)) => {
                 if self.screen==Screen::Detail&&self.detail.as_ref().is_some_and(|d|d.selected_unit_id==p.result_unit_id&&d.summary.revision==p.result_revision&&d.summary.review_sha256==p.review_sha256){self.plan=Some(p)}
             },
             Err(err) => {
+                self.task_artifacts.fail_pending();
                 self.error = Some(err);
                 if self.screen == Screen::Review && self.review.is_none() {
                     self.screen = self.review_back();
@@ -1195,7 +1246,7 @@ impl Dialog {
             }))
             .child(heading(format!(
                 "{} · {}",
-                label("result.selected"),
+                if preview{label("result.selected")}else{local_result("研究组成果","Research group results")},
                 c.files.len()
             )))
             .children(c.files.iter().enumerate().map(|(n, f)| {
@@ -1374,6 +1425,62 @@ impl Dialog {
                     ),
             )
     }
+    fn archived_task_artifacts_view(&self,cx:&mut Context<Self>)->Div{
+        use task_artifacts::{Availability,InertPreview,Intent,TASK_PAGE};
+        let Some(detail)=&self.detail else{return div()};
+        let Some(view)=self.task_artifacts.projection(detail,self.task_artifact_page)else{return div()};
+        let busy=self.busy();let result_view=view.result_view.clone();
+        let prev=view.page.saturating_sub(1);let next=view.page.saturating_add(1);
+        let mut body=div().flex().flex_col().gap_2()
+            .child(heading(local_result("归档任务成果","Archived task artifacts")))
+            .child(muted(local_result("仅显示封存且具有本地任务凭证的文件。","Only sealed files with exact local task receipts are shown.")))
+            .children(view.tasks.iter().enumerate().map(|(n,task)|{
+                let intent=Intent::Select{result_view:result_view.clone(),task_choice:task.id.clone()};
+                div().flex().items_center().gap_2().py_1()
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                        .child(safe(&task.title)).child(muted(archived_status(&task.status))))
+                    .children(task.selectable.then(||Button::new(("archived-task-choice",n)).small()
+                        .label(local_result("查看成果","View artifacts")).disabled(busy)
+                        .on_click(cx.listener(move|this,_,_,cx|this.select_archived_task_artifacts(intent.clone(),cx)))))
+                    .children((!task.selectable).then(||muted(local_result("不可用","Unavailable"))))
+            }))
+            .children((view.total>TASK_PAGE).then(||div().flex().items_center().gap_2()
+                .child(small("archived-task-prev","result.previous",!busy&&view.page>0)
+                    .on_click(cx.listener(move|this,_,_,cx|{if !this.busy(){this.task_artifact_page=prev;cx.notify();}})))
+                .child(muted(format!("{}/{}",view.page+1,view.total.div_ceil(TASK_PAGE))))
+                .child(small("archived-task-next","result.next",!busy&&next*TASK_PAGE<view.total)
+                    .on_click(cx.listener(move|this,_,_,cx|{if !this.busy(){this.task_artifact_page=next;cx.notify();}})))));
+        if let Some(attempt)=view.attempt{
+            let attempt_view=attempt.id.clone();
+            let mut selected=div().flex().flex_col().gap_1().child(heading(safe(&attempt.title)));
+            match attempt.availability{
+                Availability::Preparing|Availability::Reading=>selected=selected.child(muted(label("result.loading"))),
+                Availability::Unavailable=>selected=selected.child(muted(local_result("此任务的封存成果不可用：缺少或无法验证对应凭证。","Sealed task artifacts unavailable: the matching receipt is missing or could not be verified."))),
+                Availability::Ready=>{
+                    if attempt.capture_complete==Some(false){selected=selected.child(muted(local_result("任务产物记录可能不完整。","The task artifact capture may be incomplete.")));}
+                    selected=selected.children(attempt.files.iter().enumerate().map(|(n,file)|{
+                        let intent=Intent::Read{result_view:result_view.clone(),attempt_view:attempt_view.clone(),file_choice:file.id.clone()};
+                        div().flex().items_center().gap_2()
+                            .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                .child(format!("{} · {}",label(role_key(file.role)),safe(&file.relative_path)))
+                                .child(muted(format!("{} B",file.size))))
+                            .child(small(("archived-task-file",n),"result.preview",!busy&&file.can_read)
+                                .on_click(cx.listener(move|this,_,_,cx|this.read_archived_task_artifact(intent.clone(),cx))))
+                    }));
+                    if let Some(preview)=attempt.preview{
+                        let value=match preview.content{
+                            InertPreview::Text{text,truncated}=>format!("{}{}",text,if truncated{"\n…"}else{""}),
+                            InertPreview::Binary{size}=>format!("{} · {} B",label("result.binary"),size),
+                        };
+                        selected=selected.child(div().flex().flex_col().gap_1().p_2()
+                            .child(muted(safe(&preview.relative_path))).child(div().text_sm().child(value)));
+                    }
+                }
+            }
+            body=body.child(selected);
+        }
+        body
+    }
     fn detail_view(&self, cx: &mut Context<Self>) -> Div {
         let Some(detail) = &self.detail else {
             return div();
@@ -1385,8 +1492,9 @@ impl Dialog {
             .child(heading(safe(&detail.summary.title)))
             .child(muted(format!("{} · {}",label("result.verified"),result_time(detail.summary.owner_confirmed_ms))))
             .children((!self.owner.embedded()).then(||field("result.hash",detail.summary.review_sha256.clone())))
+            .child(self.archived_task_artifacts_view(cx))
             .child(self.contents(&detail.manifest.contents, false, cx))
-            .children(self.preview.as_ref().map(|(path,text)|div().border_1().border_color(rgb(BORDER)).p_2().flex().flex_col().gap_1().child(muted(safe(path))).child(div().text_sm().child(text.clone()))))
+            .children(self.preview.as_ref().map(|(path,text)|div().child(muted(local_result("研究组成果预览","Research group preview"))).border_1().border_color(rgb(BORDER)).p_2().flex().flex_col().gap_1().child(muted(safe(path))).child(div().text_sm().child(text.clone()))))
             .children(self.plan.as_ref().map(|p| {
                 let mut body = div()
                     .border_1()
@@ -1435,6 +1543,7 @@ impl Dialog {
 impl Drop for Dialog {
     fn drop(&mut self) {
         self.lifetime.cancel();
+        self.task_artifacts.clear();
         self.discard_review();
     }
 }

@@ -208,14 +208,14 @@ impl AgentSettingsOwner{
     pub(crate) fn read_saved_mcp_display(&self,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<serde_json::Value>{
         saved_mcp::read(&self.root,guard)
     }
-    pub(crate) fn read_global_rules_display(&self,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<(u64,Vec<String>)>{
+    pub(crate) fn read_global_rules_display(&self,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<(u64,Vec<String>,litshop_research::owner_rule_policy::OwnerRuleEditReview)>{
         use crate::owner_rules_read as rules;
         rules::verify_rules_store(&self.root)?;
         let review=litshop_research::owner_rule_policy::OwnerRuleEditReview::prepare_global(&self.registry_path(),vec![],guard)?;
         let scope=NativeOwnerRuleScope{owner_session:self.session.clone(),level:NativeOwnerRuleLevel::Global as i32,..Default::default()};
         let view=rules::checked_view(scope,review.expected_revision(),review.current_rules(),guard)?;
         rules::verify_rules_store(&self.root)?;
-        Ok((view.saved_revision,view.rules))
+        Ok((view.saved_revision,view.rules,review))
     }
     fn issue_view(&mut self)->Wire<AgentSettingsProfiles>{
         let AgentSettingsDisplay{registry,rows,routes,resources}=self.read_display()?;

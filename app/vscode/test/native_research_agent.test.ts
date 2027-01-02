@@ -55,6 +55,45 @@ test('actual native research daemon runs main and manual ACP from VS Code exact 
  const env=(suffix:string)=>{const s=process.env['LITSHOP_TEST_NATIVE_RESEARCH_'+suffix];assert(s,'missing isolated Rust fixture field '+suffix);return s};
  const graphMode=process.env.LITSHOP_TEST_NATIVE_RESEARCH_GRAPH,residentMode=process.env.LITSHOP_TEST_NATIVE_RESEARCH_RESIDENT==='1',originalMode=process.env.LITSHOP_TEST_NATIVE_RESEARCH_ORIGINAL==='1',rebindMode=process.env.LITSHOP_TEST_NATIVE_RESEARCH_RESERVATION_REBIND==='1';assert(!originalMode||residentMode);assert(!rebindMode||residentMode&&!originalMode);
  const library=env('LIBRARY'),researchBase=env('BASE'),projectRoot=env('ROOT'),configRoot=env('CONFIG'),project={id:env('PROJECT'),generation:BigInt(env('GENERATION'))},taskId=env('TASK'),taskRevision=BigInt(env('TASK_REVISION')),reclaim=process.env.LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM==='1';
+ // Test-only telemetry: fixed labels, bounded enum projections and monotonic
+ // timings. Never serialize provider messages, errors, IDs or raw views.
+ const testStarted=performance.now(),elapsed=()=>Math.round(performance.now()-testStarted);
+ const mode=residentMode?(originalMode?'resident-markdown':rebindMode?'resident-rebind':'resident-plaintext'):graphMode==='2'?'graph-proposal':graphMode==='1'?'graph-scope':reclaim?'reclaim':'normal';
+ const trace=(stage:string,event:string,data:Record<string,unknown>={})=>console.log('[native-research-fixture] '+JSON.stringify({mode,stage,event,elapsedMs:elapsed(),...data}));
+ const namedEnum=(values:object,value:unknown)=>typeof value==='number'&&Number.isInteger(value)&&typeof (values as Record<number,unknown>)[value]==='string'?(values as Record<number,string>)[value]:'unknown';
+ const category=(value:unknown,allowed:readonly string[])=>value===undefined?'none':typeof value==='string'&&allowed.includes(value)?value:'unknown';
+ const statusFacts=(s:NativeResearchStatus)=>({
+   kind:category(s.kind,['coordinator','manual']),phase:category(s.state.phase,['disconnected','opening','ready','running','closing','closed','failed']),
+   connectionFailure:category(s.state.connectionFailure,['launch','handshake','native_tools_unavailable','authentication_required','authentication_unavailable','authentication_declined','authentication_failed','load_unsupported','resume_unsupported','config_rejected','attach']),
+   canSend:s.state.canSend,canStop:s.state.canStop,canStart:s.state.canStart,canClose:s.state.canClose,canReclaim:s.state.canReclaim,
+   workerReaped:s.state.workerReaped,archiveFailed:s.state.archiveFailed,reclaim:category(s.state.reclaim,['requested','approved','rejected','consumed']),
+   historyIssue:category(s.historyIssue,['missing','unavailable','limited'])
+ });
+ let lastStatus:ReturnType<typeof statusFacts>|undefined;
+ let historyReadCount=0,historyTotalMs=0;
+ type HistoryStep='open'|'coordinator'|'archive'|'release';
+ let historyRead:{startMs:number;endMs?:number;step:HistoryStep;failureStep?:HistoryStep;outcome:'active'|'available'|'missing'|'unavailable'|'limited'|'error'}|undefined;
+ const historyFacts=()=>({readCount:historyReadCount,totalMs:historyTotalMs,lastRead:historyRead});
+ const poll=async<T>(stage:string,read:()=>Promise<T>,predicate:(value:T)=>boolean,facts:(value:T)=>Record<string,unknown>,deadline:string)=>{
+   const startMs=elapsed();let polls=0,readStartedMs:number|undefined,lastReadMs:number|undefined,maxReadMs=0,last:Record<string,unknown>|undefined;
+   let outcome='error';const transitions:{atMs:number;state:Record<string,unknown>}[]=[];
+   trace(stage,'begin');
+   try{
+     for(let i=0;i<200;i++){
+       polls++;readStartedMs=elapsed();
+       const value=await read();
+       lastReadMs=elapsed()-readStartedMs;maxReadMs=Math.max(maxReadMs,lastReadMs);readStartedMs=undefined;const next=facts(value);
+       if(JSON.stringify(next)!==JSON.stringify(last)){transitions.push({atMs:elapsed(),state:next});if(transitions.length>8)transitions.shift();}
+       last=next;
+       if(predicate(value)){outcome='matched';return value;}
+       await delay(100);
+     }
+     outcome='deadline';throw Error(deadline+' ('+stage+')');
+   }finally{
+     trace(stage,outcome,{durationMs:elapsed()-startMs,polls,lastReadMs,maxReadMs,unfinishedReadSinceMs:readStartedMs,last,transitions,lastStatus,history:historyFacts()});
+   }
+ };
+ trace('fixture','begin');
  const launch=await canonicalNativeResearchLaunch({executable:actual!,library,researchBase},projectRoot,configRoot);
  let c:NativeResearchAgentClient|undefined,read:ApplicationClient|undefined;
  try{
@@ -70,37 +109,55 @@ test('actual native research daemon runs main and manual ACP from VS Code exact 
    confirmGraph:async r=>{graphReviews++;assert(r.request?.action.case!==undefined);return graphAllowed},
    confirmLaunch:async r=>{launches++;assert.equal(r.launch?.workspace,projectRoot);assert.equal(r.launch?.workingDirectory,undefined);assert.equal(r.launch?.osContained,false);return allowed},chooseWorkflow:async()=>create(NativeResearchWorkflowSchema,{delegate:reclaim||graphMode==='2'||residentMode}),
    readMainHistory:async status=>{
-    const h=await read!.openResearchProgress(selected);try{const main=await readCoordinatorSnapshot(read!,h,Number(h.scope?.scheduleRevision));if(!main.main||main.main.conversationId!==status.conversationId)return {messages:[],historyIssue:'unavailable'};const history=await readCoordinatorHistorySnapshot(read!,h,main);return {title:main.main.title??main.main.name,summary:main.main.summary,messages:history.turns.flatMap(t=>[{human:true,text:t.userText,complete:true},...(t.assistantText===undefined?[]:[{human:false,text:t.assistantText,complete:true}])]),...(history.availability==='available'?{}:{historyIssue:history.availability})}}finally{await read!.releaseResearchProgress(h)}
+    const timing:NonNullable<typeof historyRead>={startMs:elapsed(),step:'open',outcome:'active'};
+    historyRead=timing;historyReadCount++;
+    try{
+     const h=await read!.openResearchProgress(selected);
+     try{
+      timing.step='coordinator';const main=await readCoordinatorSnapshot(read!,h,Number(h.scope?.scheduleRevision));
+      if(!main.main||main.main.conversationId!==status.conversationId){timing.outcome='unavailable';return {messages:[],historyIssue:'unavailable'}}
+      timing.step='archive';const history=await readCoordinatorHistorySnapshot(read!,h,main);timing.outcome=history.availability;
+      return {title:main.main.title??main.main.name,summary:main.main.summary,messages:history.turns.flatMap(t=>[{human:true,text:t.userText,complete:true},...(t.assistantText===undefined?[]:[{human:false,text:t.assistantText,complete:true}])]),...(history.availability==='available'?{}:{historyIssue:history.availability})}
+     }catch(error){timing.failureStep=timing.step;throw error}
+     finally{timing.step='release';await read!.releaseResearchProgress(h)}
+    }catch(error){timing.failureStep??=timing.step;timing.outcome='error';throw error}
+    finally{timing.endMs=elapsed();historyTotalMs+=timing.endMs-timing.startMs}
    }
   });
-  const wait=async(predicate:(s:Awaited<ReturnType<NativeResearchAgentClient['status']>>)=>boolean)=>{for(let i=0;i<200;i++){const s=await c!.status();if(predicate(s))return s;await delay(100)}throw Error('actual native research state deadline')};
+  const wait=(stage:string,predicate:(s:NativeResearchStatus)=>boolean)=>poll(stage,()=>c!.status(),predicate,s=>(lastStatus=statusFacts(s)),'actual native research state deadline');
   const start=async(name:string)=>{const choices=await c!.choices(),choice=choices.find(p=>p.name===name);assert(choice,`real fixture profile ${name}`);await c!.status();return c!.control('start',undefined,choice)};
   c.select({kind:'coordinator',title:selected.name,role:'coordinator'});
   if(residentMode){
    const source=(suffix:string)=>{const value=process.env['LITSHOP_TEST_NATIVE_RESIDENT_'+suffix];assert(value,'missing exact resident fixture field '+suffix);return value};
    const reference=source('REFERENCE'),unit=source('UNIT'),unitRevision=BigInt(source('UNIT_REVISION')),quote=source('QUOTE');
-   assert(c.canControlResident);allowed=true;await start('Resident fixture Coordinator');await wait(s=>s.state.canSend);await c.control('send','Delegate verifier');await wait(s=>s.state.canSend);
-   const waitResident=async(predicate:(v:Awaited<ReturnType<NativeResearchAgentClient['residentView']>>)=>boolean)=>{for(let i=0;i<200;i++){const v=await c!.residentView();if(predicate(v))return v;await delay(100)}throw Error('actual resident verifier state deadline')};
-   let view=await waitResident(v=>v.taskChoices.some(t=>t.title==='Verify evidence'&&t.canLaunch));const makeLaunch=(v:typeof view)=>{const t=v.taskChoices.find(t=>t.title==='Verify evidence'&&t.canLaunch);assert(t&&v.coordinatorEpoch&&v.eligibleReferences.some(r=>r.referenceId===reference&&r.unitId===unit&&r.unitRevision===unitRevision));return {case:'launch' as const,value:{selection:{taskId:t.taskId,expectedTaskRevision:t.taskRevision,referenceIds:[reference],coordinatorEpoch:v.coordinatorEpoch},allowProfileAuth:false}}};
+   assert(c.canControlResident);allowed=true;await start('Resident fixture Coordinator');await wait('resident-coordinator-ready',s=>s.state.canSend);await c.control('send','Delegate verifier');await wait('resident-delegation-complete',s=>s.state.canSend);
+   const waitResident=(stage:string,predicate:(v:Awaited<ReturnType<NativeResearchAgentClient['residentView']>>)=>boolean,targetClaimId?:string)=>poll(stage,()=>c!.residentView(),predicate,v=>{
+    const target=targetClaimId===undefined?undefined:v.claims.find(x=>x.claimId===targetClaimId);
+    return {phase:v.live?namedEnum(NativeResidentPhase,v.live.phase):'absent',
+     reservation:residentReservationState(v),hasCoordinator:!!v.coordinatorEpoch,taskChoices:v.taskChoices.length,claimCount:v.claims.length,
+     targetClaimState:targetClaimId===undefined?'not-selected':target?namedEnum(NativeResidentClaimState,target.state):'absent',
+     targetClaimGrade:target?namedEnum(NativeResidentClaimGrade,target.grade):'absent'};
+   },'actual resident verifier state deadline');
+   let view=await waitResident('resident-task-launchable',v=>v.taskChoices.some(t=>t.title==='Verify evidence'&&t.canLaunch));const makeLaunch=(v:typeof view)=>{const t=v.taskChoices.find(t=>t.title==='Verify evidence'&&t.canLaunch);assert(t&&v.coordinatorEpoch&&v.eligibleReferences.some(r=>r.referenceId===reference&&r.unitId===unit&&r.unitRevision===unitRevision));return {case:'launch' as const,value:{selection:{taskId:t.taskId,expectedTaskRevision:t.taskRevision,referenceIds:[reference],coordinatorEpoch:v.coordinatorEpoch},allowProfileAuth:false}}};
    if(rebindMode){
     // Reservation is persisted separately from any provider actor or source
     // scope. Close the actual Coordinator, retain the same task, and restart.
     const reservation=view.reservation,epoch=view.coordinatorEpoch;assert(reservation&&epoch&&residentReservationState(view)==='ready'&&!view.live);
     const oldView=view,oldLaunch=makeLaunch(view);
-    await wait(s=>s.state.canClose);await c.control('close');await wait(s=>s.state.workerReaped&&s.state.canStart);
-    view=await waitResident(v=>!v.coordinatorEpoch&&residentReservationState(v)==='blocked');assert.deepEqual(view.reservation,reservation);assert.equal(view.taskChoices.length,0);assert(!view.live&&!residentActorScope(view));
+    await wait('resident-rebind-close-ready',s=>s.state.canClose);await c.control('close');await wait('resident-rebind-coordinator-reaped',s=>s.state.workerReaped&&s.state.canStart);
+    view=await waitResident('resident-reservation-blocked',v=>!v.coordinatorEpoch&&residentReservationState(v)==='blocked');assert.deepEqual(view.reservation,reservation);assert.equal(view.taskChoices.length,0);assert(!view.live&&!residentActorScope(view));
     await assert.rejects(c.residentControl(oldView,oldLaunch));assert.equal(residentReviews,0);
-    await start('Resident fixture Coordinator');await wait(s=>s.state.canSend);
-    view=await waitResident(v=>residentReservationState(v)==='rebind');assert(view.coordinatorEpoch&&view.coordinatorEpoch!==epoch&&view.reservation?.taskId===reservation.taskId&&view.reservation.taskRevision===reservation.taskRevision&&!view.live);
+    await start('Resident fixture Coordinator');await wait('resident-rebind-coordinator-ready',s=>s.state.canSend);
+    view=await waitResident('resident-reservation-rebind',v=>residentReservationState(v)==='rebind');assert(view.coordinatorEpoch&&view.coordinatorEpoch!==epoch&&view.reservation?.taskId===reservation.taskId&&view.reservation.taskRevision===reservation.taskRevision&&!view.live);
     const exactRebind=(v:typeof view)=>{const t=v.taskChoices.find(t=>t.reservationRebind);assert(t?.canRenew&&!t.canLaunch&&v.coordinatorEpoch&&v.reservation?.taskId===t.taskId);return {case:'renew' as const,value:{reservationRebind:true,selection:{taskId:t.taskId,expectedTaskRevision:t.taskRevision,coordinatorEpoch:v.coordinatorEpoch,referenceIds:[] as string[]}}}};
     const proposed=exactRebind(view);await assert.rejects(c.residentControl(view,{...proposed,value:{...proposed.value,reservationRebind:false}}));await assert.rejects(c.residentControl(view,{...proposed,value:{...proposed.value,selection:{...proposed.value.selection,referenceIds:[reference]}}}));assert.equal(residentReviews,0);
     await assert.rejects(c.residentControl(view,proposed));assert.equal(rebindReviews,1);await assert.rejects(c.residentControl(view,proposed));
     residentAllowed=true;view=await c.residentView();const rebound=await c.residentControl(view,exactRebind(view));assert(rebound.outcome.case==='renewed'&&rebound.outcome.value.taskId===reservation.taskId&&rebound.outcome.value.taskRevision>reservation.taskRevision);assert.equal(rebindReviews,2);const reboundRevision=rebound.outcome.value.taskRevision;
-    view=await waitResident(v=>residentReservationState(v)==='ready');assert(view.reservation?.taskId===reservation.taskId&&view.reservation.taskRevision===reboundRevision&&!view.live&&!residentActorScope(view));
+    view=await waitResident('resident-reservation-ready',v=>residentReservationState(v)==='ready');assert(view.reservation?.taskId===reservation.taskId&&view.reservation.taskRevision===reboundRevision&&!view.live&&!residentActorScope(view));
     residentAllowed=false; // the subsequent real launch still requires a separate owner review
    }
    const launchReviewStart=residentReviews,first=makeLaunch(view);await assert.rejects(c.residentControl(view,first));assert.equal(residentReviews,launchReviewStart+1);await assert.rejects(c.residentControl(view,first));residentAllowed=true;view=await c.residentView();const launched=await c.residentControl(view,makeLaunch(view));assert(launched.outcome.case==='launched');
-   view=await waitResident(v=>v.live?.phase===NativeResidentPhase.NEEDS_SOURCE_REVIEW);const actorScope=residentActorScope(view);assert(actorScope);
+   view=await waitResident('resident-source-review',v=>v.live?.phase===NativeResidentPhase.NEEDS_SOURCE_REVIEW);const actorScope=residentActorScope(view);assert(actorScope);
    let exactSource:ReturnType<typeof deriveOriginalUtf8Selection>['source']={unitId:unit,unitRevision,attachmentId:source('ATTACHMENT'),attachmentVersion:BigInt(source('ATTACHMENT_VERSION')),attachmentSha256:source('ATTACHMENT_SHA256'),locator:{case:'plaintext',value:{byteOffset:0n,byteLength:Buffer.byteLength(quote,'utf8')}}};
    let displayFile:string|undefined;
    if(originalMode){
@@ -133,9 +190,9 @@ test('actual native research daemon runs main and manual ACP from VS Code exact 
    const cancelled=await c.residentControl(view,{case:'cancelClaim',value:{scope:actorScope,claimId:pendingId,expectedUpdatedSequence:pendingRow.updatedSequence}});assert(cancelled.outcome.case==='claimCancelled'&&cancelled.outcome.value.claimId===pendingId);
    view=await c.residentView();residentAllowed=false;await assert.rejects(c.residentControl(view,{case:'doiSource',value:{scope:actorScope,provider:NativeResidentDoiProvider.CROSSREF}}));residentAllowed=true;
    view=await c.residentView();const witness=residentActorScope(view);assert(witness);const local=await c.residentControl(view,{case:'localOnly',value:witness});assert(local.outcome.case==='localOnly');
-   view=await waitResident(v=>v.live?.phase===NativeResidentPhase.IDLE);const exact=residentActorScope(view);assert(exact);
+   view=await waitResident('resident-local-only-idle',v=>v.live?.phase===NativeResidentPhase.IDLE);const exact=residentActorScope(view);assert(exact);
    const queued=await c.residentControl(view,{case:'queueClaim',value:{scope:exact,referenceId:reference,source:exactSource,selectedQuote:quote,claim:'Measurement reported was 42.'}});
-   assert(queued.outcome.case==='claimQueued');const claimId=queued.outcome.value.claimId;view=await waitResident(v=>v.claims.some(x=>x.claimId===claimId&&x.state===NativeResidentClaimState.ASSESSED));assert(view.claims.some(x=>x.claimId===claimId&&x.grade===NativeResidentClaimGrade.SUPPORTED));
+   assert(queued.outcome.case==='claimQueued');const claimId=queued.outcome.value.claimId;view=await waitResident('resident-claim-assessed',v=>v.claims.some(x=>x.claimId===claimId&&x.state===NativeResidentClaimState.ASSESSED),claimId);assert(view.claims.some(x=>x.claimId===claimId&&x.grade===NativeResidentClaimGrade.SUPPORTED));
    // Independent ordinary application RPC -> shared presentation DTO.
    // Neither the active actor nor original selected quote can be recovered
    // from tag86, and an earlier/released view cannot be reused.
@@ -149,13 +206,13 @@ test('actual native research daemon runs main and manual ACP from VS Code exact 
     await assert.rejects(read.readResearchEvidence({...h},ResearchEvidenceSelection.CLAIMS));
    }finally{await read.releaseResearchProgress(h)}
    await assert.rejects(read.readResearchEvidence(h,ResearchEvidenceSelection.CLAIMS));
-   assert(view.live?.actor&&view.live.attemptId);const stop=await c.residentControl(view,{case:'stop',value:{taskId:view.live.taskId,expectedTaskRevision:view.live.taskRevision,attemptId:view.live.attemptId,actor:view.live.actor}});assert(stop.outcome.case==='stopAccepted');await waitResident(v=>v.live?.phase===NativeResidentPhase.STOPPED);
+   assert(view.live?.actor&&view.live.attemptId);const stop=await c.residentControl(view,{case:'stop',value:{taskId:view.live.taskId,expectedTaskRevision:view.live.taskRevision,attemptId:view.live.attemptId,actor:view.live.actor}});assert(stop.outcome.case==='stopAccepted');await waitResident('resident-stopped',v=>v.live?.phase===NativeResidentPhase.STOPPED);
    if(displayFile)await assert.rejects(lstat(displayFile),{code:'ENOENT'});
-   await wait(s=>s.state.canClose);await c.control('close');await wait(s=>s.state.workerReaped);await c.dispose();await c.whenExited();return;
+   await wait('resident-coordinator-close-ready',s=>s.state.canClose);await c.control('close');await wait('resident-coordinator-reaped',s=>s.state.workerReaped);await c.dispose();await c.whenExited();return;
   }
   if(graphMode==='2'){
-   assert(c.canControlGraph);let view=await c.graphView();assert.equal(view.latestRevision,0n);allowed=true;await start('Graph fixture Coordinator');await wait(s=>s.state.canSend);
-   const sent=await c.control('send','Propose graph');assert(sent.applied&&sent.admittedTurn);await wait(s=>s.state.canSend);
+   assert(c.canControlGraph);let view=await c.graphView();assert.equal(view.latestRevision,0n);allowed=true;await start('Graph fixture Coordinator');await wait('graph-coordinator-ready',s=>s.state.canSend);
+   const sent=await c.control('send','Propose graph');assert(sent.applied&&sent.admittedTurn);await wait('graph-proposal-complete',s=>s.state.canSend);
    view=await c.graphView();const pending=view.proposals.find(p=>p.state===NativeGraphProposalState.PENDING);assert(pending&&pending.baseRevision===0n&&pending.edits.length===5);assert(view.taskLabels.some(t=>t.title==='Graph source')&&view.taskLabels.some(t=>t.title==='Graph target'));
    const decision={case:'proposalDecision' as const,value:{proposalId:pending.proposalId,expectedProposalRevision:pending.revision,apply:true}};
    await assert.rejects(c.graphControl(view,decision));assert.equal(graphReviews,1);await assert.rejects(c.graphControl(view,decision));view=await c.graphView();assert.equal(view.latestRevision,0n);
@@ -165,7 +222,7 @@ test('actual native research daemon runs main and manual ACP from VS Code exact 
    view=await c.graphView(0n,0,1n);assert(view.graph?.tasks.every(t=>t.savedGraphRevision===1n&&t.pending));
    // Independent ordinary read RPC exposes exact persisted saved pins, no owner authority.
    const h=await read.openResearchProgress(selected);try{const page=await read.readResearchProgress(h,{case:'tasks',value:{}});assert(page.rows.case==='tasks');const rows=page.rows.value.rows.filter(t=>['Graph source','Graph target'].includes(t.title));assert.equal(rows.length,2);assert(rows.every(r=>r.graphPin?.graphRevision===1n));}finally{await read.releaseResearchProgress(h)}
-   await wait(s=>s.state.canClose);await c.control('close');await wait(s=>s.state.workerReaped);await c.dispose();await c.whenExited();return;
+   await wait('graph-coordinator-close-ready',s=>s.state.canClose);await c.control('close');await wait('graph-coordinator-reaped',s=>s.state.workerReaped);await c.dispose();await c.whenExited();return;
   }
   if(graphMode==='1'){
    assert(c.canControlGraph);let v=await c.graphView();const coordinator=v.roleChoices.find(r=>r.role===ResearchRole.COORDINATOR),child=v.roleChoices.find(r=>r.role!==ResearchRole.COORDINATOR);assert(coordinator?.selectionId&&child?.selectionId);
@@ -174,14 +231,14 @@ test('actual native research daemon runs main and manual ACP from VS Code exact 
    graphAllowed=true;const applied=await c.graphControl(v,set(v));assert.equal(applied.outcome.case,'scopeState');v=await c.graphView();assert(v.scopeState?.active);const revision=v.scopeState.revision;
    const revoked=await c.graphControl(v,{case:'revokeScope',value:{expectedScopeRevision:revision}});assert.equal(revoked.outcome.case,'scopeState');v=await c.graphView();assert(v.scopeState&&!v.scopeState.active&&!v.scopeState.policy);assert.equal(graphReviews,3);
   }
-  await assert.rejects(start(reclaim?'Reclaim fixture Coordinator':'Native synthetic ACP'));assert.equal(launches,1);allowed=true;await start(reclaim?'Reclaim fixture Coordinator':'Native synthetic ACP');await wait(s=>s.state.canSend);
-  if(!reclaim){const sent=await c.control('send','Synthetic main message');assert(sent.applied&&sent.historyPending&&!sent.historyPersisted);await wait(s=>s.state.canStop);await c.control('stop');await wait(s=>s.state.canSend);const stored=await wait(s=>s.messages.some(m=>m.human&&m.text==='Synthetic main message'));assert(stored.messages.some(m=>m.human&&m.text==='Synthetic main message'));}
-  c.select({kind:'manual',title:'Terminal fixture',role:'verifier',taskId,taskRevision});await start('Native synthetic ACP');await wait(s=>s.state.canSend);
-  const text='Synthetic manual persisted';const receipt=await c.control('send',text);assert(receipt.applied&&receipt.historyPersisted&&receipt.admittedTurn);const stored=await wait(s=>s.state.canSend&&s.messages.some(m=>m.human&&m.text===text)&&s.messages.some(m=>!m.human));assert(stored.messages.length>=2);
-  if(reclaim){await wait(s=>s.state.canReclaim);const r=await c.control('reclaim','Review terminal evidence');assert(r.applied&&r.reclaimId);const result=await wait(s=>s.state.reclaim==='consumed'&&s.state.workerReaped);assert(!result.state.canStart&&!result.state.canSend);}else{await c.control('close');await wait(s=>s.state.workerReaped);await start('Native synthetic ACP');const reopened=await wait(s=>s.state.canSend);assert(reopened.messages.some(m=>m.human&&m.text===text));await c.control('close');await wait(s=>s.state.workerReaped)}
-  c.select({kind:'coordinator',title:selected.name,role:'coordinator'});await wait(s=>s.state.canClose);await c.control('close');await wait(s=>s.state.workerReaped);
+  await assert.rejects(start(reclaim?'Reclaim fixture Coordinator':'Native synthetic ACP'));assert.equal(launches,1);allowed=true;await start(reclaim?'Reclaim fixture Coordinator':'Native synthetic ACP');await wait('coordinator-ready',s=>s.state.canSend);
+  if(!reclaim){const sent=await c.control('send','Synthetic main message');assert(sent.applied&&sent.historyPending&&!sent.historyPersisted);await wait('main-send-admitted',s=>s.state.canStop);await c.control('stop');await wait('main-stopped-ready',s=>s.state.canSend);const stored=await wait('main-history-persisted',s=>s.messages.some(m=>m.human&&m.text==='Synthetic main message'));assert(stored.messages.some(m=>m.human&&m.text==='Synthetic main message'));}
+  c.select({kind:'manual',title:'Terminal fixture',role:'verifier',taskId,taskRevision});await start('Native synthetic ACP');await wait('manual-ready',s=>s.state.canSend);
+  const text='Synthetic manual persisted';const receipt=await c.control('send',text);assert(receipt.applied&&receipt.historyPersisted&&receipt.admittedTurn);const stored=await wait('manual-history-persisted',s=>s.state.canSend&&s.messages.some(m=>m.human&&m.text===text)&&s.messages.some(m=>!m.human));assert(stored.messages.length>=2);
+  if(reclaim){await wait('manual-reclaim-ready',s=>s.state.canReclaim);const r=await c.control('reclaim','Review terminal evidence');assert(r.applied&&r.reclaimId);const result=await wait('manual-reclaim-consumed',s=>s.state.reclaim==='consumed'&&s.state.workerReaped);assert(!result.state.canStart&&!result.state.canSend);}else{await c.control('close');await wait('manual-close-reaped',s=>s.state.workerReaped);await start('Native synthetic ACP');const reopened=await wait('manual-reopened-ready',s=>s.state.canSend);assert(reopened.messages.some(m=>m.human&&m.text===text));await c.control('close');await wait('manual-reopened-reaped',s=>s.state.workerReaped)}
+  c.select({kind:'coordinator',title:selected.name,role:'coordinator'});await wait('coordinator-close-ready',s=>s.state.canClose);await c.control('close');await wait('coordinator-reaped',s=>s.state.workerReaped);
   await c.dispose();await c.whenExited();assert(c.workerExited);
- }finally{await c?.dispose();await c?.whenExited();await read?.dispose()}
+ }finally{trace('fixture','cleanup',{lastStatus,history:historyFacts()});await c?.dispose();await c?.whenExited();await read?.dispose()}
 });
 
 test('native graph framed owner exact review: scope deny/apply/revoke and forged reverse rejection',{skip:process.platform==='win32'},async()=>{

@@ -324,8 +324,8 @@ pub use native_task::{NativeTaskSelection,NativeTaskOperation,NativeTaskRequest,
 pub(crate) use native_task::{TaskProjection,TaskProjectionGate,TaskDisplay,TaskDisplayContext,TaskDisplayCapabilities,TaskCapabilityDirectory,TaskCapabilityRow,TaskConfiguration,TaskConfigGroup,TaskConfigChoice,valid_task_offer_id};
 
 mod native_settings;
-pub use native_settings::{classify_settings_asset,parse_settings_request,valid_settings_binding,SettingsCommand,SettingsDefaultsResult,SettingsGlobalBuiltinResult,SettingsRequest,SettingsReview,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT,SETTINGS_ENTRY};
-pub(crate) use native_settings::{SettingsGate,SettingsProjection,SettingsProfile,SettingsCapabilities,builtin_id as settings_builtin_id,role as settings_role};
+pub use native_settings::{classify_settings_asset,parse_settings_request,valid_settings_binding,SettingsCommand,SettingsDefaultsResult,SettingsGlobalBuiltinResult,SettingsGlobalRulesResult,SettingsRequest,SettingsReview,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT,SETTINGS_ENTRY};
+pub(crate) use native_settings::{owner_rule_revision as settings_owner_rule_revision,owner_rule_rows as settings_owner_rule_rows,SettingsGate,SettingsProjection,SettingsProfile,SettingsCapabilities,builtin_id as settings_builtin_id,role as settings_role};
 
 mod native_artifact;
 pub use native_artifact::{ArtifactIntent,ArtifactOperation,parse_artifact_intent,MAX_ARTIFACT_REQUEST,ArtifactPublicationOutcome,ArtifactPublicationAttempt,PendingArtifactPublication};

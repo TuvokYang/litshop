@@ -1,0 +1,23 @@
+@if(store.view();as vm){
+<lit-modal [open]="true" [title]="vm.zh?'全局 Rules':'Global Rules'" [size]="'regular'"
+ [closeOnBackdrop]="false" [showApply]="false" [showCancel]="false" [closeLabel]="vm.zh?'关闭':'Close'" (closed)="dismissed.emit()">
+ <div class="rules-form">
+  <small class="rules-note">{{vm.zh?'仅修改全局默认规则，最多 8 条。已运行会话的提示词不会自动刷新。':'Changes global default rules only (up to 8). Existing session prompts are not automatically refreshed.'}}</small>
+  @for(row of vm.rows;track row.id;let i=$index){
+   <div class="rules-row">
+    <div class="rules-row-header">
+     <label [attr.for]="'native-rule-'+row.id">{{vm.zh?'规则':'Rule'}} {{i+1}}</label>
+     <small>{{row.bytes}} / 1024 B</small>
+     <button type="button" class="agent-settings-button" (click)="store.remove(row.id)">{{vm.zh?'移除':'Remove'}}</button>
+    </div>
+    <textarea [id]="'native-rule-'+row.id" [value]="row.text" [attr.aria-invalid]="!row.valid" maxlength="1024" (input)="store.update(row.id,$event)"></textarea>
+   </div>
+  }
+  @if(vm.canAdd){<button type="button" class="agent-settings-button" (click)="store.add()">{{vm.zh?'＋ 添加规则':'+ Add rule'}}</button>}
+ </div>
+ <div modal-actions class="rules-actions">
+  <button type="button" class="agent-settings-button" (click)="dismissed.emit()">{{vm.zh?'取消':'Cancel'}}</button>
+  <button type="button" class="agent-settings-button" [disabled]="!vm.changed||!vm.valid" (click)="applied.emit($event)">{{vm.zh?'应用':'Apply'}}</button>
+ </div>
+</lit-modal>
+}
