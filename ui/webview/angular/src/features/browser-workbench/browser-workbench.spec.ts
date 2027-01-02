@@ -80,6 +80,16 @@ describe.skipIf(!research)('Actual Angular workbench research shell',()=>{
    const retainedTaskView=root.querySelector('lit-browser-research-view');expect(retainedTaskView).not.toBeNull();
    await store.selectTask(task!.id,false);await wait(()=>store.researchView()==='task'&&store.taskSnapshot()?.taskId===task!.id);
    expect(root.querySelector('lit-browser-research-view')).toBe(retainedTaskView);
+   // Independent board chronology selects through the exact same real owner
+   // backend, not through a separate fixture or task-control command.
+   const currentProject=store.projects()?.projects.find(row=>row.id===project.id&&row.generation===project.generation);
+   expect(currentProject).toBeDefined();await store.selectProject(currentProject!);await wait(()=>store.researchView()==='board');
+   const displayTitle=task!.permanentTitle??task!.title;
+   const historyRow=()=>Array.from(root.querySelectorAll<HTMLButtonElement>('lit-board-task-history .research-board-history-row'))
+    .find(button=>button.querySelector('.research-board-history-name')?.textContent?.trim()===displayTitle);
+   await wait(()=>!!historyRow());expect(historyRow()!.disabled).toBe(false);
+   historyRow()!.click();
+   await wait(()=>store.researchView()==='task'&&store.taskSnapshot()?.taskId===task!.id);
    expect(root.querySelector('textarea')).toBeNull(); // this actual daemon is read-only
   }finally{fixture.destroy();width.mockRestore();height.mockRestore();}
  },30000);

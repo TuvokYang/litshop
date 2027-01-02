@@ -6,7 +6,7 @@ import { ApplicationClient,canonicalScope } from '../src/rpc';
 import { hostProbe } from '../src/host';
 import { ResearchProgressModel } from '../src/research_progress_model';
 import { decodeHostMessage,taskDisplayTitle } from '../../../ui/webview/src/contracts';
-import { projectBoardProjection } from '../../../ui/webview/src/research-board-shell';
+import { projectBoardProjection } from '../../../ui/webview/src/board-projection';
 const names=['DAEMON','LIBRARY','BASE','ARCHIVE','PROJECT','GENERATION','TASK','AUTHORED','EXPECTED','FRESH'] as const;
 const env=(key:typeof names[number])=>process.env['LITSHOP_TEST_PERMANENT_TITLE_'+key];
 const enabled=names.some(k=>env(k)!==undefined);

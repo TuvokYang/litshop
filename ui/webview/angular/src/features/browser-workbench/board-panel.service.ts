@@ -72,7 +72,12 @@ export class BoardPanelService {
       const batch=await this.owner.boardEvents(this.cursor);
       if(this.closed)return;
       if(batch){
-        if(!accept(batch,current,!this.accepted&&!batch.historyGap))return; // invalid/stale receipt: stop, never skip cursor
+        if(!accept(batch,current,!this.accepted&&!batch.historyGap)){
+          // A rejected read receipt is not admitted. The next bounded poll
+          // asks the same owner from the unchanged cursor; no event, baseline
+          // or visual delivery is committed, and no action is retried.
+          later();return;
+        }
         // Stream receipt first, then optional visual motion. An initial or
         // history-gap baseline never masquerades as a fresh communication.
         if(this.accepted&&!batch.historyGap){

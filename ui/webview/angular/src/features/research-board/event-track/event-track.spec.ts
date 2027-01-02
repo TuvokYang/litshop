@@ -69,6 +69,44 @@ describe('actual event-track receipts and continuous geometry',()=>{
   expect(store.moveRail(3,rail.end)).toBe(true);expect(store.scrollTop()).toBe(rail.maximum);store.releaseRail(3);
   rowBounds(store);
  });
+ it('leaves a rejected initial baseline unreserved and admits its exact receipt when the projection becomes current',async()=>{
+  const {store,clock}=setup();
+  const first=batch(0,2,2);
+  expect(store.apply(first,view(1),{animateEntrance:true})).toBe(false);
+  expect(store.reservation().planeHeight).toBe(0);expect(store.rows()).toHaveLength(0);
+  await clock.step(RESERVE_MS);expect(store.reservation().planeHeight).toBe(0);
+  expect(store.apply(first,view(2))).toBe(true);await clock.step(RESERVE_MS);
+  const keys=['scheduler:'+project+':1','scheduler:'+project+':2'];
+  expect(store.rows().map(r=>r.record.id)).toEqual(keys);
+  expect(store.apply(first,view(2))).toBe(false);expect(store.rows().map(r=>r.record.id)).toEqual(keys);
+  expect(store.apply(batch(2,3,3),view(3))).toBe(true);await clock.step(ROLL_MS);
+  expect(store.rows().map(r=>r.record.id)).toEqual([...keys,'scheduler:'+project+':3']);
+ });
+ it('rejects an unadmitted next batch without changing rows or motion and accepts the exact corrected authority',async()=>{
+  const {store,clock}=setup();
+  expect(store.apply(batch(0,2,1),view(1))).toBe(true);await clock.step(RESERVE_MS);
+  const before=store.rows(),next=batch(2,3,2);
+  expect(store.apply(next,view(1))).toBe(false);expect(store.rows()).toBe(before);
+  await clock.step(ROLL_MS);expect(store.rows()).toBe(before);
+  expect(store.apply(next,view(2))).toBe(true);await clock.step(ROLL_MS);
+  const keys=store.rows().map(r=>r.record.id);
+  expect(keys).toEqual(['scheduler:'+project+':1','scheduler:'+project+':2','scheduler:'+project+':3']);
+  expect(store.apply(next,view(2))).toBe(false);expect(store.rows().map(r=>r.record.id)).toEqual(keys);
+ });
+ it('rejects a conflicting retained signal receipt without admitting the rest of its batch or poisoning its cursor',()=>{
+  const {store}=setup(true);
+  const target='33333333-3333-4333-8333-333333333333',attempt='44444444-4444-4444-8444-444444444444',eventId='55555555-5555-4555-8555-555555555555';
+  const signal={eventId,sequence:'4',generation:'1',timeMs:1700000000000,sourceTaskId:task,sourceTaskRevision:'2',sourceAttemptId:attempt,targetTaskId:target,targetTaskRevision:'2',summary:'真实实验结果',route:{outputPort:'results',inputSlot:'verify',graphRevision:'1',schemaKind:1,schemaVersion:1,sourceTurn:'2',protocol:'native' as const}};
+  const first={...batch(0,4,1),events:[],signals:[signal]};
+  expect(store.apply(first,view(1))).toBe(true);
+  const oldRows=store.rows();
+  const followup=batch(4,6,2);
+  const conflict={...followup,events:[followup.events[0]!],signals:[{...signal,sequence:'6',summary:'不同结果'}]};
+  expect(store.apply(conflict,view(2))).toBe(false);expect(store.rows()).toBe(oldRows);
+  const accepted={...followup,events:[followup.events[0]!],signals:[{...signal,sequence:'6',eventId:'66666666-6666-4666-8666-666666666666'}]};
+  expect(store.apply(accepted,view(2))).toBe(true);
+  expect(store.rows().map(r=>r.record.id)).toEqual(['signal:'+eventId,'scheduler:'+project+':5','signal:66666666-6666-4666-8666-666666666666']);
+ });
  it('fails on invalid cursor/scope and restores a genuine history gap without synthetic rows or live entrance',()=>{
   const {store}=setup(true);expect(store.apply(batch(0,2,1),view(1))).toBe(true);
   expect(store.apply(batch(0,3,2),view(2))).toBe(false);

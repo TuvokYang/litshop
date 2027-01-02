@@ -5,6 +5,7 @@ import {ResearchConversation} from '../research-conversation';
 import {HandoffCards,HandoffEvidenceStore,HANDOFF_EVIDENCE_PORT,ResearchEvidence} from '../handoff-evidence';
 import {GraphRecords} from '../graph-records';
 import {ResearchGraph} from '../research-board/research-graph';
+import {BoardTaskHistory} from '../research-board/task-history/board-task-history';
 import {ArtifactPanel} from '../artifact-panel/artifact-panel';
 import {RESEARCH_OWNER_PORT,ResearchPanelOwner,type ResearchOwnerScope} from './research-owner';
 
@@ -13,14 +14,17 @@ import {RESEARCH_OWNER_PORT,ResearchPanelOwner,type ResearchOwnerScope} from './
 @Component({
  selector:'lit-research-panel-scope',
  standalone:true,
- imports:[ResearchConversation,ResearchComposer,HandoffCards,ResearchEvidence,ArtifactPanel,ResearchGraph,GraphRecords],
+ imports:[ResearchConversation,ResearchComposer,HandoffCards,ResearchEvidence,ArtifactPanel,ResearchGraph,BoardTaskHistory,GraphRecords],
  providers:[{provide:RESEARCH_COMPOSER_HOST,useExisting:forwardRef(()=>ResearchPanelScope)}],
  changeDetection:ChangeDetectionStrategy.OnPush,
  template: `
     <div class="panel-workspace"><section class="panel-conversation">
     @if(owner.board();as board){
       <header class="research-board-header"><span>{{board.title}}</span><lit-graph-records [snapshot]="scope().snapshot" [coordinator]="scope().offer" /><lit-research-evidence /></header>
-      <lit-research-graph [projection]="board" [locale]="scope().snapshot?.locale??'zh-CN'" [detailLoader]="owner.detailLoader" (selectedTask)="owner.selectBoard(scope().epoch,$event)" />
+      <div class="research-board-body">
+       <lit-board-task-history [projection]="board" [locale]="scope().snapshot?.locale??'zh-CN'" (selectedTask)="owner.selectBoard(scope().epoch,$event)" />
+       <lit-research-graph [projection]="board" [locale]="scope().snapshot?.locale??'zh-CN'" [detailLoader]="owner.detailLoader" (selectedTask)="owner.selectBoard(scope().epoch,$event)" />
+      </div>
     }@else{
     @if(scope().offer?.main;as main){
       <button class="coordinator-offer" type="button" (click)="selectCoordinator()">{{main.title??main.name}}</button>
@@ -35,7 +39,7 @@ import {RESEARCH_OWNER_PORT,ResearchPanelOwner,type ResearchOwnerScope} from './
  `,
  styles:[`:host{display:flex;flex-direction:column;min-width:0;min-height:0;width:100%;height:100%;overflow:hidden}
     .coordinator-offer{align-self:center;max-width:780px;width:calc(100% - 24px);text-align:left;background:transparent;border:0;color:inherit;padding:4px 8px;cursor:pointer;flex:none}
-    .coordinator-offer:hover{background:var(--hover,#eee)}.panel-workspace{display:flex;flex:1;min-height:0;min-width:0;width:100%}.panel-conversation{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0}.panel-conversation lit-research-graph{flex:1;min-height:0;width:100%}lit-artifact-panel:not([hidden]){flex:none}lit-research-conversation{flex:1;min-height:0}lit-research-composer{flex:none}`],
+    .coordinator-offer:hover{background:var(--hover,#eee)}.panel-workspace{display:flex;flex:1;min-height:0;min-width:0;width:100%}.panel-conversation{display:flex;flex:1;flex-direction:column;min-width:0;min-height:0}.panel-conversation lit-research-graph{flex:1;min-height:0;min-width:0;width:0}lit-artifact-panel:not([hidden]){flex:none}lit-research-conversation{flex:1;min-height:0}lit-research-composer{flex:none}`],
 })
 export class ResearchPanelScope{
  readonly scope=input.required<ResearchOwnerScope>();

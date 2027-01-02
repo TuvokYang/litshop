@@ -126,15 +126,24 @@ export class BrowserReadHost {
   if(this.hostMode==='native-read'&&(route==='chats/create'||route==='assets-version'||route==='library/search'||route==='library/restore'))throw new PreviewError('projection');
   if(route==='agent/settings'&&(!this.canReadAgentSettings()||body!==undefined||signal?.aborted))throw new PreviewError('projection');
   if(route==='research/page'&&this.hostMode!=='native-read')throw new PreviewError('projection');
+  if(signal?.aborted)throw new PreviewError('http-stale');
   const taskFence=this.hostMode==='native-read'&&route!=='capabilities'?this.nativeTaskReadFence:undefined;
   const taskRead=taskFence?.();if(taskFence&&!taskRead)throw new PreviewError('http-stale');
   const timeout=AbortSignal.timeout(20_000);const combined=signal?AbortSignal.any([signal,timeout]):timeout;
-  let response:Response;try{response=await this.transport('/api/preview/'+route,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json',Accept:'application/json','X-Litshop-Preview':'1'}:{Accept:'application/json','X-Litshop-Preview':'1'},...(body?{body:JSON.stringify(body)}:{}),signal:combined,credentials:'omit',cache:'no-store',redirect:'error'})}catch{throw new PreviewError('transport')}
+  let response:Response;try{response=await this.transport('/api/preview/'+route,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json',Accept:'application/json','X-Litshop-Preview':'1'}:{Accept:'application/json','X-Litshop-Preview':'1'},...(body?{body:JSON.stringify(body)}:{}),signal:combined,credentials:'omit',cache:'no-store',redirect:'error'})}catch{throw new PreviewError(combined.aborted?'http-stale':'transport')}
+  if(combined.aborted)throw new PreviewError('http-stale');
   if(!response.ok)throw new PreviewError(response.status===409?'http-stale':'http-unavailable');
   demand(response.headers.get('Content-Type')?.toLowerCase().startsWith('application/json'));
   // Streaming bound even where a Content-Length is absent or untrusted.
   demand(response.body);const reader=response.body.getReader();const chunks:Uint8Array[]=[];let count=0;
-  try{for(;;){const {done,value}=await reader.read();if(done)break;if(!value)continue;count+=value.byteLength;if(count>1024*1024){await reader.cancel();throw new PreviewError('too-large')}chunks.push(value)}}finally{reader.releaseLock()}
+  try{for(;;){
+   const {done,value}=await reader.read();if(done)break;
+   if(combined.aborted){void reader.cancel().catch(()=>{});throw new PreviewError('http-stale')}
+   if(!value)continue;count+=value.byteLength;if(count>1024*1024){void reader.cancel().catch(()=>{});throw new PreviewError('too-large')}chunks.push(value);
+  }}catch(error){if(error instanceof PreviewError)throw error;throw new PreviewError(combined.aborted?'http-stale':'transport')}finally{reader.releaseLock()}
+  // A custom native fetch may deliver completed bytes despite an aborted
+  // selection. Never publish that late projection/offer, including timeout.
+  if(combined.aborted)throw new PreviewError('http-stale');
   const bytes=new Uint8Array(count);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}let raw:unknown;try{raw=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))}catch{throw new PreviewError('invalid-json')}
   // Actual private native successful read response only. No browser-preview
   // header or raw response body can establish this local offer correlation.

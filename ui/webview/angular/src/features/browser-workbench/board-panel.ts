@@ -1,6 +1,7 @@
 import { afterNextRender, ChangeDetectionStrategy, Component, ElementRef, inject, input, output, viewChild, effect, untracked } from '@angular/core';
 import type { BoardGraphProjection } from '../../../../src/board-projection.js';
 import { ResearchGraph } from '../research-board/research-graph';
+import { BoardTaskHistory } from '../research-board/task-history/board-task-history';
 import type { BoardSelection } from '../research-board/research-graph-store';
 import { EventTrack } from '../research-board/event-track/event-track';
 import { EVENT_TRACK_SOURCE } from '../research-board/event-track/event-track-store';
@@ -13,7 +14,7 @@ import { BoardPanelService } from './board-panel.service';
 @Component({
   selector:'lit-browser-board-panel',
   standalone:true,
-  imports:[ResearchGraph,EventTrack,ResearchEvidence,GraphRecords],
+  imports:[ResearchGraph,BoardTaskHistory,EventTrack,ResearchEvidence,GraphRecords],
   providers:[
     BoardPanelService,HandoffEvidenceStore,BrowserHandoffPort,{provide:HANDOFF_EVIDENCE_PORT,useExisting:BrowserHandoffPort},
     {provide:EVENT_TRACK_SOURCE,useFactory:()=>{const panel=inject(BoardPanelService);return panel.source.bind(panel);}},
@@ -22,11 +23,14 @@ import { BoardPanelService } from './board-panel.service';
   template: `
     <section class="browser-research-board">
       <header class="research-board-header"><span>{{projection().title}}</span><lit-graph-records [snapshot]="panel.snapshot()" [coordinator]="panel.coordinator()" [eventBatch]="panel.events()" /><lit-research-evidence /></header>
-      <div #body class="angular-board-body">
+      <div class="research-board-body">
+      <lit-board-task-history [projection]="projection()" [locale]="locale()" (selectedTask)="selectedTask.emit($event)" />
+      <div #body class="angular-board-body research-board-canvas-area">
       <div #graph class="angular-board-graph">
         <lit-research-graph #renderedGraph [projection]="projection()" [locale]="locale()" [detailLoader]="panel.detailLoader" (selectedTask)="selectedTask.emit($event)" />
       </div>
       <lit-board-event-track #track [availableHeight]="panel.availableHeight()" [locale]="locale()" />
+      </div>
       </div>
     </section>
   `,
