@@ -20,6 +20,33 @@ The source can also run its same-process HTTP + genuine daemon verification usin
 
 The dev process watches only the official shared `ui/webview/src`, `static` and icon source directories plus `tsconfig.json`, `build.mjs` and `package-lock.json`. CSS-only edits atomically replace the validated static snapshot; TypeScript edits are compiled and bundled by the locked local builder into a temporary output directory and published as one successful bounded production closure. A failed compile preserves the previous bundle without touching the real daemon. The same-origin `GET /api/preview/assets-version` requires the normal preview header and reports only two opaque SHA-256 versions. Fixed CSS assets accept only the `?v=<64hex>` cache-busting query; arbitrary query, path and fixture assets remain denied. The browser checks for these revisions and refreshes CSS or reloads the real page as appropriate; no WebSocket, network listener or daemon restart is involved.
 
+### Metadata lookup and reload
+
+The local metadata search accepts standalone DOI resolver links and DOI
+prefix spellings as the corresponding bare identifier search. The host keeps
+the original entered query for display, paging and the current-page reload
+anchor; it sends the normalized lookup to the existing read-only RPC. This is
+still literal metadata candidate search, **not exact DOI identity matching**,
+automatic research relinking, or external DOI resolution. A title or
+non-DOI query is unchanged. Nothing is sent to a DOI resolver.
+
+The browser can reload the current ordinary library page with a one-use
+opaque anchor that the preview owner privately binds to its start key and
+query. It re-reads the current page and revalidates the selected record's
+revision; old page and reload tokens are invalidated. Session storage holds
+only the opaque anchor and selected record identity, not the search text.
+If that anchor cannot be restored, the existing notification inbox explains
+that the browsing position was reset.
+
+To exercise these paths with a new isolated library created by the actual
+CLI, optionally set `LITSHOP_PREVIEW_CLI` and `LITSHOP_PREVIEW_DAEMON` to
+known local binaries when running the preview tests. The test creates its own
+temporary marked fixture, including a positive Chinese-title match, DOI
+aliases, a near-suffix control and a 65-result continuation. Optionally set
+`LITSHOP_PREVIEW_RUSTC` to a known local compiler to compare the wrapper
+adapter with the existing Rust identifier-normalization source. These optional
+checks do not install or download binaries.
+
 ### Standalone conversation preview
 
 Ordinary chat history is separate from the research DAG. For an explicitly

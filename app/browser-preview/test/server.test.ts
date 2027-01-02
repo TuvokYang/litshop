@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import {createHash,randomUUID} from 'node:crypto';
-import {spawn} from 'node:child_process';
+import {spawn,execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath,symlink} from 'node:fs/promises';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import os from 'node:os';
 import http from 'node:http';
 import {openPreview,previewScope} from '../src/server';
 import {launchOptions} from '../src/launch_options';
+import {metadataLookupQuery} from '../src/metadata_search';
 import {LiveAssets} from '../src/assets';
 import {decodeBoardEventBatch} from '../../../ui/webview/src/research-board-events';
 import {BrowserReadHost,parsePreviewSelection} from '../../../ui/webview/src/browser-host';
@@ -369,4 +370,78 @@ test('actual browser adapter reopens same search and ordinary page-three after n
   const message=await host.selectItem(again.items[0]!);assert(message.type==='library.snapshot'&&message.snapshot.detail?.summary.id===row.id);
   await host.clear('library');await assert.rejects(()=>host.restoreLibrary(again.restoreToken!));
  }finally{await server.close()}
+});
+
+test('standalone DOI wrappers produce the same literal search without general URL coercion',()=>{
+ const valid=[
+  ['https://doi.org/10.1234/ABC','10.1234/abc'],
+  ['https://DX.DOI.ORG/10.1000%2FTEST%28A%29?via=ref','10.1000/test(a)'],
+  ['DOI: 10.1234/ABC.','10.1234/abc.'],
+  ['<urn:doi:10.1234/A;>','10.1234/a;'],
+  ['http://doi.org/10.1234/%E4%B8%AD#page','10.1234/中'],
+  ['https://doi.org/10.1234/a%3Fb','10.1234/a?b'],
+ ];
+ for(const [input,output] of valid)assert.equal(metadataLookupQuery(input!),output);
+ for(const input of ['中文检索样例甲','10.1234/ABC','https://evil.example/10.1234/x','https://doi.org.evil/10.1234/x','doi:10.123/x','https://doi.org/10.1234/%ZZ','https://doi.org/10.1234/%FF','doi:10.1234/','doi:10.1234/a and other text','https://doi.org/10.1234/%20x','https://doi.org/10.1234/%00x','doi:10.1234/'+ '中'.repeat(400)])assert.equal(metadataLookupQuery(input),input);
+});
+const cli=process.env.LITSHOP_PREVIEW_CLI;
+test('actual WebView metadata search accepts pasted DOI resolver and prefix, retains original query and exact scoped selection',{skip:!(daemon&&cli)},async()=>{
+ const fixture=await mkdtemp(path.join(os.tmpdir(),'litshop-preview-doi-'));
+ const library=path.join(fixture,'library'),config=path.join(fixture,'config');
+ let server:Awaited<ReturnType<typeof openPreview>>|undefined;
+ try{
+  await mkdir(library);await mkdir(config);await writeFile(path.join(fixture,'.litshop-preview.json'),JSON.stringify({version:1,purpose:'litshop-dev-preview'}));
+  const env={...process.env,XDG_CONFIG_HOME:config};
+  const invoke=(args:string[])=>execFileSync(cli!,[...args,'--library',library],{env,encoding:'utf8',timeout:30000});
+  invoke(['init']);
+  const seed=async(title:string,doi:string)=>{
+   const id=invoke(['new',title!]).trim(),patch=path.join(fixture,'patch.json'),preview=path.join(fixture,'preview.json');
+   await writeFile(patch,JSON.stringify({doi}));
+   const plan=invoke(['metadata-preview',patch,id]);const parsed=JSON.parse(plan);assert.equal(parsed[0].before.url,null);assert.equal(parsed[0].after.doi,doi);
+   await writeFile(preview,plan);const result=JSON.parse(invoke(['metadata-apply','--confirm',preview]));assert.deepEqual(result.changed,[id]);
+  };
+  await seed('中文检索样例甲','10.1234/litshop-fixture');await seed('中文检索样例乙','10.1234/litshop-fixture-extended');
+  for(let i=1;i<=65;i++)await seed('DOI page '+String(i).padStart(3,'0'),'10.9876/paged-'+String(i).padStart(3,'0'));
+  server=await openPreview({root:fixture,daemon:daemon!,assets,port:0,locale:'zh-CN'});
+  const origin='http://127.0.0.1:'+server.port;
+  const transport:typeof fetch=(url,init)=>fetch(origin+String(url),{...init,headers:{...init?.headers,Origin:origin}});
+  const host=new BrowserReadHost(transport);await host.capabilities();
+  const chinese=await host.library(undefined,undefined,'中文检索样例甲');assert.deepEqual(chinese.items.map(x=>x.title),['中文检索样例甲']);
+  const bare=await host.library(undefined,undefined,'10.1234/litshop-fixture');assert.equal(bare.items.length,2);
+  const reference=bare.items.find(x=>x.title==='中文检索样例甲');assert(reference);
+  for(const query of ['https://doi.org/10.1234/litshop-fixture','DOI:10.1234/litshop-fixture','https://DX.DOI.ORG/10.1234%2Flitshop-fixture?via=ref']){
+   const restoredQuery=await host.library(undefined,undefined,query);assert.equal(restoredQuery.query,query);
+   // Metadata search returns candidates; the near suffix is not an exact identity.
+   assert.deepEqual(restoredQuery.items,bare.items);assert(restoredQuery.restoreToken);
+   const reload=await host.restoreLibrary(restoredQuery.restoreToken);assert.equal(reload.query,query);assert.deepEqual(reload.items,bare.items);
+   await assert.rejects(()=>host.restoreLibrary(restoredQuery.restoreToken!));
+   const item=reload.items.find(x=>x.id===reference.id);assert(item);const message=await host.selectItem(item);
+   assert(message.type==='library.snapshot'&&message.snapshot.detail?.summary.id===reference.id);
+  }
+  const foreign=await host.library(undefined,undefined,'https://evil.example/10.1234/litshop-fixture');assert.equal(foreign.items.length,0);
+  const extended=await host.library(undefined,undefined,'https://doi.org/10.1234/litshop-fixture-extended');assert.deepEqual(extended.items.map(x=>x.title),['中文检索样例乙']);
+  const pagingQuery='https://doi.org/10.9876/paged';
+  const first=await host.library(undefined,undefined,pagingQuery);assert.equal(first.query,pagingQuery);assert.equal(first.items.length,64);assert(first.nextToken);
+  const last=await host.library(undefined,first.nextToken,pagingQuery);assert.equal(last.query,pagingQuery);assert.deepEqual(last.items.map(x=>x.title),['DOI page 065']);
+  assert(last.restoreToken);const reopened=await host.restoreLibrary(last.restoreToken);assert.equal(reopened.query,pagingQuery);assert.deepEqual(reopened.items,last.items);
+  await assert.rejects(()=>host.library(undefined,first.nextToken,pagingQuery));await assert.rejects(()=>host.restoreLibrary(last.restoreToken!));
+  assert.equal((await host.library()).query,undefined);
+ }finally{await server?.close();await rm(fixture,{recursive:true,force:true})}
+});
+
+const identifierRustc=process.env.LITSHOP_PREVIEW_RUSTC;
+test('browser DOI wrapper adapter agrees with the existing actual Rust identifier parser',{skip:!identifierRustc},async()=>{
+ const fixture=await mkdtemp(path.join(os.tmpdir(),'litshop-doi-oracle-'));
+ try{
+  const module=path.resolve(__dirname,'../../../crates/litshop-core/src/identifier.rs');
+  const source=path.join(fixture,'oracle.rs'),binary=path.join(fixture,process.platform==='win32'?'oracle.exe':'oracle');
+  await writeFile(source,'#[path='+JSON.stringify(module)+'] mod identifier;\n'+
+   'use std::io::{self, BufRead}; fn main(){for line in io::stdin().lock().lines(){let s=line.unwrap();match identifier::normalize_doi(&s){Some(x)=>println!("S:{x}"),None=>println!("N:")}}}');
+  execFileSync(identifierRustc!,['--edition=2021','-Awarnings',source,'-o',binary],{timeout:30000});
+  const wrappers=['DOI:','urn:doi:','https://doi.org/','http://DX.DOI.ORG/','<','doi: https://doi.org/'];
+  const samples=['10.1234/ABC','10.1234/ABC.','10.1234/a;b','10.1234/a%2Fb','10.1234/中😀','10.1234/中%F0%9F%98%80','10.1234/a%3Fb','10.1234/A?x=1','10.1234/%00','10.1234/%FF','10.1234/%ZZ','10.123/x','10..1234/x','10.1234./x','10.1.23/x','10.1234/','10.1234/a b','10.1234/a\u0085b','10.1234/'+ '中'.repeat(340)];
+  const inputs=wrappers.flatMap(w=>samples.map(s=>w+s+(w==='<'?'>':'')));
+  const result=execFileSync(binary,{input:inputs.join('\n')+'\n',encoding:'utf8',timeout:30000}).trimEnd().split('\n');assert.equal(result.length,inputs.length);
+  for(let i=0;i<inputs.length;i++){const r=result[i]!;assert.equal(metadataLookupQuery(inputs[i]!),r.startsWith('S:')?r.slice(2):inputs[i],inputs[i]);}
+ }finally{await rm(fixture,{recursive:true,force:true})}
 });
