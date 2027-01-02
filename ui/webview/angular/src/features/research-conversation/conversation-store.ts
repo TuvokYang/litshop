@@ -16,8 +16,11 @@ type ConversationSnapshot=Omit<ResearchSnapshot,'status'>&{status?:TaskState};
 const actual=(s:ConversationSnapshot):s is ResearchSnapshot=>s.status!==undefined;
 type Scope={epoch:number;projectId:string;taskId:string;revision:number;generation:string|null};
 interface ArtifactView {id:string;title:string;action?:ArtifactAction;source:ArtifactRef}
+type MessageKind='user'|'coordinator_input'|'assistant'|'api_result'|'report'|'tool'|'complete';
+interface CardTime {text:string;datetime?:string;title?:string}
 interface MessageView{
-  id:string;text:string;variant:'human'|'coordinator'|'api';title?:string;times:string[];statistics:string[];
+  id:string;kind:MessageKind;text:string;variant:'human'|'coordinator'|'api';title?:string;times:CardTime[];statistics:string[];
+  timingNote?:string;statisticsNote?:string;showBody?:boolean;
   blocks:MessageBlock[];legacyFile?:string;artifacts:ArtifactView[];truncated?:boolean;
 }
 const roles:Record<Role,[string,string]>={coordinator:['协调','Coordinator'],executor:['执行','Executor'],verifier:['验证','Verifier'],writer:['写作','Writer'],reviewer:['审查','Reviewer'],researcher:['研究器','Researcher']};
@@ -45,15 +48,36 @@ function todoView(todo:TodoRow,en:boolean){
 }
 function recordedStats(m:HistoryMetrics|undefined,en:boolean):string[]{
   if(!m)return [];
-  const tools=(label:string,x:HistoryMetrics['providerTools'])=>x?label+' '+x.completed+'/'+x.started:undefined;
-  return parts([tools(choose(en,'供应商工具','Provider tools'),m.providerTools),tools('Native',m.nativeTools),
+  // Provider/native counts have different sources. No fabricated total and
+  // no per-call attribution of a complete physical turn's metrics.
+  const tools=(label:string,x:HistoryMetrics['providerTools'])=>{
+    if(!x)return;
+    const extra=parts([x.failed?field(choose(en,'失败','Failed'),x.failed):undefined,
+      x.denied?field(choose(en,'拒绝','Denied'),x.denied):undefined,
+      x.unresolved?field(choose(en,'未决','Unresolved'),x.unresolved):undefined]);
+    return label+' '+x.completed+'/'+x.started+(extra.length?' ('+extra.join(' · ')+')':'');
+  };
+  return parts([tools(choose(en,'供应商工具','Provider tools'),m.providerTools),tools(choose(en,'Native 工具','Native tools'),m.nativeTools),
     field(choose(en,'工具轮次','Tool turns'),m.toolRounds),
+    m.toolCountsTruncated?choose(en,'工具记录不完整','Tool records incomplete'):undefined,
     field(m.inputTotal===undefined?choose(en,'读取','Read'):choose(en,'输入','Input'),m.inputTotal!==undefined?formatTokens(m.inputTotal):m.read!==undefined?formatTokens(m.read):undefined),
     field(choose(en,'输出','Write'),m.write===undefined?undefined:formatTokens(m.write)),
-    field('Read cache',m.readCache===undefined?undefined:formatTokens(m.readCache)),field('Write cache',m.writeCache===undefined?undefined:formatTokens(m.writeCache)),
+    field(choose(en,'读缓存','Read cache'),m.readCache===undefined?undefined:formatTokens(m.readCache)),field(choose(en,'写缓存','Write cache'),m.writeCache===undefined?undefined:formatTokens(m.writeCache)),
     field('TPS',m.averageTps?.toFixed(2)),field('Max TPS',m.peakTps?.toFixed(2)),field('RPM',m.rpm?.toFixed(2)),
     field(choose(en,'缓存','Cache'),m.cacheHitPercent===undefined?undefined:m.cacheHitPercent.toFixed(2)+'%'),
-    m.toolCountsTruncated?choose(en,'工具记录不完整','Tool records incomplete'):undefined]);
+    m.tokenBasis==='legacy_response_unknown_scope'?choose(en,'旧记录：Token 范围未知','Legacy record: token scope unknown'):undefined,
+    field(choose(en,'观测模型调用','Observed model calls'),m.observedModelCalls)]);
+}
+const statisticsNote=(en:boolean)=>choose(en,'关联的本轮实际记录；工具数为完成/开始，供应商与 Native 分列，不按单次工具归属','Actual associated turn records; tool counts are completed/started, provider and native counted separately, not attributed to one invocation');
+const fullTime=(ms:number,en:boolean)=>new Date(ms).toLocaleString(en?'en-US':'zh-CN',{hour12:false});
+function cardTime(label:string,ms:number|undefined,en:boolean):CardTime|undefined{
+  const shown=time(ms,en);if(ms===undefined||shown===undefined)return;
+  return {text:label+' '+shown,datetime:new Date(ms).toISOString(),title:fullTime(ms,en)};
+}
+const cardStatus=(text:string|undefined):CardTime|undefined=>text===undefined?undefined:{text};
+const timeParts=(items:(CardTime|undefined)[])=>items.filter((v):v is CardTime=>v!==undefined);
+function turnTimes(t:CoordinatorHistoryTurn,en:boolean):CardTime[]{
+  return timeParts([cardTime(choose(en,'轮次开始','Turn start'),t.startedMs,en),cardTime(choose(en,'轮次结束','Turn end'),t.endedMs,en)]);
 }
 function compactHeader(s:ConversationSnapshot,h:History|null,en:boolean):string{
   const e=s.progress?.execution,st=s.stats,turns=h?.availability==='available'?h.turns:[];
@@ -84,23 +108,41 @@ function artifactView(s:ConversationSnapshot,a:ArtifactRef,connected:boolean):Ar
  return {id:a.receiptId,title:a.file.relativePath,action:allowed.includes(preferred)?preferred:allowed[0],source:a};
 }
 function recordedMessages(h:History,en:boolean):MessageView[]{
-  if(h.availability!=='available')return [];
-  const rows:MessageView[]=[];const completion='completion' in h?h.completion:undefined;
-  for(const t of h.turns){
-    if(t.userText)rows.push({id:'history-'+t.index+'-human',text:t.userText,variant:'human',times:[],statistics:[],blocks:projectMessageBlocks(t.userText,false),artifacts:[]});
-    if(t.assistantText!==undefined&&t.index!==completion?.duplicateTurnIndex){
-      rows.push({id:'history-'+t.index+'-api',text:t.assistantText,variant:'api',title:choose(en,'API 回复','API reply'),
-        times:parts([field(choose(en,'轮次开始','Turn start'),time(t.startedMs,en)),field(choose(en,'轮次结束','Turn end'),time(t.endedMs,en)),t.outcome?outcomes[t.outcome][en?1:0]:undefined]),
-        statistics:recordedStats(t.metrics,en),blocks:projectMessageBlocks(t.assistantText,true),artifacts:[],truncated:t.sourceTruncated});
+  const rows:MessageView[]=[];
+  const child='taskId' in h,completion=child?h.completion:undefined;
+  let completionRendered=false;
+  if(h.availability==='available'){
+    for(const t of h.turns){
+      if(t.userText)rows.push({id:'history-'+t.index+'-human',kind:child?'coordinator_input':'user',text:t.userText,
+        variant:child?'coordinator':'human',title:child?choose(en,'任务指令','Task instruction'):undefined,times:[],statistics:[],blocks:projectMessageBlocks(t.userText,false),artifacts:[]});
+      if(t.assistantText===undefined)continue;
+      // Text equality alone is not a duplicate receipt. Preserve the actual
+      // terminal turn position and its metrics only with the exact native
+      // duplicate witness validated by decodeTaskHistory.
+      if(completion&&completion.duplicateTurnIndex===t.index&&t.assistantText===completion.report&&!t.sourceTruncated){
+        rows.push(completionView(completion,en,t));completionRendered=true;continue;
+      }
+      const unsent=t.outcome==='cancelled_before_dispatch',statistics=recordedStats(t.metrics,en);
+      rows.push({id:'history-'+t.index+'-api',kind:'assistant',text:t.assistantText,variant:'api',
+        title:unsent?choose(en,'发送前取消','Cancelled before dispatch'):choose(en,'API 回复','API reply'),
+        times:[...turnTimes(t,en),...timeParts([!unsent&&t.outcome?cardStatus(outcomes[t.outcome][en?1:0]):undefined])],
+        statistics,statisticsNote:statistics.length?statisticsNote(en):undefined,blocks:projectMessageBlocks(t.assistantText,true),
+        artifacts:[],truncated:t.sourceTruncated,showBody:!unsent||t.assistantText.length>0});
     }
   }
+  // A separately committed complete receipt can survive missing history.
+  if(completion&&!completionRendered)rows.push(completionView(completion,en));
   return rows;
 }
-function completionView(c:TaskCompletionSnapshot,en:boolean):MessageView{
- const t=c.actualTiming;
- return {id:'completion-'+c.journalSequence,variant:'api',title:choose(en,'完成','Completion'),text:c.report,blocks:projectMessageBlocks(c.report,true),artifacts:[],
-   times:parts([t?field(choose(en,'开始','Start'),time(t.startedMs,en)):field(choose(en,'记录时间','Recorded'),time(c.committedMs,en)),t?field(choose(en,'结束','End'),time(t.endedMs,en)):undefined,c.outcome==='completed'?undefined:c.outcome==='failed'?choose(en,'失败','Failed'):choose(en,'阻塞','Blocked')]),
-   statistics:t?parts([field(choose(en,'调用历时','Call duration'),duration(t.elapsedMs))]):[]};
+function completionView(c:TaskCompletionSnapshot,en:boolean,duplicate?:CoordinatorHistoryTurn):MessageView{
+ const actual=c.actualTiming,stat=recordedStats(duplicate?.metrics,en);
+ const times=actual?timeParts([cardTime(choose(en,'开始','Start'),actual.startedMs,en),cardTime(choose(en,'结束','End'),actual.endedMs,en)]):
+  [...(duplicate?turnTimes(duplicate,en):[]),...timeParts([cardTime(choose(en,'记录时间','Recorded'),c.committedMs,en)])];
+ if(c.outcome!=='completed')times.push({text:c.outcome==='failed'?choose(en,'失败','Failed'):choose(en,'阻塞','Blocked')});
+ if(actual)stat.unshift(field(choose(en,'调用历时','Call duration'),duration(actual.elapsedMs))!);
+ return {id:'completion-'+c.journalSequence,kind:'complete',variant:'api',title:choose(en,'完成','Completion'),text:c.report,blocks:projectMessageBlocks(c.report,true),artifacts:[],
+   times,timingNote:actual?choose(en,'已观测的原生工具调用区间（含审批和传输）；记录时间 ','Observed native tool invocation interval (including approval and transport); recorded ')+fullTime(c.committedMs,en):undefined,
+   statistics:stat,statisticsNote:duplicate?.metrics?statisticsNote(en):undefined};
 }
 function structuredTaskReference(s:ConversationSnapshot,c:CoordinatorSnapshot|null,title:string,role:Role|undefined):object|undefined{
   if(c?.main){const m=c.main;
@@ -137,18 +179,18 @@ export class ResearchConversationStore{
     const current=todos.find(t=>t.status==='running')??todos.find(t=>t.status==='pending')??todos.filter(t=>t.status==='done').at(-1);
     const messages:MessageView[]=s.messages.map(m=>{
       const variant=m.kind==='user'?'human':m.kind==='coordinator_input'?'coordinator':'api';
-      return {id:m.id,text:m.text,variant,title:m.kind==='tool'?choose(en,'工具调用','Tool call'):m.kind==='report'?choose(en,'报告','Report'):undefined,
+      return {id:'live-'+m.id,kind:m.kind,text:m.text,variant,title:m.kind==='tool'?choose(en,'工具调用','Tool call'):m.kind==='report'?choose(en,'报告','Report'):variant==='api'?choose(en,'API 回复','API reply'):undefined,
         times:[],statistics:[],blocks:projectMessageBlocks(m.text,variant==='api'),artifacts:(m.artifacts??[]).map(a=>artifactView(s,a,!!this.host)),
         legacyFile:m.file&&isWorkspaceFileRef(m.file)&&!m.artifacts?.some(a=>a.file.relativePath===m.file?.relativePath&&a.file.workspaceId===m.file?.workspaceId&&a.file.generation===m.file?.generation)?m.file.relativePath:undefined};
     });
     // Native history is an alternate exact projection, not another copy
     // of the owner's live transcript. Never repeat physical turns.
     if(messages.length===0&&h){messages.push(...recordedMessages(h,en));}
-    if(h&&'completion' in h&&h.completion){
-      // An already rendered explicit report is not duplicated. Never infer
-      // a completion from task status or an arbitrary assistant sentence.
-      const receipt=h.completion;
-      if(!s.messages.some(m=>m.kind==='report'&&m.text===receipt.report))messages.push(completionView(receipt,en));
+    else if(h&&'completion' in h&&h.completion){
+      // Live rows are a different projection without native turn witness
+      // identities. Equal report text cannot suppress a committed receipt.
+      // Preserve the live transcript and exactly one actual complete card.
+      messages.push(completionView(h.completion,en));
     }
     const usage=observed(s,en,h);
     const apiStatistics=projectApiStatistics(s,h,coordinator,en?'en-US':'zh-CN');
@@ -159,7 +201,7 @@ export class ResearchConversationStore{
       todo:{visible:counts.total>0||todos.length>0,count:counts.done+'/'+counts.total,current:complete?choose(en,'进度全部完成','All steps completed'):current?.title??'',complete,open:this.progressOpen(),
         ratio:counts.total>0?Math.min(100,counts.done/counts.total*100):0,items:todos.map(t=>todoView(t,en)),
         hasMore:!!s.progress?.hasMoreTodos,work:workText(s.progress?.effectiveWork,en)},
-      messages,historyUnavailable:h&&h.availability!=='available'?choose(en,'历史记录暂不可用','History unavailable'):undefined,hasMoreHistory:!!h?.hasMore,
+      messages,historyUnavailable:h?.availability==='missing'?choose(en,'记录缺失','History missing'):h?.availability==='unavailable'?choose(en,'记录不可用','History unavailable'):undefined,hasMoreHistory:!!h?.hasMore,
       activity:this.activity(),canActivity:!!s.progress,tasks:(s.progress?.tasks??[]).map(t=>({id:t.id,title:taskDisplayTitle(t.title,t.permanentTitle),status:taskStates[t.status][en?1:0],state:t.status,work:workText(t.effectiveWork,en),canSelect:!!s.progress?.canSelectTask&&!!this.host})),
       attempts:(s.progress?.attempts??[]).map((attempt,i)=>({id:attempt.id,title:attempt.actualAgent?.name??choose(en,'执行记录 ','Attempt ')+(i+1),state:attempt.status,status:taskStates[attempt.status][en?1:0],
         work:workText(attempt.effectiveWork,en),timing:parts([field(choose(en,'开始','Start'),time(attempt.times.startedMs,en)),field(choose(en,'结束','End'),time(attempt.times.endedMs,en)),field(choose(en,'轮次','Turns'),attempt.execution?.linkedPhysicalTurns),field(choose(en,'工具','Tools'),attempt.execution?.distinctObservedToolCalls)]).join('  ·  ')})),

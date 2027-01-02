@@ -77,4 +77,39 @@ describe('closed rich content Angular boundary',()=>{
   await render({language:'html',source:raw});
   expect(root.querySelector('details,img,script')).toBeNull();expect(root.querySelector('pre')?.textContent).toBe(raw);
  });
+ it('renders exact sealed static HTML fences, rejects active markup/resources or arbitrary attributes as whole source',async()=>{
+  const {root,render,display}=setup();
+  const good='<section><h3>Writer report</h3><p>Verified <strong>result</strong></p><table><tr><th colspan="2">Measured</th></tr><tr><td>1</td><td>2</td></tr></table><details open><summary>Details</summary><p>Source</p></details></section>';
+  await render({language:'html',source:good});
+  expect(root.querySelector('section')?.namespaceURI).toBe('http://www.w3.org/1999/xhtml');
+  expect(root.querySelector('h3')?.textContent).toBe('Writer report');
+  expect(root.querySelector('th')?.getAttribute('colspan')).toBe('2');
+  expect(root.querySelector('details')?.hasAttribute('open')).toBe(true);
+  expect(root.querySelector('pre.rich-fallback')).toBeNull();
+  for(const invalid of [
+    '<section id="host"><h3>Wrong</h3></section>','<section style="display:none"><h3>Wrong</h3></section>',
+    '<section onclick="evil()"><h3>Wrong</h3></section>','<section class="host"><h3>Wrong</h3></section>',
+    '<section><script>evil()</script></section>','<section><iframe src="https://bad.invalid/"></iframe></section>',
+    '<section><a href="https://bad.invalid/">Link</a></section>','<section><img src="https://bad.invalid/a.png"></section>',
+    '<section><unknown>Unknown</unknown></section>',
+    '<html style="display:none"><body onload="evil()"><section>Wrong</section></body></html>',
+    '<!doctype html><section>Wrong</section>','<section>Before<html>After</section>',
+    '<section><p onclick="evil()" onclick="again()">Wrong</p></section>','<section><table><tr><td colspan="100">Wrong</td></tr></table></section>',
+  ]){
+   await render({language:'html',source:invalid});
+   expect(root.querySelector('section,iframe,script,img,a')).toBeNull();
+   expect(root.querySelector('pre.rich-fallback')?.textContent).toBe(invalid);
+  }
+  const staticImage='<section><img src="'+uri+'" alt="Checked"></section>';
+  await render({language:'html',source:staticImage});
+  expect(root.querySelector('img')?.getAttribute('src')).toBe(uri);
+  expect(root.querySelector('img')?.getAttribute('width')).toBe('1');
+  await render({language:'html',source:'<section><img src="'+uri+'" onerror="evil()"></section>'});
+  expect(root.querySelector('img')).toBeNull();
+  const projection=projectRichFences([{language:'html',source:good}])[0]!;
+  if(projection.kind!=='html')throw Error('fixture invalid');
+  await display({...projection,tree:{...projection.tree,tag:'script'}});
+  expect(root.querySelector('script,section')).toBeNull();
+ });
+
 });

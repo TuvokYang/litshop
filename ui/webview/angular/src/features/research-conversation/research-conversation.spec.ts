@@ -1,4 +1,4 @@
-import {TestBed} from '@angular/core/testing';
+import {TestBed,DeferBlockBehavior} from '@angular/core/testing';
 import {describe,it,expect,afterEach} from 'vitest';
 import type {ResearchSnapshot,CommandEnvelope} from '../../../../src/contracts.js';
 import {RESEARCH_COMPOSER_HOST} from '../research-composer/composer-store';
@@ -80,4 +80,101 @@ describe('ResearchConversation actual Angular DOM',()=>{
     fixture.componentRef.setInput('snapshot',snapshot(4,{progress:progress()}));fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
     expect(root.querySelector('article.message.human')).toBe(first);expect(root.querySelector('.todo-overlay')).not.toBeNull();
   });
+});
+
+// A controlled archive fixture exercises the exact production mapper; no
+// fabricated completion is ever added to the real workbench runtime.
+const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
+const fullReport=[
+ '# Verified report','| Item | Value |\n|---|---|\n| Test | 42 |',
+ '~~~latex\n\\frac{a}{b}\n~~~',
+ '~~~svg\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><rect width="10" height="10"/></svg>\n~~~',
+ '~~~png\n'+png+'\n~~~',
+ '~~~html\n<section><h3>Static report</h3><p>Checked result</p></section>\n~~~'
+].join('\n\n');
+const metrics={tokenBasis:'provider_turn',observedModelCalls:1,inputTotal:100,read:60,write:10,readCache:40,writeCache:0,
+ cacheHitPercent:40,providerTools:{started:2,completed:1,failed:1,denied:0,unresolved:0},
+ nativeTools:{started:1,completed:1,failed:0,denied:0,unresolved:0},toolRounds:1,toolCountsTruncated:true};
+const archivedTurn={index:0,startedMs:1000,endedMs:1010,outcome:'completed',profileName:'Actual profile',userText:'Neutral task instruction',assistantText:fullReport,metrics};
+const archive={projectId,generation:'1',viewRevision:3,taskId,attemptId,claimRevision:'1',availability:'available',totalTurns:1,turns:[archivedTurn],hasMore:false};
+const completion={toolName:'complete',journalSequence:'21',committedMs:1100,outcome:'completed',report:fullReport,checklist:[{item:'internal-checklist-id',done:true}],dependencies:[{id:'internal-dependency-id',resolved:true}],duplicateTurnIndex:0};
+function setupArchiveStore(){
+ TestBed.configureTestingModule({providers:[ResearchConversationStore]});
+ const store=TestBed.inject(ResearchConversationStore);
+ expect(store.setSnapshot(snapshot(3,{progress:progress('1',false),status:'completed',messages:[],canSend:false}))).toBe(true);
+ return store;
+}
+describe('Exact archived API completion card',()=>{
+ it('replaces only the witnessed duplicate at its original turn and never invents invocation times',()=>{
+  const store=setupArchiveStore();
+  const later={...archivedTurn,index:1,startedMs:1200,endedMs:1300,userText:'Follow-up',assistantText:'Different reply'};
+  expect(store.setHistory({...archive,totalTurns:2,turns:[archivedTurn,later],completion})).toBe(true);
+  const v=store.view()!,rows=v.messages;
+  expect(rows.map(m=>m.kind)).toEqual(['coordinator_input','complete','coordinator_input','assistant']);
+  expect(rows[0]?.variant).toBe('coordinator');
+  const card=rows[1]!;
+  expect(card.times.map(x=>x.text.split(' ')[0])).toEqual(['轮次开始','轮次结束','记录时间']);
+  expect(card.times.map(x=>x.datetime)).toEqual([new Date(1000).toISOString(),new Date(1010).toISOString(),new Date(1100).toISOString()]);
+  expect(card.statistics).toContain('Native 工具 1/1');
+  expect(card.statistics).toContain('供应商工具 1/2 (失败 1)');
+  expect(card.statistics).toContain('观测模型调用 1');
+  expect(card.statistics.some(s=>s.startsWith('调用历时'))).toBe(false);
+  for(const forged of [{...completion,duplicateTurnIndex:1},{...completion,report:'not exact'},{...completion,actualTiming:{startedMs:1008,endedMs:1003,elapsedMs:5}},{...completion,checklist:[{item:'pending',done:false}]}]){
+   expect(store.setHistory({...archive,totalTurns:2,turns:[archivedTurn,later],completion:forged})).toBe(false);
+  }
+  expect(store.setHistory({...archive,turns:[{...archivedTurn,sourceTruncated:true}],completion})).toBe(false);
+  expect(store.setHistory({...archive,totalTurns:2,turns:[archivedTurn,{...later,assistantText:fullReport}],completion})).toBe(false);
+  expect(store.view()!.messages[1]?.kind).toBe('complete');
+ });
+ it('preserves standalone receipt independently of equal text, live report, or missing history',()=>{
+  const store=setupArchiveStore();
+  const {duplicateTurnIndex:_ignored,...standalone}=completion;
+  expect(store.setHistory({...archive,completion:standalone})).toBe(true);
+  expect(store.view()!.messages.map(m=>m.kind)).toEqual(['coordinator_input','assistant','complete']);
+  const card=store.view()!.messages.at(-1)!;
+  expect(card.times.map(t=>t.text.split(' ')[0])).toEqual(['记录时间']);expect(card.statistics).toEqual([]);
+  expect(store.setSnapshot(snapshot(4,{progress:progress('1',false),status:'completed',messages:[],canSend:false}))).toBe(true);
+  expect(store.setHistory({...archive,viewRevision:4,availability:'missing',totalTurns:0,turns:[],completion:standalone})).toBe(true);
+  expect(store.view()!.historyUnavailable).toBe('记录缺失');
+  expect(store.view()!.messages.map(m=>m.kind)).toEqual(['complete']);
+  expect(store.setSnapshot(snapshot(5,{progress:progress(),status:'completed',messages:[{id:'completion-21',kind:'report',text:fullReport}]}))).toBe(true);
+  expect(store.setHistory({...archive,viewRevision:5,completion:standalone})).toBe(true);
+  expect(store.view()!.messages.map(m=>m.kind)).toEqual(['report','complete']);
+  expect(new Set(store.view()!.messages.map(m=>m.id)).size).toBe(2);
+ });
+ it('keeps explicit before-dispatch cancellation and legacy token scope without invented zero metrics',()=>{
+  const store=setupArchiveStore();
+  expect(store.setHistory({...archive,turns:[{...archivedTurn,assistantText:'',outcome:'cancelled_before_dispatch',metrics:{tokenBasis:'legacy_response_unknown_scope',observedModelCalls:0}}]})).toBe(true);
+  const card=store.view()!.messages.at(-1)!;
+  expect(card.title).toBe('发送前取消');expect(card.showBody).toBe(false);
+  expect(card.statistics).toEqual(['旧记录：Token 范围未知','观测模型调用 0']);
+  expect(card.times).toHaveLength(2);
+ });
+ it('renders actual native invocation timing, whole-turn stats and safe rich report in one real Angular completion card',async()=>{
+  TestBed.configureTestingModule({imports:[ResearchConversation],deferBlockBehavior:DeferBlockBehavior.Playthrough});
+  await TestBed.compileComponents();
+  const fixture=TestBed.createComponent(ResearchConversation);
+  fixture.componentRef.setInput('snapshot',snapshot(3,{progress:progress('1',false),status:'completed',messages:[],canSend:false}));
+  fixture.componentRef.setInput('history',{...archive,completion:{...completion,actualTiming:{startedMs:1003,endedMs:1008,elapsedMs:5}}});
+  await fixture.whenStable();fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  const root:HTMLElement=fixture.nativeElement,cards=root.querySelectorAll('article[data-kind="complete"]');
+  expect(cards).toHaveLength(1);
+  const card=cards[0]!,header=card.querySelector('.message-header')!,body=card.querySelector('lit-message-body')!;
+  expect(root.querySelector('article[data-kind="coordinator_input"].coordinator')).not.toBeNull();
+  expect(card.classList.contains('api')).toBe(true);
+  expect(header.querySelector('.card-title-row>span')?.textContent).toBe('完成');
+  const times=[...header.querySelectorAll('time')];
+  expect(times.map(t=>t.textContent?.split(' ')[0])).toEqual(['开始','结束']);
+  expect(times.map(t=>t.getAttribute('datetime'))).toEqual([new Date(1003).toISOString(),new Date(1008).toISOString()]);
+  expect(header.querySelector('.card-times')?.getAttribute('title')).toContain('记录时间');
+  const stats=header.querySelector('.card-stats')?.textContent;
+  expect(stats).toContain('调用历时 5ms');expect(stats).toContain('供应商工具 1/2');expect(stats).toContain('Native 工具 1/1');
+  expect(stats).toContain('输入 100.00');expect(stats).toContain('输出 10.00');expect(stats).toContain('写缓存 0.00');
+  expect(stats).not.toContain('读取 ');expect(header.querySelector('img,svg')).toBeNull();
+  for(const selector of ['table','math mfrac','svg rect','img','section h3'])expect(body.querySelector(selector),selector).not.toBeNull();
+  expect(body.querySelector('.rich-fallback')).toBeNull();expect(body.querySelector('section h3')?.textContent).toBe('Static report');
+  expect(body.textContent).not.toContain('internal-checklist-id');expect(body.textContent).not.toContain('internal-dependency-id');
+  expect(body.querySelector('script,iframe,object')).toBeNull();
+  fixture.destroy();
+ });
 });

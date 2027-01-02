@@ -1,6 +1,6 @@
 /** Structured Markdown with a closed message-level rich projection.
  * Hostile HTML/URL-bearing images remain inert; only strictly admitted
- * MathML, SVG and checked PNG use the shared rich component. */
+ * MathML, SVG, checked PNG and sealed static HTML fences use the shared rich component. */
 import { marked } from 'marked';
 import type { RichFenceInput } from './rich/rich-projection';
 import { richReferences, type RichReference } from './rich/rich-reference';

@@ -18,13 +18,19 @@ Inputs:
   reuse the original `checkedInlinePng` (canonical base64, PNG signature,
   chunk CRC/ordering, static chunks, byte/pixel limits). The inline path
   never normalizes arbitrary URLs. Failed images never create an img.
-- HTML: literal source, not an execution environment. Active artifact
-  rendering belongs to the existing reviewed host-specific artifact viewer;
-  no model HTML/JS/remote fetching is enabled here.
+- HTML fences: closed static HTML, using parse5's inert AST and the
+  same safe structural tag/layout grammar as the archived renderer.
+  Exact source token coverage rejects parser-discarded wrappers,
+  ambiguous rewrites or unknown markup. Arbitrary class/style/id/event
+  attributes, scripts, forms, URLs and remote resources are rejected as
+  complete literal source, not silently stripped. Checked inline PNG and
+  sealed SVG may reuse their existing validators inside this static tree.
+  There is no active HTML/JS runtime or remote fetching. Unfenced raw
+  markup remains literal; full artifact viewing is a separate authority.
 - Other fenced code: inert literal code with syntax label.
 
 Include the existing `static/rich-content.css` to preserve rich math/SVG/image
-sizes and styles. The math/SVG directive materializes only immutable trees
+sizes and styles. The MathML/SVG/static HTML directive materializes only immutable trees
 issued by the parser itself using native namespace DOM nodes. It does not parse
 markup in the DOM, inject HTML, bypass the Angular URL sanitizer, or call the
 old full Markdown DOM renderer. PNG and fallback are declarative templates;

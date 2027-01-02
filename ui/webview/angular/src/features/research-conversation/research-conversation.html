@@ -48,14 +48,20 @@
     }@else{
       @if(vm.historyUnavailable){<span class="notice">{{vm.historyUnavailable}}</span>}
       @for(message of vm.messages;track message.id){
-        <article class="message" [class]="message.variant">
+        <article class="message" [class]="message.variant" [attr.data-kind]="message.kind" [attr.aria-description]="message.truncated?(vm.en?'Original record truncated':'原记录已截断'):null">
           @if(message.title||message.times.length||message.statistics.length){
             <div class="message-header">
-              <div class="card-title-row">@if(message.title){<span>{{message.title}}</span>}<span class="spacer"></span>@for(t of message.times;track $index){<small>{{t}}</small>}</div>
-              @if(message.statistics.length){<div class="card-stats">@for(s of message.statistics;track $index){<span>{{s}}</span>}</div>}
+              <div class="card-title-row">@if(message.title){<span>{{message.title}}</span>}
+                @if(message.times.length){<div class="card-times" [attr.title]="message.timingNote??null">
+                  @for(t of message.times;track $index){
+                    @if(t.datetime){<time [attr.datetime]="t.datetime" [attr.title]="t.title">{{t.text}}</time>}@else{<small>{{t.text}}</small>}
+                  }
+                </div>}
+              </div>
+              @if(message.statistics.length){<div class="card-stats" [attr.title]="message.statisticsNote??null">@for(s of message.statistics;track $index){<span>{{s}}</span>}</div>}
             </div>
           }
-          <lit-message-body [blocks]="message.blocks"></lit-message-body>
+          @if(message.showBody!==false){<lit-message-body [blocks]="message.blocks"></lit-message-body>}
           @if(message.truncated){<small class="notice">{{vm.en?'Original record truncated':'原记录已截断'}}</small>}
           @if(message.legacyFile){<span class="artifact-text">{{message.legacyFile}}</span>}
           @for(artifact of message.artifacts;track artifact.id){
