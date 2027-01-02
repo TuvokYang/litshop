@@ -750,6 +750,7 @@ impl Workbench {
             // InputState callbacks cannot create a new draft before the
             // direct deferred window removal or the superseded view.
             self.retire_clean_editable_text_for_relocation(cx);
+            self.native_settings_epoch_live.store(false,std::sync::atomic::Ordering::Release);
             self.profiles.superseded = Some(root.clone());
             self.stop_browser_connector();
             self.stop_mcp();

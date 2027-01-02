@@ -35,9 +35,13 @@ export class AgentSettingsStore {
     const bindings=s?.roleBindings?.map(r=>({id:r.id,role:fullRoleName(lang,r.role),name:r.name,preferred:r.preferred?t.preferred:undefined,unavailable:r.available?undefined:t.unavailable}));
     const groups=module==='models'||!s?[]:module==='rules'&&this.owner?[]:
      (['global','workspace','task'] as const).filter(level=>level==='global'||level==='workspace'&&s.scope?.workspaceId||level==='task'&&s.scope?.taskId)
-      .map(level=>({key:level,label:t[level],rows:(s.resources??[]).filter(r=>r.module===module&&r.level===level).map(r=>({
-        key:r.id,label:r.name,checked:r.selected,disabled:busy||!r.editable||!s.capabilities.editResource,effective:r.effective?t.available:undefined,applied:r.applied?t.applied:undefined,
-        action:action(s,{kind:'set_resource',resourceId:r.id,resourceRevision:r.revision,level,enabled:!r.selected})}))}));
+      .map(level=>({key:level,label:t[level],rows:(s.resources??[]).filter(r=>r.module===module&&r.level===level).map(r=>{
+        const nativeBuiltin=this.owner&&this.nativeForm&&!this.readOnly&&s.nativeGlobalBuiltin===true&&level==='global'&&(module==='skills'||module==='workflows');
+        return {key:r.id,label:r.name,checked:r.selected,disabled:busy||(!nativeBuiltin&&(!r.editable||!s.capabilities.editResource)),
+          effective:r.effective?t.available:undefined,applied:r.applied?t.applied:undefined,
+          action:action(s,nativeBuiltin?{kind:'review_global_builtin',resourceId:r.id,resourceRevision:r.revision,enabled:!r.selected}:
+            {kind:'set_resource',resourceId:r.id,resourceRevision:r.revision,level,enabled:!r.selected})};
+      })}));
     // Outbound presets are saved names only. Duplicate names are legitimate;
     // do not invent IDs, connections, availability or authorization.
     const mcpManager=module==='mcp'&&this.owner&&this.nativeForm&&!this.readOnly&&s?.nativeMcpManager===true?btn(lang==='zh-CN'?'管理连接':'Manage connections',s,{kind:'open_mcp_manager'},busy):undefined;

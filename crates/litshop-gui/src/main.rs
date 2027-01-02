@@ -313,6 +313,9 @@ struct Workbench {
     // Changes on a new writer open, not when the same writer is moved into
     // a background job. Owner dialogs pin this nonserializable identity.
     library_open_epoch:Arc<()>,
+    // Independent revocable liveness for a native settings owned worker.
+    // Preserve the existing Arc<()> token and its scope semantics.
+    native_settings_epoch_live:Arc<AtomicBool>,
     #[cfg(all(windows,feature="native-webview-host"))]
     native_webview_owner:native_webview_owner::NativeWebviewOwner,
     root: PathBuf,
@@ -551,6 +554,7 @@ impl Workbench {
         let mut state = Self {
             library: None,
             library_open_epoch:Arc::new(()),
+            native_settings_epoch_live:Arc::new(AtomicBool::new(true)),
             #[cfg(all(windows,feature="native-webview-host"))]
             native_webview_owner:Default::default(),
             root,
@@ -719,7 +723,9 @@ impl Workbench {
         // Revoke the actual Quick owner before publishing a new library epoch.
         // Do not wait for a later paint to retire queued material disclosure.
         self.quick_assistant.release_owner(cx);
+        self.native_settings_epoch_live.store(false,Ordering::Release);
         self.library_open_epoch=Arc::new(());
+        self.native_settings_epoch_live=Arc::new(AtomicBool::new(true));
         self.reference_navigation.clear();
         self.rows_library_total=None;
         self.clear_operation_feedback();
@@ -2510,6 +2516,7 @@ impl Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        self.native_settings_epoch_live.store(false,Ordering::Release);
         #[cfg(all(windows,feature="native-webview-host"))]
         self.native_webview_owner.retire_owner();
         self.remember_literature_view();

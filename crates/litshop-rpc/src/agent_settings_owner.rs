@@ -141,6 +141,19 @@ impl AgentSettingsOwner{
         }
         Ok(())
     }
+    /// Exact fixed device-global extension database and all SQLite sidecars.
+    /// No renderer path or workspace/task store is accepted.
+    pub(crate) fn verify_global_extension_controls(&self)->Result<()>{
+        self.root.verify()?;
+        const FILES:[&str;4]=["study-extensions.sqlite3","study-extensions.sqlite3-journal","study-extensions.sqlite3-wal","study-extensions.sqlite3-shm"];
+        for file in FILES{self.root.verify_optional_plain_file(file)?;}
+        // Missing policy is the default only when no recovery sidecars
+        // remain. Never initialize a new database over an orphaned journal.
+        let present=self.root.path().join(FILES[0]).try_exists()?;
+        if !present{for file in &FILES[1..]{anyhow::ensure!(!self.root.path().join(file).try_exists()?,"Orphaned global extension sidecar");}}
+        anyhow::ensure!(present==self.root.path().join(FILES[0]).try_exists()?,"Global extension database changed");
+        self.root.verify()
+    }
     pub(crate) fn read_registry(&self)->Result<AgentRegistry>{
         self.verify_controls(None)?;
         let registry=AgentRegistry::load(&self.registry_path())?;
@@ -180,15 +193,10 @@ impl AgentSettingsOwner{
             Ok(routes)
         })().ok();
         let resources=(||->Result<_>{
-            let verify=||->Result<()>{
-                for file in ["study-extensions.sqlite3","study-extensions.sqlite3-journal","study-extensions.sqlite3-wal","study-extensions.sqlite3-shm"]{
-                    self.root.verify_optional_plain_file(file)?;
-                }Ok(())
-            };
-            verify()?;
+            self.verify_global_extension_controls()?;
             let resources=litshop_research::study_extensions::global_builtin_selections(&self.registry_path())?
                 .into_iter().map(|r|AgentSettingsGlobalResource{id:r.id,name:r.name,module:r.module.into(),selected:r.selected}).collect::<Vec<_>>();
-            verify()?;Ok(resources)
+            self.verify_global_extension_controls()?;Ok(resources)
         })().ok();
         // Optional categories fail independently; they never invent a
         // default on corruption or enable a new settings capability.

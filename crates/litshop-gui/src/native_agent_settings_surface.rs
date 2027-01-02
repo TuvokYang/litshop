@@ -3,7 +3,8 @@
 //! handoff the exact private child is hidden before any form is dispatched.
 use super::*;
 use super::native_agent_settings_bridge::{NativeAgentSettingsBridge,NativeSettingsPresentation,NativeSettingsReadCompletion,NativeSettingsIntent,NativeSettingsHandoffOutcome,NativeSettingsDefaultsOutcome};
-use litshop_native_webview_host_poc::{protocol::{SettingsRequest,SettingsCommand,SettingsDefaultsResult},windows_host::{CapturedOwnerWindow,OwnerBinding,SettingsJob,SettingsSurface,WebContext}};
+use litshop_native_webview_host_poc::{protocol::{SettingsRequest,SettingsCommand,SettingsDefaultsResult,SettingsGlobalBuiltinResult},windows_host::{CapturedOwnerWindow,OwnerBinding,SettingsJob,SettingsSurface,WebContext}};
+use litshop_rpc::native_agent_settings_view::NativeGlobalBuiltinPublication;
 use std::{cell::Cell,rc::{Rc,Weak},sync::mpsc,time::{Duration,Instant}};
 use uuid::Uuid;
 #[derive(Default)]
@@ -48,7 +49,7 @@ fn may_present(owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>)->bool
 }
 struct Runtime{
  bridge:NativeAgentSettingsBridge,host:SettingsSurface,context:WebContext,profile:tempfile::TempDir,
- pending:Option<(SettingsJob,mpsc::Receiver<NativeSettingsReadCompletion>)>,geometry:Option<([f64;4],f64)>,boot:Instant,
+ pending:Option<(SettingsJob,mpsc::Receiver<NativeSettingsReadCompletion>)>,pending_builtin:Option<(SettingsJob,mpsc::Receiver<NativeGlobalBuiltinPublication>)>,geometry:Option<([f64;4],f64)>,boot:Instant,
 }
 impl Runtime{
  // All native operations here are on actual foreground STA OUTSIDE a GPUI
@@ -58,10 +59,10 @@ impl Runtime{
   let mut context=WebContext::new(Some(profile.path().to_path_buf()));
   let binding=format!("{}{}",Uuid::new_v4().simple(),Uuid::new_v4().simple());
   let host=unsafe{SettingsSurface::attach(&input.pinned,&c.binding,&mut context,binding)}.map_err(|_|anyhow!("Native settings surface unavailable"))?;
-  Ok(Self{bridge,host,context,profile,pending:None,geometry:None,boot:Instant::now()})
+  Ok(Self{bridge,host,context,profile,pending:None,pending_builtin:None,geometry:None,boot:Instant::now()})
  }
  fn retire(mut self){
-  self.bridge.retire();self.pending.take();let closed=self.host.close().is_ok();drop(self.host);drop(self.context);
+  self.bridge.retire();self.pending.take();self.pending_builtin.take();let closed=self.host.close().is_ok();drop(self.host);drop(self.context);
   // Don't claim a successful teardown or delete a profile still owned by
   // an uncertain abnormal WebView child. Preserve it for OS cleanup.
   if closed{let _=self.profile.close();}else{let _=self.profile.keep();}
@@ -143,7 +144,21 @@ impl AgentWindow{
       Err(mpsc::TryRecvError::Disconnected)=>{control.retire.set(true);continue},
      }
     }
-    if r.pending.is_none(){
+    if let Some((job,rx))=r.pending_builtin.take(){
+     if !job.current(){control.retire.set(true);continue}
+     match rx.try_recv(){
+      Ok(actual)=>{
+       // Real worker result only. Never show success on a stale owner or
+       // automatically resubmit if commit/delivery was uncertain.
+       let result=match actual{NativeGlobalBuiltinPublication::Applied=>SettingsGlobalBuiltinResult::Applied,
+         NativeGlobalBuiltinPublication::Rejected=>SettingsGlobalBuiltinResult::Rejected,NativeGlobalBuiltinPublication::Uncertain=>SettingsGlobalBuiltinResult::Uncertain};
+       if !r.host.complete_global_builtin(job,result).unwrap_or(false){control.retire.set(true);continue}
+      },
+      Err(mpsc::TryRecvError::Empty)=>r.pending_builtin=Some((job,rx)),
+      Err(mpsc::TryRecvError::Disconnected)=>{control.retire.set(true);continue},
+     }
+    }
+    if r.pending.is_none()&&r.pending_builtin.is_none(){
       if let Some(job)=r.host.take(){
        match job.request(){
         SettingsRequest::Read{..}=>{
@@ -161,6 +176,17 @@ impl AgentWindow{
          let admission=intent.and_then(|intent|cx.update(|window,app|weak.update(app,|owner,cx|{
           job.current().then(||r.bridge.prepare(owner,window,cx,intent)).flatten()
          })).ok().and_then(|v|v.ok()).flatten());
+         if matches!(&review.command,SettingsCommand::ApplyGlobalBuiltin{..}){
+          let worker=admission.and_then(|admission|cx.update(|window,app|weak.update(app,|owner,cx|{
+            if job.current(){admission.global_builtin_job(owner,window,cx)}else{None}
+          })).ok().and_then(|v|v.ok()).flatten());
+          if let Some(worker)=worker{
+           let physical_current=job.worker_current();let (tx,rx)=mpsc::channel();
+           executor.spawn(async move{let _=tx.send(worker.run(physical_current));}).detach();
+           r.pending_builtin=Some((job,rx));
+          }else if !r.host.complete_global_builtin(job,SettingsGlobalBuiltinResult::Rejected).unwrap_or(false){control.retire.set(true)}
+          continue;
+         }
          if direct{
           // This named Apply does not open a GPUI form or a second Save.
           // Exact move-only owner receipt checks current physical request

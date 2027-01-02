@@ -6,7 +6,7 @@
  //! bounded read job off the UI lane, and conceal its WebView before native
  //! form handoff. No new platform IPC route is registered here.
 use super::*;
-use litshop_rpc::native_agent_settings_view::{NativeAgentSettingsRead,NativeAgentSettingsSnapshot,NativeProbeChoices};
+use litshop_rpc::native_agent_settings_view::{NativeAgentSettingsRead,NativeAgentSettingsSnapshot,NativeProbeChoices,NativeGlobalBuiltinPublication};
 use litshop_plugins::execution_result_guard::ResultGuard;
 use serde::Deserialize;
 use serde_json::{json,Value};
@@ -18,6 +18,7 @@ struct OwnerScope{
     window:u64,
     library:PathBuf,
     library_epoch:Arc<()>,
+    library_live:Arc<std::sync::atomic::AtomicBool>,
     actor:Arc<std::sync::atomic::AtomicBool>,
 }
 impl OwnerScope{
@@ -25,13 +26,16 @@ impl OwnerScope{
         if !owner.config_open||owner.add_profile_dialog||owner.closing.load(Ordering::Acquire){return None;}
         let workbench=owner.settings_owner.as_ref()?.upgrade()?;
         let wb=workbench.read(cx);
-        if wb.root!=owner.library_root||wb.profiles.superseded_target().is_some(){return None;}
+        if wb.root!=owner.library_root||wb.profiles.superseded_target().is_some()||!wb.native_settings_epoch_live.load(Ordering::Acquire){return None;}
         Some(Self{window:window.window_handle().window_id().as_u64(),library:wb.root.clone(),
-            library_epoch:wb.library_open_epoch.clone(),actor:owner.closing.clone()})
+            library_epoch:wb.library_open_epoch.clone(),library_live:wb.native_settings_epoch_live.clone(),actor:owner.closing.clone()})
     }
     fn same(&self,other:&Self)->bool{
         self.window==other.window&&self.library==other.library&&Arc::ptr_eq(&self.library_epoch,&other.library_epoch)&&
-            Arc::ptr_eq(&self.actor,&other.actor)&&!self.actor.load(Ordering::Acquire)
+            Arc::ptr_eq(&self.library_live,&other.library_live)&&Arc::ptr_eq(&self.actor,&other.actor)&&self.worker_current()
+    }
+    fn worker_current(&self)->bool{
+        self.library_live.load(Ordering::Acquire)&&!self.actor.load(Ordering::Acquire)
     }
 }
 fn can_handoff(owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>)->bool{
@@ -124,6 +128,7 @@ enum NativeSettingsCommand{
     AddProfile{},
     AddProfilePreset{preset:String},
     OpenMcpManager{},
+    ApplyGlobalBuiltin{#[serde(rename="resourceId")] resource_id:String,#[serde(rename="resourceRevision")] resource_revision:u64,enabled:bool},
     EditProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     ReviewProfileProbe{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     DeleteProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
@@ -139,6 +144,7 @@ impl NativeSettingsCommand{
     fn matches(&self,snapshot:&NativeAgentSettingsSnapshot,probes:&BTreeMap<String,PresentedProbe>,mcp_manager:bool)->bool{
         match self{
             Self::OpenMcpManager{}=>mcp_manager,
+            Self::ApplyGlobalBuiltin{resource_id,resource_revision,enabled}=>snapshot.matches_global_builtin(resource_id,*resource_revision,*enabled),
             Self::AddProfile{}|Self::AddProfilePreset{..}=>snapshot.value()["profiles"].as_array().is_some_and(|p|p.len()<64),
             Self::EditProfile{profile_id,profile_revision}|Self::DeleteProfile{profile_id,profile_revision}=>
                 snapshot.matches_selection(profile_id,*profile_revision,None),
@@ -233,6 +239,10 @@ impl NativeAgentSettingsBridge{
         }
         let mcp_manager=handoff;
         if mcp_manager{value["nativeMcpManager"]=json!(true);}
+        // Separate capability of the actual dedicated physical settings
+        // actor; generic editResource remains false and every row inert
+        // on all other renderer/owner channels.
+        if handoff&&snapshot.has_global_builtin_choices(){value["nativeGlobalBuiltin"]=json!(true);}
         let mut add_presets=BTreeSet::new();
         if handoff&&value["capabilities"]["addProfile"].as_bool()==Some(true){
             let choices=owner.catalog.add_agent_choices();
@@ -280,7 +290,13 @@ impl NativeAgentSettingsBridge{
         self.revoke_handoff();self.seen.insert(id);
         // Bounded existing registry read and exact guard recheck. No catalog
         // scan, provider launch, or modal side effect is done here.
-        reader.verify_current(&view.snapshot,&self.guard).ok()?;
+        // Global preference publication may wait for a SQLite lock. Keep
+        // its full registry/root/guard verifications on the owned worker.
+        // The exact physical view + current owner admission above is still
+        // mandatory, and the worker checks all storage before writing.
+        if !matches!(&intent.command,NativeSettingsCommand::ApplyGlobalBuiltin{..}){
+            reader.verify_current(&view.snapshot,&self.guard).ok()?;
+        }
         let token=Arc::new(std::sync::atomic::AtomicBool::new(true));self.issued_handoff=Some(token.clone());
         Some(NativeSettingsFormHandoff{scope:self.scope.clone(),reader,snapshot:view.snapshot,guard:self.guard.clone(),command:intent.command,token,probes:view.probes})
     }
@@ -303,7 +319,31 @@ pub(crate) struct NativeSettingsFormHandoff{
     token:Arc<std::sync::atomic::AtomicBool>,
     probes:BTreeMap<String,PresentedProbe>,
 }
+/// A single actual owner-reviewed Global preference request, moved to a
+/// background worker. The original bridge, physical job permit and exact
+/// Workbench epoch may independently revoke it. No generic worker writer.
+pub(crate) struct NativeGlobalBuiltinJob{
+    scope:OwnerScope,reader:Arc<NativeAgentSettingsRead>,snapshot:NativeAgentSettingsSnapshot,
+    guard:ResultGuard,token:Arc<std::sync::atomic::AtomicBool>,id:String,revision:u64,enabled:bool,
+}
+impl NativeGlobalBuiltinJob{
+    pub(crate) fn run(self,physical_current:impl Fn()->bool)->NativeGlobalBuiltinPublication{
+        let current=||self.token.load(Ordering::Acquire)&&self.scope.worker_current()&&physical_current();
+        let result=if current(){self.reader.apply_global_builtin(&self.snapshot,&self.id,self.revision,self.enabled,&self.guard,current)}
+            else{NativeGlobalBuiltinPublication::Rejected};
+        self.token.store(false,Ordering::Release);result
+    }
+}
 impl NativeSettingsFormHandoff{
+    /// Check the actual borrowed native actor one final time before
+    /// moving the exact receipt to its owned worker. No blocking I/O here.
+    pub(crate) fn global_builtin_job(self,owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>)->Option<NativeGlobalBuiltinJob>{
+        if !self.token.load(Ordering::Acquire)||!OwnerScope::capture(owner,window,cx).is_some_and(|s|self.scope.same(&s))||!can_handoff(owner,window,cx){return None}
+        let NativeSettingsCommand::ApplyGlobalBuiltin{resource_id,resource_revision,enabled}=self.command else{return None};
+        if !self.snapshot.matches_global_builtin(&resource_id,resource_revision,enabled){return None}
+        Some(NativeGlobalBuiltinJob{scope:self.scope,reader:self.reader,snapshot:self.snapshot,guard:self.guard,token:self.token,id:resource_id,revision:resource_revision,enabled})
+    }
+
     /// Explicit, trusted, one-use Angular Apply is distinct from legacy form
     /// review. Commit only the two named local defaults with the original
     /// physical/root/profile witness and native registry CAS. No second
@@ -411,7 +451,7 @@ impl NativeSettingsFormHandoff{
                     owner.settings_notice=None;
                 }
                 // A commit command cannot be reinterpreted as a form review.
-                ApplyProfileDefaults{..}|ApplyProfileConfiguration{..}=>return Ok(false),
+                ApplyProfileDefaults{..}|ApplyProfileConfiguration{..}|ApplyGlobalBuiltin{..}=>return Ok(false),
             }
             cx.notify();Ok(true)
         })();
@@ -495,6 +535,18 @@ mod tests{
     #[test]fn mcp_manager_command_contains_no_connection_or_preset_authority(){
         assert!(matches!(serde_json::from_value::<NativeSettingsCommand>(json!({"kind":"open_mcp_manager"})).unwrap(),NativeSettingsCommand::OpenMcpManager{}));
         for field in ["endpoint","presetId","connectionId","approved","profileId","auth","path"]{let mut raw=json!({"kind":"open_mcp_manager"});raw[field]=json!("private");assert!(serde_json::from_value::<NativeSettingsCommand>(raw).is_err());}
+    }
+
+    #[test]
+    fn global_builtin_worker_scope_old_library_token_never_revives(){
+        let live=Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let scope=OwnerScope{window:7,library:PathBuf::from("fixture"),library_epoch:Arc::new(()),library_live:live.clone(),
+            actor:Arc::new(std::sync::atomic::AtomicBool::new(false))};
+        assert!(scope.worker_current());assert!(scope.same(&scope.clone()));
+        live.store(false,Ordering::Release);
+        let next=OwnerScope{library_epoch:Arc::new(()),library_live:Arc::new(std::sync::atomic::AtomicBool::new(true)),..scope.clone()};
+        assert!(!scope.worker_current());assert!(!scope.same(&next));assert!(next.worker_current());
+        next.actor.store(true,Ordering::Release);assert!(!next.worker_current());
     }
 
 }

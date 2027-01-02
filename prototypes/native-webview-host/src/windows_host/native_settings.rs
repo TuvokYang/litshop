@@ -6,7 +6,7 @@ use super::{denied,exact_hwnd,rect,response,failure,install_filters,ProvisionalV
 use super::native_menu::{bounded_text,no_additional_objects};
 use super::owner_guard::{NativePin,OwnerState,PrivateContainer,SurfacePermit,OwnerBinding};
 use super::native_settings_snapshot::checked_snapshot;
-use crate::protocol::{self,SettingsGate,SettingsRequest,SettingsReview,SettingsDefaultsResult,parse_settings_request,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT};
+use crate::protocol::{self,SettingsGate,SettingsRequest,SettingsReview,SettingsDefaultsResult,SettingsGlobalBuiltinResult,parse_settings_request,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT};
 use raw_window_handle::HasWindowHandle;
 use serde_json::json;
 use std::{borrow::Cow,cell::{Cell,RefCell},rc::Rc,sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
@@ -24,6 +24,12 @@ impl SettingsJob{
  pub fn request(&self)->&SettingsRequest{&self.request}
  pub fn intent_body(&self)->Option<&[u8]>{self.body.as_deref()}
  pub fn current(&self)->bool{self.live.load(Ordering::Acquire)&&self.permit.current()&&Instant::now()<self.deadline}
+ /// Send-only lifetime of the exact private physical request. No HWND,
+ /// owner Rc, callback, mutable state or alternate request can cross worker.
+ pub fn worker_current(&self)->impl Fn()->bool+Send+Sync+'static{
+  let live=self.live.clone();let permit=self.permit.clone();let deadline=self.deadline;
+  move||live.load(Ordering::Acquire)&&permit.current()&&Instant::now()<deadline
+ }
 }
 struct Inflight{ticket:Arc<()>,live:Arc<AtomicBool>,permit:SurfacePermit,deadline:Instant}
 struct SettingsLane{
@@ -186,12 +192,29 @@ impl SettingsSurface{
   lane.queue=Some(SettingsJob{request:SettingsRequest::Read{binding},body:None,ticket:Arc::new(()),live:Arc::new(AtomicBool::new(true)),permit,deadline:Instant::now()+TTL});
   Ok(true)
  }
+ /// Dedicated one-row Apply completion, never a native form return or
+ /// a profile revision. Only one actual internal refresh follows receipt.
+ pub fn complete_global_builtin(&mut self,job:SettingsJob,result:SettingsGlobalBuiltinResult)->Result<bool>{
+  let SettingsRequest::Review{review,..}=job.request()else{return Ok(false)};
+  if !result.matches(review)||!self.lane.borrow().exact(&job)||!self.lane.borrow().gate.review_current(review){return Ok(false)}
+  let review=review.clone();let binding=self.lane.borrow().gate.binding().to_owned();
+  let value=json!({"version":1,"type":"agent.settings.owner.global-builtin-result","binding":binding,"viewId":review.view_id,"requestId":review.request_id,
+    "outcome":match result{SettingsGlobalBuiltinResult::Applied=>"applied",SettingsGlobalBuiltinResult::Rejected=>"rejected",SettingsGlobalBuiltinResult::Uncertain=>"uncertain"}});
+  let Some(view)=self.view.as_ref()else{return Ok(false)};let _call=self.owner.call(false)?;
+  if !post(view,value)?{self.lane.borrow_mut().retire();return Ok(false)}
+  let mut lane=self.lane.borrow_mut();
+  if !lane.consume(&job)||!lane.gate.global_builtin_result(&review,result){lane.retire();return Ok(false)}
+  let Some(permit)=lane.owner.read_permit()else{lane.retire();return Ok(false)};
+  let binding=lane.gate.binding().to_owned();
+  lane.queue=Some(SettingsJob{request:SettingsRequest::Read{binding},body:None,ticket:Arc::new(()),live:Arc::new(AtomicBool::new(true)),permit,deadline:Instant::now()+TTL});
+  Ok(true)
+ }
  /// Host already holds the exact existing bridge's move-only form receipt.
  /// Consume projection, conceal real HWND before the caller dispatches native
  /// form, and never let a renderer-supplied token authorize persistence.
  pub fn conceal_for_review(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,job:SettingsJob)->Result<bool>{
   let SettingsRequest::Review{review,..}=job.request()else{return Ok(false)};
-  if matches!(&review.command,protocol::SettingsCommand::ApplyProfileDefaults{..}|protocol::SettingsCommand::ApplyProfileConfiguration{..}){return Ok(false)}
+  if matches!(&review.command,protocol::SettingsCommand::ApplyProfileDefaults{..}|protocol::SettingsCommand::ApplyProfileConfiguration{..}|protocol::SettingsCommand::ApplyGlobalBuiltin{..}){return Ok(false)}
   self.check(window,owner)?;
   if !self.lane.borrow().exact(&job)||!self.lane.borrow().gate.review_current(review){return Ok(false)}
   let review=review.clone();

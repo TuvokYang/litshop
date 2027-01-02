@@ -82,6 +82,23 @@ fn owned_global_builtin_summary_reads_saved_switch_without_creating_policy()->Re
     assert_eq!(fs::read(&path)?,b"corrupt policy");
     Ok(())
 }
+#[cfg(test)]
+#[test]
+fn global_builtin_checked_owner_revocation_at_final_commit_rolls_back()->Result<()>{
+    use std::cell::Cell;
+    let d=tempfile::tempdir()?;let registry=d.path().join("agent-profiles.json");
+    let catalog=global_catalog();let first=&catalog.entries[0];let mut policy=Policy::open(&registry)?;
+    let calls=Cell::new(0);
+    assert!(policy.apply_global_builtin_checked(&catalog,&first.id,&first.digest,true,false,||{
+        calls.set(calls.get()+1);calls.get()<3
+    }).is_err());
+    assert_eq!(calls.get(),3,"recheck after the real staged SQL update, before commit");
+    drop(policy);assert!(global_builtin_selections(&registry)?.iter().all(|row|row.selected));
+    let mut policy=Policy::open(&registry)?;
+    policy.apply_global_builtin_checked(&catalog,&first.id,&first.digest,true,false,||true)?;
+    drop(policy);assert_eq!(global_builtin_selections(&registry)?.iter().filter(|row|!row.selected).count(),1);
+    Ok(())
+}
 fn slug(s:&str)->bool{(1..=64).contains(&s.len())&&s.starts_with(|c:char|c.is_ascii_lowercase())&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')}
 #[derive(Default,Serialize)]
 pub struct Catalog { workspace:Option<Uuid>, pub entries: Vec<Resource>, pub skipped: usize }
@@ -214,13 +231,31 @@ impl Policy {
     /// All changes in one owner Apply. Reject stale displayed selections,
     /// changed document content and cross-workspace candidate substitution.
     pub fn apply(&mut self,catalog:&Catalog,changes:&[(Scope,String,String,bool,bool)])->Result<()>{
+        self.apply_checked(catalog,changes,||true)
+    }
+    /// Dedicated native owned worker only: one shipped Global preference,
+    /// with the same existing transaction/CAS. A worker may wait for the
+    /// SQLite lock; recheck its lifetime after that wait and just before
+    /// commit so a revoked owner cannot publish a pending change.
+    pub fn apply_global_builtin_checked(&mut self,catalog:&Catalog,id:&str,digest:&str,old:bool,new:bool,current:impl Fn()->bool)->Result<()>{
+        let shipped=global_catalog();
+        ensure!(old!=new&&catalog.workspace.is_none()&&shipped.entries.iter().any(|r|r.id==id&&r.digest==digest)&&
+            catalog.entries.iter().any(|r|r.id==id&&r.digest==digest&&r.source.is_none()&&matches!(r.module,"skills"|"workflows")),"invalid packaged Global selection");
+        self.apply_checked(catalog,&[(Scope::Global,id.to_owned(),digest.to_owned(),old,new)],current)
+    }
+    fn apply_checked(&mut self,catalog:&Catalog,changes:&[(Scope,String,String,bool,bool)],current:impl Fn()->bool)->Result<()>{
         ensure!(changes.len()<=256,"too many extension changes");
+        ensure!(current(),"extension selection owner changed");
         let tx=self.db.unchecked_transaction()?;
         for (scope,id,sha,old,new) in changes{
             let r=catalog.entries.iter().find(|r|&r.id==id).context("extension removed")?;
-            ensure!(r.digest==*sha&&self.selected(r,*scope)?==*old,"extension selection changed; reopen");
+            ensure!(r.digest==*sha&&self.selected(r,*scope)?==*old&&current(),"extension selection changed; reopen");
             self.set(catalog,id,*scope,*new,sha)?;
         }
+        // This is the final publication admission point. A later owner
+        // close cannot undo an already admitted durable SQLite commit.
+        // An earlier revocation returns here and drops/rolls back the tx.
+        ensure!(current(),"extension selection owner retired before commit");
         tx.commit()?;Ok(())
     }
     pub fn apply_for_project(&mut self,project:&crate::study_project::StudyProject,expected:&crate::study_project::StudySnapshot,catalog:&Catalog,edits:&[(Scope,String,String,bool,bool)])->Result<()>{

@@ -2,6 +2,7 @@ import {TestBed} from '@angular/core/testing';
 import {afterEach,describe,it,expect,vi} from 'vitest';
 import {agentRoles,decodeAgentSettings,decodeNativeAgentSettingsReadOnlySnapshot,decodeNativeAgentSettingsOwnerSnapshot,matchSettingsIntent} from '../../../../src/agent-settings-contract.js';
 import {matchNativeDefaults,matchNativeProbe,type NativeDefaultsIntent,type NativeProbeIntent} from './native-profile-defaults';
+import {matchNativeGlobalBuiltin,type NativeGlobalBuiltinIntent} from './native-global-builtin';
 import type {SettingsSnapshot,SettingsIntent} from '../../../../src/agent-settings-contract.js';
 import {NATIVE_SETTINGS_WINDOW_OWNER,NativeSettingsWindowOwner,prepareNativeSettingsWindowOwner,NATIVE_SETTINGS_WINDOW_URL} from './native-settings-window-owner';
 import {NativeSettingsWindow} from './native-settings-window';
@@ -435,6 +436,70 @@ describe('Actual native MCP manager entry',()=>{
   const manage=[...root.querySelectorAll<HTMLButtonElement>('.agent-settings-actions button')].find(b=>b.textContent?.trim()==='Manage connections')!;expect(manage).toBeDefined();expect(root.querySelectorAll('.agent-resource-row')).toHaveLength(2);manage.click();await instance.whenStable();expect(f.sent).toHaveLength(1);
   const epoch=f.owner.epoch();expect(f.owner.request(action,click(),epoch)).toBe(false);unitActualActivation(f.owner);expect(f.owner.request(action,click(),epoch)).toBe(true);expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:action});expect(f.owner.phase()).toBe('handoff');expect(f.owner.snapshot()).toBeNull();expect(f.owner.request(action,click(),epoch)).toBe(false);
   const fresh:SettingsSnapshot={...state,viewId:id(21),revision:2};f.emit(snapshot(fresh));expect(f.owner.snapshot()).toBeNull();f.emit(ended(state.viewId,id(20)));f.emit(snapshot(fresh));expect(f.owner.snapshot()?.mcpPresets).toEqual(initial.mcpPresets);expect(f.sent).toHaveLength(2);
+  instance.destroy();
+ });
+});
+
+describe('Dedicated native packaged Global builtin preference Apply',()=>{
+ const resource:NonNullable<SettingsSnapshot['resources']>[number]={id:'builtin.skills.author-skill',revision:1,name:'Author skill',level:'global',module:'skills',selected:true,effective:true,editable:false};
+ const state:SettingsSnapshot={...initial,nativeGlobalBuiltin:true,resources:[resource]};
+ const local=(requestId:string)=>intent(state,requestId,{kind:'review_global_builtin',resourceId:resource.id,resourceRevision:resource.revision,enabled:false});
+ const apply=(requestId:string):NativeGlobalBuiltinIntent=>({version:1,type:'agent.settings.review',viewId:state.viewId,expectedRevision:state.revision,requestId,
+  command:{kind:'apply_global_builtin',resourceId:resource.id,resourceRevision:resource.revision,enabled:false}});
+ const actualResult=(requestId:string,outcome:'applied'|'rejected'|'uncertain')=>({version:1,type:'agent.settings.owner.global-builtin-result',binding,viewId:state.viewId,requestId,outcome});
+ it('strict native-only read and final command, no generic resource/foreign scope or fake profile receipt',()=>{
+  expect(decodeAgentSettings(state,true)).toBeUndefined();expect(decodeNativeAgentSettingsOwnerSnapshot(state)).toEqual(state);
+  expect(decodeNativeAgentSettingsReadOnlySnapshot({...state,capabilities:{editProfile:false,editRoles:false,deleteProfile:false,addProfile:false,editResource:false,editWorkspacePolicy:false,reviewPending:false}})).toBeUndefined();
+  for(const bad of [{...resource,level:'task'},{...resource,id:'workspace.skills.author-skill'},{...resource,id:'builtin.workflows.author-skill'},{...resource,revision:2},{...resource,editable:true},{...resource,applied:true},{...resource,effective:false}]){
+   expect(decodeNativeAgentSettingsOwnerSnapshot({...state,resources:[bad]})).toBeUndefined();
+  }
+  expect(matchSettingsIntent(state,local(id(30)),true)).toBeUndefined();
+  expect(matchSettingsIntent(state,local(id(30)),true,true)).toEqual(local(id(30)).command);
+  expect(matchSettingsIntent(state,apply(id(30)),true,true)).toBeUndefined();
+  expect(matchNativeGlobalBuiltin(state,apply(id(30)))).toEqual(apply(id(30)).command);
+  for(const extra of [{level:'global'},{digest:'private'},{approved:true},{resourceRevision:2},{resourceId:'builtin.skills.unknown'},{enabled:true}]){
+   expect(matchNativeGlobalBuiltin(state,{...apply(id(30)),command:{...apply(id(30)).command,...extra}})).toBeUndefined();
+  }
+  const f=fixture();f.emit(ready());f.owner.start();f.emit(snapshot(state));unitActualActivation(f.owner);
+  const epoch=f.owner.epoch();expect(f.owner.request(local(id(30)),click(),epoch)).toBe(false);
+  expect(f.owner.request(apply(id(30)),click(),epoch)).toBe(true);
+  expect(f.owner.phase()).toBe('applying');expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:apply(id(30))});
+  f.emit(defaultsResult('applied',id(30)));f.emit(ended(state.viewId,id(30)));
+  f.emit(actualResult(id(31),'applied'));f.emit({...actualResult(id(30),'applied'),profileRevision:4});
+  expect(f.owner.phase()).toBe('applying');expect(f.owner.result()).toBeNull();
+  f.emit(actualResult(id(30),'uncertain'));expect(f.owner.result()).toBe('uncertain');expect(f.owner.phase()).toBe('refreshing');
+  f.emit(actualResult(id(30),'applied'));expect(f.owner.result()).toBe('uncertain');
+  const fresh:SettingsSnapshot={...state,viewId:id(31),revision:2,resources:[{...resource,revision:2,selected:false,effective:false}]};
+  f.emit(snapshot(fresh));expect(f.owner.snapshot()).toEqual(fresh);expect(f.sent).toHaveLength(2);
+  expect(f.owner.request(apply(id(30)),click(),epoch)).toBe(false);f.owner.dispose();
+ });
+ it('one real compact Angular Global draft with Cancel/no-op, exact Apply, and fresh authoritative readback',async()=>{
+  supplyDialogPlatform();const f=fixture();f.emit(ready());unitActualActivation(f.owner);
+  TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});
+  const instance=TestBed.createComponent(NativeSettingsWindow);const settle=async()=>{instance.detectChanges();await instance.whenStable();instance.detectChanges()};await settle();f.emit(snapshot(state));await settle();
+  const root=instance.nativeElement as HTMLElement;
+  [...root.querySelectorAll<HTMLButtonElement>('.agent-settings-nav button')].find(b=>b.textContent?.trim()==='Skills')!.click();await settle();
+  const checkbox=()=>root.querySelector<HTMLInputElement>('.agent-resource-row input')!;
+  expect(checkbox().checked).toBe(true);expect(checkbox().disabled).toBe(false);
+  checkbox().click();await settle();expect(f.sent).toHaveLength(1);expect(root.querySelector('lit-native-global-builtin-modal dialog')).toBeNull();
+  // TestBed cannot originate a trusted OS click; inject the already
+  // admitted panel event at the same component boundary, then operate
+  // the actual Angular modal controls and independently fenced owner.
+  const component=instance.componentInstance as unknown as {nativeIntent(e:{intent:SettingsIntent;activation:Event},epoch:number):void};
+  const open=(requestId:string)=>component.nativeIntent({intent:local(requestId),activation:click()},f.owner.epoch());
+  const dialog=()=>root.querySelector<HTMLDialogElement>('lit-native-global-builtin-modal dialog')!;
+  const draft=()=>dialog().querySelector<HTMLInputElement>('input')!;
+  const button=(name:string)=>Array.from(dialog().querySelectorAll<HTMLButtonElement>('.builtin-actions button')).find(b=>b.textContent?.trim()===name)!;
+  open(id(40));await settle();expect(dialog().open).toBe(true);expect(draft().checked).toBe(false);expect(checkbox().checked).toBe(true);
+  expect(dialog().textContent).toContain('Author skill');expect(button('Apply').disabled).toBe(false);
+  button('Cancel').click();await settle();expect(dialog()).toBeNull();expect(f.sent).toHaveLength(1);expect(checkbox().checked).toBe(true);
+  open(id(41));await settle();draft().click();await settle();expect(button('Apply').disabled).toBe(true);expect(f.sent).toHaveLength(1);
+  draft().click();await settle();expect(button('Apply').disabled).toBe(false);button('Apply').click();await settle();
+  expect(f.owner.phase()).toBe('applying');expect(dialog()).toBeNull();expect(f.sent).toHaveLength(2);
+  expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:apply(id(41))});expect(resource.selected).toBe(true);
+  f.emit(actualResult(id(41),'applied'));await settle();expect(f.owner.phase()).toBe('refreshing');expect(f.owner.snapshot()).toBeNull();
+  const actual:SettingsSnapshot={...state,viewId:id(42),revision:2,resources:[{...resource,revision:2,selected:false,effective:false}]};
+  f.emit(snapshot(actual));await settle();expect(f.owner.snapshot()).toEqual(actual);expect(f.sent).toHaveLength(2);
   instance.destroy();
  });
 });

@@ -1,0 +1,13 @@
+@if(store.view();as row){
+<lit-modal [open]="true" [title]="row.module==='skills'?(row.zh?'全局 Skill':'Global Skill'):(row.zh?'全局 Workflow':'Global Workflow')" [size]="'compact'"
+ [closeOnBackdrop]="false" [showApply]="false" [showCancel]="false" [closeLabel]="row.zh?'关闭':'Close'" (closed)="dismissed.emit()">
+ <div class="builtin-form">
+  <label><input type="checkbox" [checked]="row.enabled" (change)="store.setEnabled($event)">{{row.name}}</label>
+  <small class="builtin-note">{{row.zh?'仅修改全局默认可用性，不修改研究或任务设置，也不会刷新现有会话的提示词。':'Changes global availability only; research and task settings and existing session prompts are not changed.'}}</small>
+ </div>
+ <div modal-actions class="builtin-actions">
+  <button type="button" class="agent-settings-button" (click)="dismissed.emit()">{{row.zh?'取消':'Cancel'}}</button>
+  <button type="button" class="agent-settings-button" [disabled]="!row.changed" (click)="applied.emit($event)">{{row.zh?'应用':'Apply'}}</button>
+ </div>
+</lit-modal>
+}

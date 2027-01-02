@@ -16,6 +16,9 @@ pub use defaults_apply::{NativeDefaultsPublication,NativeProfileConfiguration,sa
 #[path="native_profile_probe.rs"]
 mod probe_choices;
 pub use probe_choices::NativeProbeChoices;
+#[path="native_global_builtin.rs"]
+mod global_builtin;
+pub use global_builtin::NativeGlobalBuiltinPublication;
 
 pub struct NativeAgentSettingsRead {
     owner:AgentSettingsOwner,
@@ -25,9 +28,16 @@ pub struct NativeAgentSettingsRead {
 pub struct NativeAgentSettingsSnapshot {
     registry:AgentRegistry,
     value:Value,
+    global_builtins:Option<global_builtin::GlobalBuiltinWitness>,
 }
 impl NativeAgentSettingsSnapshot {
     pub fn value(&self)->&Value{&self.value}
+    /// Read-only snapshot carries no write authority. Only the dedicated
+    /// verified physical native owner may turn this into an Apply control.
+    pub fn has_global_builtin_choices(&self)->bool{self.global_builtins.is_some()}
+    pub fn matches_global_builtin(&self,id:&str,revision:u64,enabled:bool)->bool{
+        self.global_builtins.as_ref().and_then(|w|w.change(id,revision,enabled)).is_some()
+    }
     /// Only the actual GUI owner passes a current exact negotiated probe.
     /// No provider/raw option ID is serialized or accepted here.
     pub fn probe_choices(&self,id:&str,revision:u64,caps:&litshop_plugins::acp_sessions::NegotiatedCapabilities,guard:&ResultGuard)->Option<NativeProbeChoices>{
@@ -166,7 +176,8 @@ impl NativeAgentSettingsRead{
         let actual=self.owner.read_registry()?;
         ensure!(same_registry(&registry,&actual),"Device settings changed");
         self.owner.verify_controls(None)?;
-        Ok(NativeAgentSettingsSnapshot{registry,value})
+        let global_builtins=global_builtin::GlobalBuiltinWitness::capture(&value,revision);
+        Ok(NativeAgentSettingsSnapshot{registry,value,global_builtins})
     }
     /// Re-check exact held config identity + registry semantics immediately
     /// before an existing native form handoff. Does not grant save authority.
@@ -224,6 +235,23 @@ impl NativeAgentSettingsRead{
             self.verify_snapshot(snapshot,guard).is_ok()&&self.owner.verify_controls(Some(profile_id)).is_ok()&&current();
         if !verify(){return NativeDefaultsPublication::Rejected}
         defaults_apply::publish_configuration_choices(&self.owner.registry_path(),&snapshot.registry,profile_id,expected_revision,config,Some(choices),verify)
+    }
+    /// Dedicated native owner's explicit single packaged Global Apply.
+    /// This is NOT a general RPC action, workspace grant, or prompt update.
+    /// The actual physical caller must retain/recheck its one-use owner
+    /// receipt; this method only handles the local storage effect.
+    pub fn apply_global_builtin(&self,snapshot:&NativeAgentSettingsSnapshot,id:&str,revision:u64,enabled:bool,
+        guard:&ResultGuard,current:impl Fn()->bool)->NativeGlobalBuiltinPublication{
+        let Ok(expected)=default_registry_path()else{return NativeGlobalBuiltinPublication::Rejected};
+        self.apply_global_builtin_expected(&expected,snapshot,id,revision,enabled,guard,current)
+    }
+    fn apply_global_builtin_expected(&self,expected:&Path,snapshot:&NativeAgentSettingsSnapshot,id:&str,revision:u64,enabled:bool,
+        guard:&ResultGuard,current:impl Fn()->bool)->NativeGlobalBuiltinPublication{
+        let Some(change)=snapshot.global_builtins.as_ref().and_then(|w|w.change(id,revision,enabled))else{return NativeGlobalBuiltinPublication::Rejected};
+        let verify=||current()&&self.verify_expected_registry(expected).is_ok()&&self.verify_snapshot(snapshot,guard).is_ok()&&
+            self.owner.verify_global_extension_controls().is_ok()&&current();
+        if !verify(){return NativeGlobalBuiltinPublication::Rejected}
+        global_builtin::publish(&self.owner.registry_path(),change,verify)
     }
     fn verify_snapshot(&self,snapshot:&NativeAgentSettingsSnapshot,guard:&ResultGuard)->Result<()>{
         let actual=self.owner.read_registry()?;
@@ -504,6 +532,83 @@ mod tests{
         assert_eq!(fresh.value()["profiles"][0]["revision"],2);
         assert!(matches!(reader.apply_profile_defaults_expected(&registry,&view,&id,1,ContextBudget::parse("16k")?,roles,&guard,||true),NativeDefaultsPublication::Rejected));
         assert_eq!(AgentRegistry::load(&registry)?.profiles[0].context_budget,budget);
+        Ok(())
+    }
+
+    #[test]
+    fn actual_global_builtin_apply_cas_one_saved_row_and_no_initial_read_write()->Result<()>{
+        use litshop_research::study_extensions::{global_catalog,global_builtin_selections,Policy,Scope};
+        use NativeGlobalBuiltinPublication::*;
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
+        let registry=root.join("agent-profiles.json");let db=root.join("study-extensions.sqlite3");
+        let reader=NativeAgentSettingsRead::at_existing_root(&root)?;let guard=ResultGuard::default();
+        let catalog=global_catalog();let entry=&catalog.entries[0];let id=entry.id.replace('/',".");
+        let view=reader.read_current("zh-CN","global-view",1,&guard)?;
+        assert!(view.has_global_builtin_choices());assert!(view.matches_global_builtin(&id,1,false));
+        assert_eq!(view.value()["capabilities"]["editResource"],false);
+        assert!(!db.exists()&&!registry.exists());
+        for (bad,revision,enabled) in [("workspace.skills.author-skill",1,false),("builtin.skills.unknown",1,false),(id.as_str(),2,false),(id.as_str(),1,true)]{
+            assert!(!view.matches_global_builtin(bad,revision,enabled));
+            assert_eq!(reader.apply_global_builtin_expected(&registry,&view,bad,revision,enabled,&guard,||true),Rejected);
+            assert!(!db.exists());
+        }
+        assert_eq!(reader.apply_global_builtin_expected(&registry,&view,&id,1,false,&guard,||false),Rejected);
+        assert!(!db.exists());
+        let foreign=tempfile::tempdir()?;let foreign_registry=foreign.path().canonicalize()?.join("agent-profiles.json");
+        assert_eq!(reader.apply_global_builtin_expected(&foreign_registry,&view,&id,1,false,&guard,||true),Rejected);
+        assert!(!foreign_registry.parent().unwrap().join("study-extensions.sqlite3").exists());
+        // Existing actual Policy transaction is the sole write; global
+        // policy only, no registry, workspace, session or launch change.
+        assert_eq!(reader.apply_global_builtin_expected(&registry,&view,&id,1,false,&guard,||true),Applied);
+        let rows=global_builtin_selections(&registry)?;
+        assert_eq!(rows.iter().filter(|row|!row.selected).count(),1);
+        assert!(!rows.iter().find(|row|row.id==entry.id).unwrap().selected);
+        assert!(!registry.exists());
+        let bytes=std::fs::read(&db)?;
+        assert_eq!(reader.apply_global_builtin_expected(&registry,&view,&id,1,false,&guard,||true),Rejected);
+        assert_eq!(std::fs::read(&db)?,bytes);
+        let fresh=reader.read_current("zh-CN","global-new",2,&guard)?;
+        assert!(fresh.matches_global_builtin(&id,2,true));
+        // Another actual owner changes the viewed bool before this request.
+        let policy=Policy::open(&registry)?;policy.set(&catalog,&entry.id,Scope::Global,true,&entry.digest)?;drop(policy);
+        let external=std::fs::read(&db)?;
+        assert_eq!(reader.apply_global_builtin_expected(&registry,&fresh,&id,2,true,&guard,||true),Rejected);
+        assert_eq!(std::fs::read(&db)?,external);
+        let latest=reader.read_current("zh-CN","global-latest",3,&guard)?;
+        assert!(latest.matches_global_builtin(&id,3,false));
+        let changed_guard=ResultGuard::default();let blocked=entry.title.as_bytes().to_vec();
+        changed_guard.replace_matcher(std::sync::Arc::new(move|bytes|bytes.windows(blocked.len()).any(|x|x==blocked.as_slice())));
+        assert_eq!(reader.apply_global_builtin_expected(&registry,&latest,&id,3,false,&changed_guard,||true),Rejected);
+        assert_eq!(std::fs::read(&db)?,external);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn actual_global_builtin_apply_rejects_replaced_root_and_untrusted_sidecar()->Result<()>{
+        use std::os::unix::fs::symlink;
+        use NativeGlobalBuiltinPublication::*;
+        let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;
+        let root=base.join("device");std::fs::create_dir(&root)?;
+        let registry=root.join("agent-profiles.json");
+        let reader=NativeAgentSettingsRead::at_existing_root(&root)?;let guard=ResultGuard::default();
+        let id=litshop_research::study_extensions::global_catalog().entries[0].id.replace('/',".");
+        let view=reader.read_current("en-US","builtin-view",1,&guard)?;
+        let outside=base.join("unrelated");std::fs::write(&outside,b"external data")?;
+        let alias=root.join("study-extensions.sqlite3-wal");symlink(&outside,&alias)?;
+        assert_eq!(reader.apply_global_builtin_expected(&registry,&view,&id,1,false,&guard,||true),Rejected);
+        assert_eq!(std::fs::read(&outside)?,b"external data");
+        assert!(!root.join("study-extensions.sqlite3").exists());
+        assert!(reader.read_current("en-US","unavailable",2,&guard)?.value().get("resources").is_none());
+        std::fs::remove_file(&alias)?;
+        std::fs::write(&alias,b"orphan journal fixture")?;
+        assert!(reader.read_current("en-US","orphan",3,&guard)?.value().get("resources").is_none());
+        assert_eq!(reader.apply_global_builtin_expected(&registry,&view,&id,1,false,&guard,||true),Rejected);
+        assert_eq!(std::fs::read(&alias)?,b"orphan journal fixture");
+        assert!(!root.join("study-extensions.sqlite3").exists());
+        std::fs::remove_file(alias)?;
+        let held=base.join("held");std::fs::rename(&root,&held)?;std::fs::create_dir(&root)?;
+        assert_eq!(reader.apply_global_builtin_expected(&registry,&view,&id,1,false,&guard,||true),Rejected);
+        assert!(!root.join("study-extensions.sqlite3").exists()&&!held.join("study-extensions.sqlite3").exists());
         Ok(())
     }
 
