@@ -85,7 +85,7 @@ struct Ticket{reference:ArtifactRef,receipt:WorkspaceArtifactReceipt,expires:Ins
 /// Owned by the actual local application view. Clear/drop on view replacement
 /// or close. Tickets are random per instance, strictly bound to the current
 /// project/task/view revision and live READ lease, and never persisted/synced.
-pub struct OwnerArtifactPreview{lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,workspace_id:String,generation:u64,tickets:BTreeMap<String,Ticket>,revoked:bool,sealed:bool,interactive_epoch:Arc<()>,authority:Option<Arc<dyn Fn()->bool+Send+Sync>>}
+pub struct OwnerArtifactPreview{lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,workspace_id:String,generation:u64,tickets:BTreeMap<String,Ticket>,revoked:bool,sealed:bool,scheduled_receipts:Option<Vec<WorkspaceArtifactReceipt>>,interactive_epoch:Arc<()>,authority:Option<Arc<dyn Fn()->bool+Send+Sync>>}
 /// An immutable HTML candidate for a future independently attested native
 /// interactive renderer. Not a renderer capability, execution grant, URL,
 /// serializable DTO, or exposed byte accessor. It remains crate-private
@@ -99,7 +99,7 @@ impl OwnerArtifactPreview{
         ensure!(scope.valid(),"invalid artifact view scope");
         let (project,task,generation)=lease.artifact_preview_scope().context("artifact workspace read unavailable")?;
         ensure!(project==scope.project_id&&task==scope.task_id&&(1..=MAX_SAFE_INTEGER).contains(&generation),"artifact view scope differs from reviewed lease");
-        Ok(Self{lease,scope,workspace_id:Uuid::new_v4().simple().to_string(),generation,tickets:BTreeMap::new(),revoked:false,sealed:false,interactive_epoch:Arc::new(()),authority:None})
+        Ok(Self{lease,scope,workspace_id:Uuid::new_v4().simple().to_string(),generation,tickets:BTreeMap::new(),revoked:false,sealed:false,scheduled_receipts:None,interactive_epoch:Arc::new(()),authority:None})
     }
     pub(crate) fn new_guarded(lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,authority:Arc<dyn Fn()->bool+Send+Sync>)->Result<Self>{
         ensure!(authority(),"artifact attempt unavailable");
@@ -175,6 +175,42 @@ impl OwnerArtifactPreview{
     /// a caller cannot subsequently publish another project's/task's receipt
     /// through the already sealed selected-task preview instance.
     pub(crate) fn seal_issued(&mut self){self.sealed=true;}
+    pub(crate) fn seal_scheduled_issued(&mut self,receipts:Vec<WorkspaceArtifactReceipt>){
+        self.seal_issued();self.scheduled_receipts=Some(receipts);
+    }
+    /// A normal presentation refresh can issue **new** one-use view
+    /// handles from the same still-live verified committed receipts, without
+    /// reading every unchanged file again. Never extends the original
+    /// verified expiry; content/diff still repeat the full durable read.
+    /// Caller must prove exact same current attempt and receipt revision
+    /// independently and supply the newly acquired scope/lease.
+    pub(crate) fn reissue_verified(&self,lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,
+        receipts:&[WorkspaceArtifactReceipt],authority:Arc<dyn Fn()->bool+Send+Sync>)
+        ->Result<(Self,Vec<ArtifactRef>)>{
+        self.current()?;
+        let now=Instant::now();
+        ensure!(self.sealed&&self.scheduled_receipts.as_deref()==Some(receipts)&&!self.tickets.is_empty()&&Arc::ptr_eq(&lease,&self.lease)&&scope.project_id==self.scope.project_id
+            &&scope.task_id==self.scope.task_id&&scope.view_revision>self.scope.view_revision
+            &&self.tickets.values().all(|t|t.expires>now&&receipts.contains(&t.receipt)),
+            "verified artifact refresh unavailable");
+        let mut owner=Self::new_guarded(lease,scope,authority)?;
+        ensure!(owner.generation==self.generation,"artifact workspace generation changed");
+        let mut refs=Vec::new();
+        // Iterate actual current journal order, not random opaque-handle order.
+        for receipt in receipts{
+            let Some(prior)=self.tickets.values().find(|t|&t.receipt==receipt)else{continue};
+            let handle=Uuid::new_v4().simple().to_string();let mut reference=prior.reference.clone();
+            reference.document_handle=handle.clone();reference.file.workspace_id=owner.workspace_id.clone();
+            owner.tickets.insert(handle,Ticket{reference:reference.clone(),receipt:receipt.clone(),expires:prior.expires,diff_before:prior.diff_before.clone()});
+            refs.push(reference);
+        }
+        ensure!(refs.len()==self.tickets.len(),"verified artifact receipt set changed");
+        owner.seal_scheduled_issued(receipts.to_vec());owner.current()?;Ok((owner,refs))
+    }
+    #[cfg(test)]
+    pub(crate) fn test_expiry(&self,reference:&ArtifactRef)->Option<Instant>{
+        self.tickets.get(&reference.document_handle).filter(|t|&t.reference==reference).map(|t|t.expires)
+    }
     /// Admission proof only. A future physical owner must call this after
     /// its independently reviewed explicit native interactive switch. Do
     /// not route the existing ordinary HTML Preview action here by default.

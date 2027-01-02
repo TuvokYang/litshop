@@ -274,6 +274,11 @@ impl TaskProjectionGate{
   self.confirmed&&self.offered.as_ref()==Some(&(serial,selection.clone(),offer_id.to_owned()))
  }
  pub(crate) fn current(&self,serial:u64)->bool{self.confirmed&&self.offered.as_ref().is_some_and(|(s,_,_)|*s==serial)&&self.publication.is_some()}
+ pub(crate) fn current_running_selection(&self,serial:u64)->Option<&NativeTaskSelection>{
+  if !self.current(serial){return None}
+  let p=self.publication.as_ref()?;
+  (p.kind=="running_task"&&self.offered.as_ref().is_some_and(|(s,sel,_)|*s==serial&&*sel==p.selection)).then_some(&p.selection)
+ }
  pub(crate) fn can_publish(&self,p:&TaskProjection,serial:u64)->bool{
   self.confirmed&&self.offered.as_ref().is_some_and(|(s,sel,_)|*s==serial&&*sel==p.selection)&&p.revision>self.consumed_revision&&
   self.last.as_ref().is_none_or(|last|p.revision>last.revision||p.same_authority(last))&&

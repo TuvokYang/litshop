@@ -27,6 +27,10 @@ pub(crate) enum NativeWebviewOwnerSelection{
     Task{root:PathBuf,project_id:String,generation:u64,task_id:String,task_revision:u64},
     Independent{catalog:PathBuf,chat_id:String,catalog_revision:u64},
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct NativeTaskArtifactKey{
+    pub project:String,pub generation:u64,pub task:String,pub task_revision:u64,pub attempt:String,pub receipt_revision:u64,
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub(crate) enum NativeWebviewOwnerOperation{Connect,Send,Stop,Close,ChooseModel,ChooseThinking,ReviewTask,CancelTask}
@@ -621,6 +625,23 @@ fn observe_capabilities(agent:&AgentWindow,observed:&Observed)->Option<Vec<Compo
     }
 }
 impl AgentWindow{
+    pub(crate) fn webview_artifact_key(&self,selected:&NativeWebviewOwnerSelection)->Option<NativeTaskArtifactKey>{
+        let NativeWebviewOwnerSelection::Task{root,project_id,generation,task_id,task_revision}=selected else{return None};
+        let s=&self.scheduler_ui;
+        if s.native_owner.main_selected||self.webview_requires_native_attention()||s.navigation_blocked(){return None}
+        let task=s.selected_task().filter(|t|&t.id==task_id&&t.revision==*task_revision&&t.status==TaskStatus::Running)?;
+        let attempt=task.active_run.as_deref()?;
+        let runner=s.runner.as_ref()?;
+        if runner.active_task_artifact_observation_hint(project_id,*generation,task_id,attempt)?==0{return None}
+        verified_project(self,root,project_id,*generation)?;
+        let receipt_revision=runner.active_task_artifact_receipt_revision(project_id,*generation,task_id,*task_revision,attempt)?;
+        (receipt_revision>0).then(||NativeTaskArtifactKey{project:project_id.clone(),generation:*generation,task:task_id.clone(),task_revision:*task_revision,attempt:attempt.into(),receipt_revision})
+    }
+    pub(crate) fn webview_prepare_artifact_scope(&self,selected:&NativeWebviewOwnerSelection,key:&NativeTaskArtifactKey,view_revision:u64)
+        ->Option<litshop_research::study_runner::PreparedActiveTaskArtifactPreview>{
+        if self.webview_artifact_key(selected).as_ref()!=Some(key){return None}
+        self.scheduler_ui.runner.as_ref()?.prepare_active_task_artifact_scope(&key.project,key.generation,&key.task,key.task_revision,&key.attempt,view_revision).ok()
+    }
     /// Headless presentation of the same existing native actor: one UI-STA
     /// tick drives the ordinary catalog and pending navigation/composer.
     /// No extra scheduler, start, prompt, or generic permission release.

@@ -6,8 +6,8 @@ use super::*;
 use std::{cell::{Cell,RefCell},rc::{Rc,Weak},collections::HashMap,sync::atomic::{AtomicBool,Ordering},
     thread::{self,JoinHandle},time::{Duration,Instant}};
 use litshop_native_webview_host_poc::{
-    protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome,NativeNotifyRequest,NativeTaskRequest},
-    windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply,NotifyJob,NotifyReply,ReaderJob,ReaderReply,TaskJob,TaskReply},
+    protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome,NativeNotifyRequest,NativeTaskRequest,NativeTaskSelection,ArtifactOperation,parse_task_selection},
+    windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply,NotifyJob,NotifyReply,ReaderJob,ReaderReply,TaskJob,TaskReply,ArtifactJob,ArtifactReply},
 };
 use crate::notify_bridge::NativeNotifyOwnerLane;
 use crate::desktop_ui::menu_owner::{DesktopMenuAction,NativeMenuOwner,NativeMenuIntent,NativeMenuAdmission,NativeMenuDispatchOutcome};
@@ -18,6 +18,11 @@ mod reader;
 use reader::NativePresentedReaderLane;
 mod task;
 use task::{NativeTaskLane,TaskPresentation};
+mod artifact;
+use artifact::{NativePresentedArtifactLane,Staged,ReadDone};
+// Enable only after the complete physical + Angular owner feature passes its
+// joined acceptance gate. Linking the private protocol is not activation.
+const NATIVE_ARTIFACT_OWNER_ENABLED:bool=false;
 use litshop_rpc::native_webview_read::NativeWebviewTaskSelectionReceipt;
 use litshop_rpc::native_webview_library::NativeLibrarySelectionReceipt;
 use litshop_rpc::native_webview_read::NativeWebviewRootWitness;
@@ -43,14 +48,27 @@ struct Control{
     reader:RefCell<NativePresentedReaderLane>,
     task:RefCell<NativeTaskLane>,
     task_epoch:Cell<u64>,
+    artifact:RefCell<NativePresentedArtifactLane>,
+    artifact_work_live:RefCell<Option<Arc<AtomicBool>>>,
 }
 impl Control{
     // A native modal/worker view change must permanently revoke the route
     // even if the same window becomes visible again. Cell only: an actual
     // native handler can synchronously request conceal while task lane is
     // temporarily moved out for the owner UI update.
-    fn fence_task_route(&self){
-        match self.task_epoch.get().checked_add(1){Some(epoch)=>self.task_epoch.set(epoch),None=>self.retiring.set(true)}
+    fn cancel_artifact_worker(&self){
+        if let Some(live)=self.artifact_work_live.borrow_mut().take(){live.store(false,Ordering::Release);}
+    }
+    fn retire_artifact_route(&self){
+        self.cancel_artifact_worker();
+        if let Ok(mut lane)=self.artifact.try_borrow_mut(){lane.retire();}
+    }
+    fn advance_task_epoch(&self){match self.task_epoch.get().checked_add(1){Some(epoch)=>self.task_epoch.set(epoch),None=>self.retiring.set(true)}}
+    fn fence_task_route(&self){self.retire_artifact_route();self.advance_task_epoch();}
+    fn fence_task_route_for_read(&self){
+        self.cancel_artifact_worker();
+        if let Ok(mut lane)=self.artifact.try_borrow_mut(){lane.suspend_for_refresh();}
+        self.advance_task_epoch();
     }
     fn conceal(&self)->Result<()>{
         self.binding.conceal_surface().map_err(|_|anyhow!("Native WebView is busy; retry the native operation"))?;
@@ -595,6 +613,93 @@ impl Workbench{
                         }
                     }
                 }
+                // Only a successfully posted actual running task view can
+                // stage a separate artifact owner. Filesystem/parse work is
+                // background; no held GPUI or COM borrow crosses either job.
+                if NATIVE_ARTIFACT_OWNER_ENABLED{
+                    // Cheap physical permit loss is handled every tick; full
+                    // task/project/store/registry observation is throttled
+                    // when idle, and always repeated at actual completion.
+                    let observe=runtime.artifact_observation_due();
+                    let finishing=runtime.artifact_stage.as_ref().is_some_and(|w|w.join.is_finished())
+                        ||runtime.artifact_read.as_ref().is_some_and(|w|w.join.is_finished());
+                    let physical=if observe||finishing{runtime.running_artifact_selection()}else{None};
+                    if observe||finishing{
+                        let stale=cx.update(|window,app|weak.update(app,|this,cx|control.artifact.borrow_mut()
+                            .withdraw_if_stale(this,window,cx,&control,physical.as_ref())))
+                            .ok().and_then(|v|v.ok()).unwrap_or(true);
+                        if stale||physical.is_none()&&runtime.artifact_published{runtime.cancel_artifact(&control);}
+                    }
+                    // Physical read/visibility may have expired after the
+                    // owner was installed. Never re-use the retired revision.
+                    if runtime.artifact_published&&!runtime.artifact_current(){
+                        runtime.cancel_artifact(&control);
+                        control.artifact.borrow_mut().withdraw();
+                    }
+                    if runtime.artifact_read.as_ref().is_some_and(|work|!work.job.current()){
+                        runtime.cancel_artifact(&control);
+                    }
+                    if runtime.artifact_stage.as_ref().is_some_and(|work|work.join.is_finished()){
+                        let work=runtime.artifact_stage.take().expect("finished artifact stage");
+                        let result=work.join.join().ok().flatten();
+                        if work.live.load(Ordering::Acquire){if let Some(stage)=result{
+                            let current=physical.is_some()&&cx.update(|window,app|weak.update(app,|this,cx|
+                                control.artifact.borrow().staged_current(this,window,cx,&control,&stage)))
+                                .ok().and_then(|v|v.ok()).unwrap_or(false);
+                            if current&&runtime.publish_artifact(&stage.wire){
+                                let installed=cx.update(|window,app|weak.update(app,|this,cx|
+                                    control.artifact.borrow_mut().install(this,window,cx,&control,stage)))
+                                    .ok().and_then(|v|v.ok()).unwrap_or(false);
+                                if !installed{runtime.cancel_artifact(&control);}
+                            }else{runtime.cancel_artifact(&control);}
+                        }}
+                        control.artifact_work_live.borrow_mut().take();
+                    }
+                    if runtime.artifact_read.as_ref().is_some_and(|work|work.join.is_finished()){
+                        let work=runtime.artifact_read.take().expect("finished artifact read");
+                        let result=work.join.join().ok().flatten();
+                        let mut reply=ArtifactReply::Unavailable;let mut held=None;
+                        if work.live.load(Ordering::Acquire)&&work.job.current(){if let Some(done)=result{
+                            let valid=cx.update(|window,app|weak.update(app,|this,cx|
+                                control.artifact.borrow().done_current(this,window,cx,&control,&done.held)))
+                                .ok().and_then(|v|v.ok()).unwrap_or(false);
+                            if valid{reply=done.reply;held=Some(done.held);}
+                        }}
+                        let accepted=runtime.complete_artifact(work.job,reply);
+                        let restored=accepted&&held.is_some_and(|held|cx.update(|window,app|weak.update(app,|this,cx|
+                            control.artifact.borrow_mut().restore(this,window,cx,&control,held)))
+                            .ok().and_then(|v|v.ok()).unwrap_or(false));
+                        if !restored{runtime.cancel_artifact(&control);control.artifact.borrow_mut().withdraw();}
+                        control.artifact_work_live.borrow_mut().take();
+                    }
+                    if runtime.artifact_stage.is_none()&&runtime.artifact_read.is_none()&&!control.retiring.get()&&control.visible.get(){
+                        if let Some(mut job)=runtime.take_artifact(){
+                            let current=cx.update(|window,app|weak.update(app,|this,cx|control.artifact.borrow().can_admit(this,window,cx,&control,&job)))
+                                .ok().and_then(|v|v.ok()).unwrap_or(false);
+                            let admitted=current&&runtime.admit_artifact(&mut job);
+                            let prepared=if admitted{cx.update(|window,app|weak.update(app,|this,cx|
+                                control.artifact.borrow_mut().take_work(this,window,cx,&control,&job)))
+                                .ok().and_then(|v|v.ok()).flatten()}else{None};
+                            if let Some((held,choice))=prepared{
+                                let live=Arc::new(AtomicBool::new(true));let guard=live.clone();let operation=job.intent().operation;
+                                match thread::Builder::new().name("lit-native-artifact-read".into()).spawn(move||artifact::read(held,choice,operation,&guard)){
+                                    Ok(join)=>{*control.artifact_work_live.borrow_mut()=Some(live.clone());runtime.artifact_read=Some(ArtifactReadWork{job,join,live});}
+                                    Err(_)=>{let _=runtime.complete_artifact(job,ArtifactReply::Unavailable);runtime.cancel_artifact(&control);}
+                                }
+                            }else{let _=runtime.complete_artifact(job,ArtifactReply::Unavailable);runtime.cancel_artifact(&control);control.artifact.borrow_mut().withdraw();}
+                        }else if let Some(physical)=physical.filter(|_|observe){
+                            let prepared=cx.update(|window,app|weak.update(app,|this,cx|
+                                control.artifact.borrow_mut().stage(this,window,cx,&control,&physical)))
+                                .ok().and_then(|v|v.ok()).flatten();
+                            if let Some(source)=prepared{
+                                let live=Arc::new(AtomicBool::new(true));let guard=live.clone();
+                                if let Ok(join)=thread::Builder::new().name("lit-native-artifact-stage".into()).spawn(move||source.build(&guard)){
+                                    *control.artifact_work_live.borrow_mut()=Some(live.clone());runtime.artifact_stage=Some(ArtifactStageWork{join,live});
+                                }
+                            }
+                        }
+                    }
+                }
                 // Native subclass may have intercepted a real WM_CLOSE before
                 // the borrowed GPUI callback ever ran. Replay its exact owner
                 // cookie after native calls return, not only when the GPUI
@@ -810,7 +915,7 @@ impl Worker{
         if let Some(job)=host.take_read(){
             control.reader.borrow_mut().read_taken(job.route());
             if job.route()!=ReadRoute::Capabilities{
-                control.fence_task_route();control.task.borrow_mut().lose_read();
+                control.fence_task_route_for_read();control.task.borrow_mut().lose_read();
             }
             self.jobs.as_ref().ok_or_else(||anyhow!("Read worker stopped"))?.try_send(job).map_err(|_|anyhow!("Read worker unavailable"))?;
             self.active=true;
@@ -823,6 +928,22 @@ impl Worker{
         self.join.is_none()
     }
 }
+fn artifact_observation_due_at(next:&mut Option<Instant>,now:Instant)->bool{
+    if next.is_some_and(|at|now<at){return false}
+    *next=Some(now+Duration::from_millis(350));true
+}
+#[cfg(test)]
+#[test]
+fn artifact_idle_observation_is_throttled_without_delaying_explicit_jobs(){
+    let base=Instant::now();let mut next=None;
+    assert!(artifact_observation_due_at(&mut next,base));
+    for ms in [40,80,120,200,320,349]{assert!(!artifact_observation_due_at(&mut next,base+Duration::from_millis(ms)));}
+    assert!(artifact_observation_due_at(&mut next,base+Duration::from_millis(350)));
+    assert!(!artifact_observation_due_at(&mut next,base+Duration::from_millis(699)));
+    assert!(artifact_observation_due_at(&mut next,base+Duration::from_millis(700)));
+}
+struct ArtifactStageWork{join:JoinHandle<Option<Staged>>,live:Arc<AtomicBool>}
+struct ArtifactReadWork{job:ArtifactJob,join:JoinHandle<Option<ReadDone>>,live:Arc<AtomicBool>}
 struct Runtime{
     epoch:Option<Arc<()>>,
     worker:Option<Worker>,
@@ -839,11 +960,15 @@ struct Runtime{
     task_clear_pending:bool,
     task_published:Option<Vec<u8>>,
     pending_task:Option<TaskJob>,
+    artifact_published:bool,
+    next_artifact_observation:Option<Instant>,
+    artifact_stage:Option<ArtifactStageWork>,
+    artifact_read:Option<ArtifactReadWork>,
     failure:bool,
     reported:bool,
 }
 impl Runtime{
-    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,notify_enabled:false,notify_clear_pending:false,notify_published:None,task_enabled:false,task_clear_pending:false,task_published:None,pending_task:None,failure:false,reported:false}}
+    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,notify_enabled:false,notify_clear_pending:false,notify_published:None,task_enabled:false,task_clear_pending:false,task_published:None,pending_task:None,artifact_published:false,next_artifact_observation:None,artifact_stage:None,artifact_read:None,failure:false,reported:false}}
     fn update_reader_enabled(&mut self,control:&Control){
         let enabled=!control.retiring.get()&&control.visible.get()&&self.host.as_mut().is_some_and(|host|{
             host.visible()&&host.enable_reader().unwrap_or(false)
@@ -947,23 +1072,48 @@ impl Runtime{
         self.task_clear_pending|=self.task_enabled;self.task_enabled=false;self.task_published=None;
         if self.task_clear_pending&&self.host.as_mut().is_none_or(|host|host.clear_task().is_ok()){self.task_clear_pending=false;}
     }
+    fn artifact_observation_due(&mut self)->bool{artifact_observation_due_at(&mut self.next_artifact_observation,Instant::now())}
+    fn running_artifact_selection(&self)->Option<NativeTaskSelection>{
+        self.task_published.as_ref()?;self.host.as_ref()?.current_running_artifact_selection()
+    }
+    fn artifact_current(&self)->bool{self.host.as_ref().is_some_and(|h|h.artifact_projection_current())}
+    fn publish_artifact(&mut self,bytes:&[u8])->bool{
+        let posted=self.host.as_mut().is_some_and(|h|h.publish_artifact_snapshot(bytes).unwrap_or(false));
+        self.artifact_published=posted;posted
+    }
+    fn take_artifact(&mut self)->Option<ArtifactJob>{let host=self.host.as_mut()?;if !host.artifact_action_pending(){return None}host.take_artifact()}
+    fn admit_artifact(&mut self,job:&mut ArtifactJob)->bool{self.host.as_mut().is_some_and(|h|h.admit_artifact(job).unwrap_or(false))}
+    fn complete_artifact(&mut self,job:ArtifactJob,reply:ArtifactReply)->bool{
+        self.host.as_mut().is_some_and(|h|h.complete_artifact(job,reply).unwrap_or(false))
+    }
+    fn cancel_artifact(&mut self,control:&Control){
+        if let Some(live)=control.artifact_work_live.borrow_mut().take(){live.store(false,Ordering::Release);}
+        if let Some(work)=&self.artifact_stage{work.live.store(false,Ordering::Release);}
+        if let Some(work)=&self.artifact_read{work.live.store(false,Ordering::Release);}
+        if self.artifact_published||self.artifact_read.is_some(){if let Some(host)=self.host.as_mut(){let _=host.clear_artifact();}}
+        self.artifact_published=false;
+    }
     fn tick(&mut self,control:&Control,input:Option<&Input>,locale:NativeWebviewLocale)->Result<()>{
         if let (Some(expected),Some(input))=(&self.epoch,input){
             if !Arc::ptr_eq(expected,&input.epoch){control.retire();}
         }
         if control.retiring.get(){
-            self.pending_task.take();self.clear_task();self.clear_notify();control.visible.set(false);
+            self.cancel_artifact(control);self.pending_task.take();self.clear_task();self.clear_notify();control.visible.set(false);
             if let Some(worker)=&mut self.worker{worker.stop();}
             if let Some(host)=&mut self.host{if host.close().is_err(){self.failure=true;}}
             self.host.take();self.context.take();
             if let Some(profile)=self.profile.take(){if profile.close().is_err(){self.failure=true;}}
-            if self.worker.as_mut().is_none_or(|w|w.reaped()){
+            // Only reaping a finished I/O worker, never blocking the STA.
+            if self.artifact_stage.as_ref().is_some_and(|w|w.join.is_finished()){let _=self.artifact_stage.take().unwrap().join.join();}
+            if self.artifact_read.as_ref().is_some_and(|w|w.join.is_finished()){let _=self.artifact_read.take().unwrap().join.join();}
+            if self.artifact_stage.is_none()&&self.artifact_read.is_none()&&self.worker.as_mut().is_none_or(|w|w.reaped()){
                 self.worker.take();control.scope_live.borrow_mut().take();control.runtime_live.set(false);
             }
             return Ok(())
         }
         let Some(input)=input else{return Ok(())};
         if !input.allow{
+            self.cancel_artifact(control);
             self.clear_task();self.clear_notify();
             control.reader.borrow_mut().retire();
             if let Some(host)=&mut self.host{

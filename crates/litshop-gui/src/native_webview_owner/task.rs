@@ -3,7 +3,7 @@
 //! or launches a provider. UI STA only. Keep native owner review visible.
 use super::*;
 use crate::native_webview_task_owner::{NativeWebviewTaskOwner,NativeTaskOwnerState,PreparedNativeTaskAction,AdmittedNativeTaskAction,same_actor_selection,TaskSelectionPresentation};
-use crate::agent_ui::webview_actions::NativeWebviewOwnerSelection;
+use crate::agent_ui::webview_actions::{NativeWebviewOwnerSelection,NativeTaskArtifactKey};
 use litshop_rpc::native_webview_read::{NativeWebviewTaskSelectionReceipt,NativeWebviewTaskSelection,AdmittedNativeWebviewTaskSelection};
 
 struct OfferedTask{
@@ -109,6 +109,7 @@ impl NativeTaskLane{
         let Some(offered)=self.offered.as_mut()else{return false};
         if !offered.claim(w,control,&||job.current()){return false}
         offered.bound=false;
+        control.retire_artifact_route();
         // Actual explicit selection replaces the previous actor route. No
         // late failure can revive the prior conversation's action sheet.
         self.explicit_target=None;
@@ -161,6 +162,17 @@ impl NativeTaskLane{
         // A true actual native review may require a later fresh same-actor
         // read after it closes. Do not destroy that review settlement.
         self.pending=None;self.offered=None;
+    }
+    pub(super) fn artifact_basis(&self,w:&Workbench,window:&Window,cx:&App,control:&Control)->Option<(NativeTaskArtifactKey,serde_json::Value)>{
+        if !owner_scope(w,window,cx,control)||self.pending.is_some(){return None}
+        let offered=self.offered.as_ref().filter(|o|o.bound&&o.proof.is_some()&&o.epoch==control.task_epoch.get())?;
+        let key=self.owner.as_ref()?.artifact_key(w,window,cx)?;
+        Some((key,offered.public.clone()))
+    }
+    pub(super) fn prepare_artifact_scope(&self,w:&Workbench,window:&Window,cx:&App,control:&Control,key:&NativeTaskArtifactKey,revision:u64)
+        ->Option<litshop_research::study_runner::PreparedActiveTaskArtifactPreview>{
+        if self.artifact_basis(w,window,cx,control).as_ref().map(|(k,_)|k)!=Some(key){return None}
+        self.owner.as_ref()?.prepare_artifact_scope(w,window,cx,key,revision)
     }
     pub(super) fn prepare_action(&self,w:&Workbench,window:&Window,cx:&App,control:&Control,job:&TaskJob)->Option<PreparedNativeTaskAction>{
         if !job.current()||!owner_scope(w,window,cx,control)||self.pending.is_some()||self.offered.as_ref().is_none_or(|o|!o.bound||o.proof.is_none()){return None}

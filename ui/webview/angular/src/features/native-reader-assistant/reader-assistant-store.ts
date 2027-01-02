@@ -1,6 +1,7 @@
 import {computed,DestroyRef,inject,Injectable,signal} from '@angular/core';
 import {decodeReaderAssistantSnapshot,validQuestion} from './reader-assistant-contract';
 import type {NativeReaderAssistantPort,ReaderAssistantCommand,ReaderAssistantSnapshot} from './reader-assistant-contract';
+import {NATIVE_READER_ASSISTANT_PORT,NATIVE_READER_ASSISTANT_UNCHANGED} from './reader-assistant-physical-port';
 
 const labels:Record<ReaderAssistantSnapshot['phase'],string>={
   'missing-model':'请先在设置中配置对应角色的模型','failed':'暂时不可用','review-required':'请在原窗口完成确认',
@@ -37,7 +38,20 @@ export class ReaderAssistantStore {
   private readSerial=0;
   private seen=-1n;
   private readonly usedEvents=new WeakSet<Event>();
-  constructor(){inject(DestroyRef).onDestroy(()=>this.detach());}
+  constructor(){
+    const physical=inject(NATIVE_READER_ASSISTANT_PORT,{optional:true});
+    let timer:ReturnType<typeof setTimeout>|undefined;let destroyed=false;
+    inject(DestroyRef).onDestroy(()=>{destroyed=true;if(timer!==undefined)clearTimeout(timer);this.detach();});
+    if(physical){
+      this.attach(physical);
+      const poll=async()=>{
+        if(destroyed||this.unavailable())return;
+        if(!this.pending())await this.refresh();
+        if(!destroyed&&!this.unavailable())timer=setTimeout(()=>void poll(),300);
+      };
+      void poll();
+    }
+  }
   attach(port:NativeReaderAssistantPort):void{
     this.detach();this.port=port;this.lifetime=new AbortController();this.seen=-1n;this.unavailable.set(false);
   }
@@ -53,6 +67,12 @@ export class ReaderAssistantStore {
     try{
       const raw=await p.read(l.signal);
       if(this.lifetime!==l||l.signal.aborted||serial!==this.readSerial)return false;
+      if(raw===NATIVE_READER_ASSISTANT_UNCHANGED){
+        // Keep the previous immutable snapshot, DOM identity, selection and
+        // scroll state; do not clone a long transcript every idle tick.
+        if(!this.current()){this.detach();return false;}
+        return true;
+      }
       const snap=decodeReaderAssistantSnapshot(raw,p.scope);
       if(!snap){this.detach();return false;}
       if(BigInt(snap.revision)<this.seen)return false;

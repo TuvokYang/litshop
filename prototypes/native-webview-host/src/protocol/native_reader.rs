@@ -20,12 +20,12 @@ impl NativeReaderIntent{
  pub fn reader_view_revision(&self)->u64{self.reader_view_revision}
  pub fn target(&self)->&str{&self.target}
 }
-#[derive(Clone,Copy)]enum Token<'a>{String(&'a str),Integer(u64)}
-struct Flat<'a>{bytes:&'a[u8],pos:usize}
+#[derive(Clone,Copy)]pub(super) enum Token<'a>{String(&'a str),Integer(u64)}
+pub(super) struct Flat<'a>{pub(super) bytes:&'a[u8],pub(super) pos:usize}
 impl<'a> Flat<'a>{
- fn ws(&mut self){while self.bytes.get(self.pos).is_some_and(|b|matches!(b,b' '|b'\n'|b'\r'|b'\t')){self.pos+=1;}}
- fn take(&mut self,b:u8)->Option<()>{self.ws();if self.bytes.get(self.pos).copied()!=Some(b){return None}self.pos+=1;Some(())}
- fn string(&mut self)->Option<&'a str>{
+ pub(super) fn ws(&mut self){while self.bytes.get(self.pos).is_some_and(|b|matches!(b,b' '|b'\n'|b'\r'|b'\t')){self.pos+=1;}}
+ pub(super) fn take(&mut self,b:u8)->Option<()>{self.ws();if self.bytes.get(self.pos).copied()!=Some(b){return None}self.pos+=1;Some(())}
+ pub(super) fn string(&mut self)->Option<&'a str>{
   self.take(b'"')?;let start=self.pos;
   while let Some(&b)=self.bytes.get(self.pos){
    if b==b'"'{let s=std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;self.pos+=1;return Some(s)}
@@ -33,7 +33,7 @@ impl<'a> Flat<'a>{
    self.pos+=1;
   }None
  }
- fn token(&mut self)->Option<Token<'a>>{
+ pub(super) fn token(&mut self)->Option<Token<'a>>{
   self.ws();if self.bytes.get(self.pos)==Some(&b'"'){return self.string().map(Token::String)}
   let start=self.pos;while self.bytes.get(self.pos).is_some_and(|b|b.is_ascii_digit()){self.pos+=1}
   let s=std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;

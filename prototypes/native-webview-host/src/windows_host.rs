@@ -19,9 +19,14 @@ mod native_menu;
 mod native_notify;
 mod native_reader;
 mod native_task;
+mod native_artifact;
+pub use native_artifact::{ArtifactJob,ArtifactReply};
+use native_artifact::ArtifactLane;
 mod native_task_display;
 mod native_settings_snapshot;
 mod native_settings;
+mod native_reader_assistant;
+pub use native_reader_assistant::{ReaderAssistantJob,ReaderAssistantSurface};
 pub use native_settings::{SettingsJob,SettingsSurface};
 pub use native_task::{TaskJob,TaskReply};
 use native_task::TaskLane;
@@ -59,7 +64,7 @@ impl ReadJob {
 }
 pub enum ReadReply { Json(Vec<u8>), Stale, Unavailable, Invalid, Unsupported }
 struct Pending { epoch:u64, ticket:Arc<()>, live:Arc<AtomicBool>, deadline:Instant, job:Option<ReadJob>, responder:RequestAsyncResponder }
-struct Router { owner:Rc<OwnerState>, epoch:u64, open:bool, closed:bool, next:u64, pending:BTreeMap<u64,Pending>, reader_busy:Rc<std::cell::Cell<bool>>, task_busy:Rc<std::cell::Cell<bool>>, reader_fence:Rc<std::cell::Cell<u64>> }
+struct Router { owner:Rc<OwnerState>, epoch:u64, open:bool, closed:bool, next:u64, pending:BTreeMap<u64,Pending>, reader_busy:Rc<std::cell::Cell<bool>>, task_busy:Rc<std::cell::Cell<bool>>, artifact_busy:Rc<std::cell::Cell<bool>>, reader_fence:Rc<std::cell::Cell<u64>> }
 impl Router {
     fn active(&self)->bool { self.owner.read_current() && self.open && !self.closed }
     fn suspend(&mut self, close:bool)->Vec<Pending> {
@@ -113,7 +118,7 @@ fn route_request(router:&Rc<RefCell<Router>>, request:Request<Vec<u8>>, responde
         }
         Some(RequestKind::Read(route)) => {
             let mut state=router.borrow_mut();
-            if !state.active() || state.reader_busy.get() || state.task_busy.get() || state.pending.len()>=protocol::MAX_PENDING || state.next==u64::MAX {
+            if !state.active() || state.reader_busy.get() || state.task_busy.get() || state.artifact_busy.get() || state.pending.len()>=protocol::MAX_PENDING || state.next==u64::MAX {
                 drop(state); responder.respond(failure(409)); return;
             }
             let Some(surface)=state.owner.read_permit() else{drop(state);responder.respond(failure(409));return};
@@ -201,7 +206,7 @@ impl Drop for ProvisionalView<'_>{
 }
 /// Hold in the exact GPUI root entity, never in an unrelated detached modal.
 pub struct NativeWebViewHost {
-    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, notify:Rc<RefCell<NotifyLane>>, reader:Rc<RefCell<ReaderLane>>,reader_busy:Rc<std::cell::Cell<bool>>,task:Rc<RefCell<TaskLane>>,task_busy:Rc<std::cell::Cell<bool>>,task_delivered_offer:Option<(u64,String)>,settings_clear_pending:bool, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
+    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, notify:Rc<RefCell<NotifyLane>>, reader:Rc<RefCell<ReaderLane>>,reader_busy:Rc<std::cell::Cell<bool>>,task:Rc<RefCell<TaskLane>>,task_busy:Rc<std::cell::Cell<bool>>,artifact:Rc<RefCell<ArtifactLane>>,artifact_busy:Rc<std::cell::Cell<bool>>,artifact_was_posted:bool,task_delivered_offer:Option<(u64,String)>,settings_clear_pending:bool, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
 }
 impl NativeWebViewHost {
     /// # Safety
@@ -215,8 +220,8 @@ impl NativeWebViewHost {
         // native callback never enters a borrowed GPUI Window or App.
         let owner_pin=owner.pin(hwnd)?;
         let mut creation=owner.creation()?;
-        let reader_busy=Rc::new(std::cell::Cell::new(false));let task_busy=Rc::new(std::cell::Cell::new(false));let reader_fence=Rc::new(std::cell::Cell::new(1));
-        let router=Rc::new(RefCell::new(Router{owner:owner.inner.clone(),epoch:1,open:false,closed:false,next:1,pending:BTreeMap::new(),reader_busy:reader_busy.clone(),task_busy:task_busy.clone(),reader_fence:reader_fence.clone()}));
+        let reader_busy=Rc::new(std::cell::Cell::new(false));let task_busy=Rc::new(std::cell::Cell::new(false));let artifact_busy=Rc::new(std::cell::Cell::new(false));let reader_fence=Rc::new(std::cell::Cell::new(1));
+        let router=Rc::new(RefCell::new(Router{owner:owner.inner.clone(),epoch:1,open:false,closed:false,next:1,pending:BTreeMap::new(),reader_busy:reader_busy.clone(),task_busy:task_busy.clone(),artifact_busy:artifact_busy.clone(),reader_fence:reader_fence.clone()}));
         // Private invisible child parent ensures partial Wry setup failure
         // cannot leave a child attached directly to the ordinary owner HWND.
         let container=PrivateContainer::new(hwnd,owner.inner.clone())?;
@@ -228,16 +233,18 @@ impl NativeWebViewHost {
         let nav_notify=notify.clone();let load_notify=notify.clone();
         let reader=Rc::new(RefCell::new(ReaderLane::new(owner.inner.clone(),reader_busy.clone(),reader_fence.clone())));
         let nav_reader=reader.clone();let load_reader=reader.clone();
-        let task=Rc::new(RefCell::new(TaskLane::new(owner.inner.clone(),task_busy.clone(),reader_fence)));
+        let task=Rc::new(RefCell::new(TaskLane::new(owner.inner.clone(),task_busy.clone(),reader_fence.clone())));
         let nav_task=task.clone();let load_task=task.clone();
+        let artifact=Rc::new(RefCell::new(ArtifactLane::new(owner.inner.clone(),task.clone(),artifact_busy.clone(),reader_fence)));
+        let nav_artifact=artifact.clone();let load_artifact=artifact.clone();
         let view=WebViewBuilder::new_with_web_context(context)
             .with_https_scheme(true).with_visible(false).with_devtools(false)
             .with_incognito(true).with_clipboard(false).with_autoplay(false)
             .with_default_context_menus(false).with_browser_accelerator_keys(false)
             .with_new_window_req_handler(|_,_|NewWindowResponse::Deny)
             .with_download_started_handler(|_,_|false)
-            .with_navigation_handler(move|url|{let allow=url==ENTRY_URL && nav_router.borrow().active();if allow{nav_menu.borrow_mut().new_document();nav_notify.borrow_mut().new_document();nav_reader.borrow_mut().new_document();nav_task.borrow_mut().new_document();}allow})
-            .with_on_page_load_handler(move|event,url|{if url==ENTRY_URL||url=="litshop://localhost/browser.html"{let done=matches!(event,wry::PageLoadEvent::Finished);page_state.set(done);if !done{load_menu.borrow_mut().new_document();load_notify.borrow_mut().new_document();load_reader.borrow_mut().new_document();load_task.borrow_mut().new_document();}}})
+            .with_navigation_handler(move|url|{let allow=url==ENTRY_URL && nav_router.borrow().active();if allow{nav_menu.borrow_mut().new_document();nav_notify.borrow_mut().new_document();nav_reader.borrow_mut().new_document();nav_artifact.borrow_mut().new_document();nav_task.borrow_mut().new_document();}allow})
+            .with_on_page_load_handler(move|event,url|{if url==ENTRY_URL||url=="litshop://localhost/browser.html"{let done=matches!(event,wry::PageLoadEvent::Finished);page_state.set(done);if !done{load_menu.borrow_mut().new_document();load_notify.borrow_mut().new_document();load_reader.borrow_mut().new_document();load_artifact.borrow_mut().new_document();load_task.borrow_mut().new_document();}}})
             .with_asynchronous_custom_protocol(protocol::SCHEME.into(),move|_,request,responder|route_request(&protocol_router,request,responder))
             .build_as_child(&container)?;
         let mut provisional=ProvisionalView{view:Some(view),container:&container,owner:owner.inner.clone()};
@@ -246,17 +253,18 @@ impl NativeWebViewHost {
             return Err(denied("owner changed during attach").into())
         }
         install_filters(provisional.view.as_ref().expect("provisional view"))?;
-        native_menu::install(provisional.view.as_ref().expect("provisional view"),menu.clone(),reader_busy.clone(),task_busy.clone())?;
-        native_notify::install(provisional.view.as_ref().expect("provisional view"),notify.clone(),reader_busy.clone(),task_busy.clone())?;
-        native_reader::install(provisional.view.as_ref().expect("provisional view"),reader.clone(),router.clone(),menu.clone(),notify.clone(),task_busy.clone())?;
-        native_task::install(provisional.view.as_ref().expect("provisional view"),task.clone(),router.clone(),menu.clone(),notify.clone(),reader_busy.clone())?;
+        native_menu::install(provisional.view.as_ref().expect("provisional view"),menu.clone(),reader_busy.clone(),task_busy.clone(),artifact_busy.clone())?;
+        native_notify::install(provisional.view.as_ref().expect("provisional view"),notify.clone(),reader_busy.clone(),task_busy.clone(),artifact_busy.clone())?;
+        native_reader::install(provisional.view.as_ref().expect("provisional view"),reader.clone(),router.clone(),menu.clone(),notify.clone(),task_busy.clone(),artifact_busy.clone())?;
+        native_task::install(provisional.view.as_ref().expect("provisional view"),task.clone(),router.clone(),menu.clone(),notify.clone(),reader_busy.clone(),artifact_busy.clone())?;
+        native_artifact::install(provisional.view.as_ref().expect("provisional view"),artifact.clone(),router.clone(),menu.clone(),notify.clone(),reader_busy.clone(),task_busy.clone())?;
         if !container.current()||!owner.pin_current(hwnd){return Err(denied("native owner changed while installing filters").into())}
         // Close request during construction: drop actual view/container while
         // the native creation guard still holds; no child publication. The
         // owner subsequently replays the exact deferred ordinary close.
         if !creation.publish(){return Err(denied("owner close deferred during attach").into())}
         let view=provisional.take();drop(provisional);
-        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,notify,reader,reader_busy,task,task_busy,task_delivered_offer:None,settings_clear_pending:false,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
+        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,notify,reader,reader_busy,task,task_busy,artifact,artifact_busy,artifact_was_posted:false,task_delivered_offer:None,settings_clear_pending:false,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
     }
     fn check(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<&WebView>{
         if !Rc::ptr_eq(&self.owner,&owner.inner)||!self.owner.live.get()||!owner.pin_current(self.hwnd)||!self.owner_pin.current(self.hwnd)||exact_hwnd(window)?!=self.hwnd {
@@ -283,7 +291,8 @@ impl NativeWebViewHost {
         Ok(posted)
     }
     pub fn suspend(&mut self)->Result<()>{
-        self.visible=false;self.menu.borrow_mut().visibility(false);self.notify.borrow_mut().visibility(false);self.reader.borrow_mut().visibility(false);self.task.borrow_mut().visibility(false);self.task_delivered_offer=None;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
+        let _=self.clear_artifact();
+        self.visible=false;self.menu.borrow_mut().visibility(false);self.notify.borrow_mut().visibility(false);self.reader.borrow_mut().visibility(false);self.artifact.borrow_mut().visibility(false);self.task.borrow_mut().visibility(false);self.task_delivered_offer=None;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(false);
         self.settings_clear_pending=true;
         // Physical hide is mandatory even on a failed presentation event.
         let _=self.clear_settings_presentation();
@@ -352,7 +361,7 @@ impl NativeWebViewHost {
             if !self.started {view.load_url(ENTRY_URL)?;}
             Ok(())
         })();
-        if result.is_ok(){self.started=true;self.visible=show;self.menu.borrow_mut().visibility(show);self.notify.borrow_mut().visibility(show);self.reader.borrow_mut().visibility(show);self.task.borrow_mut().visibility(show);} else if self.suspend().is_err(){let _=self.close_inner();}
+        if result.is_ok(){self.started=true;self.visible=show;self.menu.borrow_mut().visibility(show);self.notify.borrow_mut().visibility(show);self.reader.borrow_mut().visibility(show);self.task.borrow_mut().visibility(show);self.artifact.borrow_mut().visibility(show);} else if self.suspend().is_err(){let _=self.close_inner();}
         result
     }
     pub fn focus(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<()>{
@@ -363,7 +372,7 @@ impl NativeWebViewHost {
     /// Exact owner UI timer: expire bounded jobs, then hand a plain ReadJob
     /// to the actual serial read adapter. No GPUI or Wry responder on worker.
     pub fn take_read(&mut self)->Option<ReadJob>{
-        self.reader.borrow_mut().expire();self.task.borrow_mut().expire();if self.reader_busy.get()||self.task_busy.get(){return None;}
+        self.reader.borrow_mut().expire();self.task.borrow_mut().expire();self.artifact.borrow_mut().expire();if self.reader_busy.get()||self.task_busy.get()||self.artifact_busy.get(){return None;}
         let _call=self.owner.call(true).ok()?;
         if !self.container.as_ref().is_some_and(|c|c.current()){self.owner.fault();return None;}
         let expired=self.router.borrow_mut().expire(); respond_pending(expired,503);
@@ -447,7 +456,7 @@ impl NativeWebViewHost {
     }
     /// Actual UI-STA owner loop only: no generic IPC dispatch/read worker.
     pub fn take_menu(&mut self)->Option<MenuJob>{
-        self.reader.borrow_mut().expire();self.task.borrow_mut().expire();if self.reader_busy.get()||self.task_busy.get(){return None;}
+        self.reader.borrow_mut().expire();self.task.borrow_mut().expire();self.artifact.borrow_mut().expire();if self.reader_busy.get()||self.task_busy.get()||self.artifact_busy.get(){return None;}
         let Some(view)=self.menu_view()else{self.menu.borrow_mut().invalidate();return None};
         let _call=self.owner.call(false).ok()?;
         if !native_menu::current_document(view){self.menu.borrow_mut().invalidate();return None}
@@ -457,7 +466,7 @@ impl NativeWebViewHost {
     /// BEFORE intentional physical conceal, consume the same live transport
     /// job once. This is NOT action approval or successful handler execution.
     pub fn admit_menu_intent(&mut self,job:&mut MenuJob)->Result<bool>{
-        if self.reader_busy.get()||self.task_busy.get(){return Ok(false)}
+        if self.reader_busy.get()||self.task_busy.get()||self.artifact_busy.get(){return Ok(false)}
         let Some(view)=self.menu_view()else{return Ok(false)};
         let _call=self.owner.call(false)?;
         if !native_menu::current_document(view){self.menu.borrow_mut().invalidate();return Ok(false)}
@@ -536,7 +545,7 @@ impl NativeWebViewHost {
     }
     /// Owner STA only; not part of the serial read dispatcher.
     pub fn take_notify(&mut self)->Option<NotifyJob>{
-        self.reader.borrow_mut().expire();self.task.borrow_mut().expire();if self.reader_busy.get()||self.task_busy.get(){return None;}
+        self.reader.borrow_mut().expire();self.task.borrow_mut().expire();self.artifact.borrow_mut().expire();if self.reader_busy.get()||self.task_busy.get()||self.artifact_busy.get(){return None;}
         let Some(view)=self.menu_view()else{self.notify.borrow_mut().disable();return None};
         let _call=self.owner.call(false).ok()?;
         if !native_menu::current_document(view){self.notify.borrow_mut().disable();return None}
@@ -546,7 +555,7 @@ impl NativeWebViewHost {
     /// displayed revision, without running any operation in this transport.
     /// Job.current remains the live physical permit for the owner's final check.
     pub fn admit_notify_intent(&mut self,job:&mut NotifyJob)->Result<bool>{
-        if self.reader_busy.get()||self.task_busy.get(){return Ok(false)}
+        if self.reader_busy.get()||self.task_busy.get()||self.artifact_busy.get(){return Ok(false)}
         let Some(view)=self.menu_view()else{return Ok(false)};
         let _call=self.owner.call(false)?;
         if !native_menu::current_document(view){self.notify.borrow_mut().disable();return Ok(false)}
@@ -622,7 +631,7 @@ impl NativeWebViewHost {
     /// Future separate owner action lanes must deny overlap with this actual
     /// pending/claimed reader transport. No provider/operation permit.
     pub fn reader_action_pending(&self)->bool{self.reader_busy.get()}
-    fn reader_no_overlap(&self)->bool{!self.task_busy.get()&&self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
+    fn reader_no_overlap(&self)->bool{!self.task_busy.get()&&!self.artifact_busy.get()&&self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
     pub fn take_reader(&mut self)->Option<ReaderJob>{
         let Some(view)=self.menu_view()else{self.reader.borrow_mut().disable();return None};
         let _call=self.owner.call(false).ok()?;
@@ -701,8 +710,8 @@ impl NativeWebViewHost {
         }
     }
     pub fn task_projection_current(&self)->bool{self.menu_view().is_some()&&self.task.borrow().projection_current()}
-    pub fn task_action_pending(&self)->bool{self.task_busy.get()}
-    fn task_no_overlap(&self)->bool{!self.reader_busy.get()&&self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
+    pub fn task_action_pending(&self)->bool{self.task_busy.get()||self.artifact_busy.get()}
+    fn task_no_overlap(&self)->bool{!self.reader_busy.get()&&!self.artifact_busy.get()&&self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
     pub fn take_task(&mut self)->Option<TaskJob>{
         let Some(view)=self.menu_view()else{self.task.borrow_mut().disable();return None};
         let _call=self.owner.call(false).ok()?;
@@ -735,6 +744,7 @@ impl NativeWebViewHost {
     /// Only live-action projection withdrawn. Keep the exact current read
     /// offer for explicit user selection, never an old action revision.
     pub fn withdraw_task_snapshot(&mut self)->Result<()> {
+        let _=self.clear_artifact();
         self.task.borrow_mut().withdraw_actions();
         let Some(view)=self.menu_view()else{return Ok(())};
         let _call=self.owner.call(false)?;let _=native_task::post(view,native_task::withdraw_wire())?;Ok(())
@@ -742,6 +752,7 @@ impl NativeWebViewHost {
     /// Presentation retirement, not actor stop/close. Real owner controls
     /// native review/modal and provider lifecycle through existing handlers.
     pub fn clear_task(&mut self)->Result<()>{
+        let _=self.clear_artifact();
         self.task_delivered_offer=None;self.task.borrow_mut().disable();
         if !self.owner.live.get()||!self.owner_pin.current(self.hwnd)||!self.container.as_ref().is_some_and(|c|c.current()){return Ok(())}
         if let Some(view)=self.view.as_ref(){let _call=self.owner.call(true)?;let _=native_task::post(view,native_task::clear_wire())?;}
@@ -773,12 +784,67 @@ impl NativeWebViewHost {
         let _=native_task::post(view,native_task::unavailable_wire(request_id))?;
         Ok(false)
     }
+    pub fn current_running_artifact_selection(&self)->Option<protocol::NativeTaskSelection>{
+        let view=self.menu_view()?;let _call=self.owner.call(false).ok()?;
+        if !native_menu::current_document(view){return None}
+        self.artifact.borrow().selected()
+    }
+    pub fn artifact_action_pending(&self)->bool{self.artifact_busy.get()}
+    pub fn artifact_projection_current(&self)->bool{self.menu_view().is_some()&&self.artifact.borrow().publication_current()}
+    fn artifact_no_overlap(&self)->bool{!self.reader_busy.get()&&!self.task_busy.get()&&self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
+    pub fn publish_artifact_snapshot(&mut self,bytes:&[u8])->Result<bool>{
+        if self.artifact_was_posted{self.clear_artifact()?;if self.artifact_was_posted{return Ok(false)}}
+        if !self.artifact_no_overlap(){return Ok(false)}
+        let Some(view)=self.menu_view()else{return Ok(false)};let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.artifact.borrow_mut().invalidate();return Ok(false)}
+        let serial=self.router.borrow().reader_fence.get();
+        let Some((value,p,expected))=native_artifact::checked_projection(bytes,serial)else{return Ok(false)};
+        let context={self.artifact.borrow().publication_context(&p)};
+        let Some((document,surface,serial))=context else{return Ok(false)};
+        if !native_artifact::post(view,value)?{self.artifact.borrow_mut().invalidate();return Ok(false)}
+        let installed=self.artifact.borrow_mut().publish_after_post(p,expected,document,surface,serial);
+        let mut needs_clear=true;
+        if !installed{
+            self.artifact.borrow_mut().invalidate();
+            needs_clear=!native_artifact::post(view,serde_json::json!({"version":1,"type":"workbench.artifact.clear"})).unwrap_or(false);
+        }
+        self.artifact_was_posted=needs_clear;Ok(installed)
+    }
+    pub fn take_artifact(&mut self)->Option<ArtifactJob>{
+        let Some(view)=self.menu_view()else{self.artifact.borrow_mut().invalidate();return None};
+        let _call=self.owner.call(false).ok()?;
+        if !native_menu::current_document(view){self.artifact.borrow_mut().invalidate();return None}
+        if !self.artifact_no_overlap(){return None}self.artifact.borrow_mut().take()
+    }
+    pub fn admit_artifact(&mut self,job:&mut ArtifactJob)->Result<bool>{
+        let Some(view)=self.menu_view()else{return Ok(false)};let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.artifact.borrow_mut().invalidate();return Ok(false)}
+        if !self.artifact_no_overlap(){return Ok(false)}Ok(self.artifact.borrow_mut().admit(job))
+    }
+    pub fn complete_artifact(&mut self,job:ArtifactJob,reply:ArtifactReply)->Result<bool>{
+        if !self.artifact.borrow().reply_current(&job){self.artifact.borrow_mut().invalidate();return Ok(false)}
+        let Some(view)=self.menu_view()else{self.artifact.borrow_mut().invalidate();return Ok(false)};
+        let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view)||!self.artifact.borrow().reply_current(&job){self.artifact.borrow_mut().invalidate();return Ok(false)}
+        let (value,success)=native_artifact::result_wire(&job,reply);
+        let posted=native_artifact::post(view,value);
+        let accepted=self.artifact.borrow_mut().consume_after_post(&job,success&&posted.as_ref().is_ok_and(|v|*v));
+        posted?;Ok(accepted)
+    }
+    pub fn clear_artifact(&mut self)->Result<()>{
+        self.artifact.borrow_mut().invalidate();
+        if !self.artifact_was_posted{return Ok(())}
+        if !self.owner.live.get()||!self.owner_pin.current(self.hwnd)||!self.container.as_ref().is_some_and(|c|c.current()){return Ok(())}
+        let posted=if let Some(view)=self.view.as_ref(){let _call=self.owner.call(true)?;native_artifact::post(view,serde_json::json!({"version":1,"type":"workbench.artifact.clear"}))?}else{false};
+        if posted{self.artifact_was_posted=false;}
+        Ok(())
+    }
     /// Existing native close/dirty guard calls this only after it has itself
     /// approved closure. A failed child cleanup remains observable; ordinary
     /// user close must not be silently converted to a direct window removal.
     pub fn close(&mut self)->Result<()>{self.close_inner()}
     fn close_inner(&mut self)->Result<()>{
-        self.visible=false;self.menu.borrow_mut().close();self.notify.borrow_mut().close();self.reader.borrow_mut().close();self.task.borrow_mut().close();self.task_delivered_offer=None;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
+        self.visible=false;self.menu.borrow_mut().close();self.notify.borrow_mut().close();self.reader.borrow_mut().close();self.artifact.borrow_mut().close();self.task.borrow_mut().close();self.task_delivered_offer=None;self.owner.fence_reads();let pending=self.router.borrow_mut().suspend(true);
         // Last best-effort exact private page presentation retirement. A
         // genuinely closing/destroyed page never resumes even if this fails.
         self.settings_clear_pending=true;let _=self.clear_settings_presentation();

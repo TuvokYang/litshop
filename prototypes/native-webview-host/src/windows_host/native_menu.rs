@@ -174,7 +174,7 @@ pub(super) fn no_additional_objects(args:&ICoreWebView2WebMessageReceivedEventAr
 /// event; frame events are separate CoreWebView2Frame2 handlers, never
 /// registered here. Check Source of actual sender and event independently;
 /// CSP already excludes arbitrary frames/workers/script/load/navigation.
-pub(super) fn install(view:&WebView,menu:Rc<RefCell<MenuLane>>,reader_busy:Rc<std::cell::Cell<bool>>,task_busy:Rc<std::cell::Cell<bool>>)->Result<()>{
+pub(super) fn install(view:&WebView,menu:Rc<RefCell<MenuLane>>,reader_busy:Rc<std::cell::Cell<bool>>,task_busy:Rc<std::cell::Cell<bool>>,artifact_busy:Rc<std::cell::Cell<bool>>)->Result<()>{
     let web=view.webview();let mut token=0i64;
     unsafe{
         let settings=web.Settings()?;
@@ -182,10 +182,10 @@ pub(super) fn install(view:&WebView,menu:Rc<RefCell<MenuLane>>,reader_busy:Rc<st
         settings.SetIsWebMessageEnabled(true)?;
         web.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
             let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
-            if reader_busy.get()||task_busy.get()||!menu.borrow().active()||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
+            if artifact_busy.get()||reader_busy.get()||task_busy.get()||!menu.borrow().active()||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
             let mut raw=PWSTR::null();let ok=args.WebMessageAsJson(&mut raw).is_ok();
             let body=bounded_text(raw,MAX_MENU_BODY);
-            if ok&&!reader_busy.get()&&!task_busy.get(){if let Some(body)=body{menu.borrow_mut().offer(body.into_bytes());}}
+            if ok&&!artifact_busy.get()&&!reader_busy.get()&&!task_busy.get(){if let Some(body)=body{menu.borrow_mut().offer(body.into_bytes());}}
             Ok(())
         })),&mut token)?;
     }

@@ -14,10 +14,10 @@ fn allows(name:&str,entry:&str)->bool{
 }
 fn complete(seen:&BTreeSet<&str>,entry:&str)->bool{
     seen.contains(entry)&&seen.contains("main.js")&&seen.contains("styles.css")
-        &&ICONS.iter().all(|n|seen.contains(n))&&ROLE_MEDIA.iter().all(|(media,_)|seen.contains(media))
+        &&ICONS.iter().all(|n|seen.contains(n))&&(entry=="assistant.html"||ROLE_MEDIA.iter().all(|(media,_)|seen.contains(media)))
 }
 fn main(){
-    for name in ["LITSHOP_APPROVED_WEBVIEW_DIST","LITSHOP_APPROVED_WEBVIEW_MANIFEST","LITSHOP_APPROVED_SETTINGS_DIST","LITSHOP_APPROVED_SETTINGS_MANIFEST"]{
+    for name in ["LITSHOP_APPROVED_WEBVIEW_DIST","LITSHOP_APPROVED_WEBVIEW_MANIFEST","LITSHOP_APPROVED_SETTINGS_DIST","LITSHOP_APPROVED_SETTINGS_MANIFEST","LITSHOP_APPROVED_READER_ASSISTANT_DIST","LITSHOP_APPROVED_READER_ASSISTANT_MANIFEST"]{
         println!("cargo:rerun-if-env-changed={name}");
     }
     if env::var_os("CARGO_FEATURE_WINDOWS_HOST").is_none()
@@ -34,6 +34,12 @@ fn main(){
         (Some(dist),Some(manifest))=>{append_owner(&assets,&mut code,dist,manifest,
             "settings.html","LITSHOP-WEBVIEW-ANGULAR-SETTINGS-ASSETS-V1","settings/","settings-");},
         _=>panic!("dedicated settings owner requires both approved dist and manifest"),
+    }
+    match (env::var_os("LITSHOP_APPROVED_READER_ASSISTANT_DIST"),env::var_os("LITSHOP_APPROVED_READER_ASSISTANT_MANIFEST")){
+        (None,None)=>{},
+        (Some(dist),Some(manifest))=>{append_owner(&assets,&mut code,dist,manifest,
+            "assistant.html","LITSHOP-WEBVIEW-ANGULAR-READER-ASSISTANT-ASSETS-V1","reader-assistant/","reader-assistant-");},
+        _=>panic!("dedicated reader assistant owner requires both approved dist and manifest"),
     }
     code.push_str("];\n");
     writeln!(code,"const ASSET_VERSION: &str = {version:?};").unwrap();

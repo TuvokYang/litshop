@@ -4,6 +4,9 @@ use super::*;
 #[path="reader_assistant_owner.rs"]
 mod reader_assistant_owner;
 use reader_assistant_owner::{Gate as OwnerGate,Offer as OwnerOffer,Command as OwnerCommand};
+#[cfg(all(windows,feature="native-webview-host"))]
+#[path="native_reader_assistant_surface.rs"]
+mod native_reader_assistant_surface;
 use crate::reader_assistant_selection::Selection;
 use gpui_component::{ActiveTheme,Disableable,Sizable,button::Button,menu::{DropdownMenu,PopupMenuItem}};
 use crate::{design_system as ds,i18n,owned_dialog};
@@ -498,7 +501,9 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
 pub(super) struct Dialog {
     owner:owned_dialog::DialogOwner<Workbench>,
     root:PathBuf,selection:Selection,
-    library_epoch:std::sync::Weak<()>,child_window:u64,owner_gate:OwnerGate,
+    library_epoch:std::sync::Weak<()>,child_window:u64,owner_gate:OwnerGate,owner_generation:u64,
+    #[cfg(all(windows,feature="native-webview-host"))]
+    native_surface:native_reader_assistant_surface::NativeReaderAssistantControl,
     active_request:Option<ReaderRequestId>,active_question:Option<String>,stop_pending:bool,awaiting_prompt:bool,
     live:Arc<AtomicBool>,sender:mpsc::Sender<Command>,receiver:mpsc::Receiver<Event>,
     focus:gpui::FocusHandle,profiles_loaded:bool,profiles:Vec<ProfileChoice>,selected:Option<usize>,purpose:ReaderAssistantKind,language:&'static str,question:Option<Entity<InputState>>,one_shot_finished:bool,
@@ -508,6 +513,8 @@ pub(super) struct Dialog {
 }
 impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);}}
 fn prepare_reader_dialog_close(window:&Window,cx:&mut App,live:&AtomicBool,sender:&mpsc::Sender<Command>)->bool{
+    #[cfg(all(windows,feature="native-webview-host"))]
+    if !native_reader_assistant_surface::before_close(window,cx){return false;}
     if !owned_dialog::prepare_child_close(window,cx){return false;}
     live.store(false,Ordering::Release);let _=sender.send(Command::Shutdown);true
 }
@@ -526,13 +533,24 @@ impl Dialog {
         cx.spawn(async move|weak,cx|{
             loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
         }).detach();
-        Self{owner,root,selection,library_epoch,child_window:w.window_handle().window_id().as_u64(),owner_gate:OwnerGate::new(),active_request:None,active_question:None,stop_pending:false,awaiting_prompt:false,live,sender,receiver,focus,profiles_loaded:false,profiles:vec![],selected:None,purpose,language,question,one_shot_finished:false,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,budget:ReaderBudgetStatus::default(),admission_denial:None,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
+        let dialog=Self{owner,root,selection,library_epoch,child_window:w.window_handle().window_id().as_u64(),owner_gate:OwnerGate::new(),owner_generation:1,
+            #[cfg(all(windows,feature="native-webview-host"))]
+            native_surface:Default::default(),
+            active_request:None,active_question:None,stop_pending:false,awaiting_prompt:false,live,sender,receiver,focus,profiles_loaded:false,profiles:vec![],selected:None,purpose,language,question,one_shot_finished:false,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,budget:ReaderBudgetStatus::default(),admission_denial:None,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false};
+        #[cfg(all(windows,feature="native-webview-host"))]
+        dialog.start_reader_assistant_surface(w,cx);
+        dialog
     }
+    fn bump_owner_generation(&mut self){
+        // Saturation is an explicit fail-closed retirement, never revision wrap.
+        if let Some(next)=self.owner_generation.checked_add(1){self.owner_generation=next;}else{self.owner_gate.retire();}
+    }
+    fn invalidate_owner_offer(&mut self){self.owner_gate.invalidate();self.bump_owner_generation();}
     fn poll(&mut self,cx:&mut Context<Self>)->bool{
         let mut changed=false;
         for _ in 0..128{match self.receiver.try_recv(){
             Ok(event)=>{changed=true;
-                if !matches!(&event,Event::Chunk(_)|Event::Budget(_)){self.owner_gate.invalidate();}
+                if !matches!(&event,Event::Chunk(_)|Event::Budget(_)){self.invalidate_owner_offer();}
                 match event{
                 Event::Profiles(rows,default_id)=>{
                     self.profiles=rows;self.profiles_loaded=true;self.preparing=false;
@@ -576,9 +594,9 @@ impl Dialog {
                 Event::Error=>{self.awaiting_prompt=false;self.stop_pending=false;self.error=true;self.preparing=false;self.launch=None;self.prompt=None;}
             }},
             Err(mpsc::TryRecvError::Empty)=>break,
-            Err(mpsc::TryRecvError::Disconnected)=>{self.preparing=false;self.active_request=None;self.owner_gate.retire();cx.notify();return false;}
+            Err(mpsc::TryRecvError::Disconnected)=>{self.preparing=false;self.active_request=None;self.owner_gate.retire();self.bump_owner_generation();cx.notify();return false;}
         }}
-        if changed{cx.notify();}true
+        if changed{self.bump_owner_generation();cx.notify();}true
     }
     fn can_choose_language(&self)->bool{
         self.purpose==ReaderAssistantKind::Translation&&!self.one_shot_finished&&!self.preparing&&!self.saving
@@ -625,12 +643,12 @@ impl Dialog {
             },
             _=>return false,
         };
-        self.owner_gate.invalidate();self.active_request=None;self.active_question=None;self.stop_pending=false;self.awaiting_prompt=true;self.active_kind=Some(purpose);self.preparing=true;self.error=false;self.admission_denial=None;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
+        self.invalidate_owner_offer();self.active_request=None;self.active_question=None;self.stop_pending=false;self.awaiting_prompt=true;self.active_kind=Some(purpose);self.preparing=true;self.error=false;self.admission_denial=None;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
         let sent=self.sender.send(cmd).is_ok();if !sent{self.awaiting_prompt=false;self.preparing=false;self.error=true;}cx.notify();sent
     }
     fn stop_exact(&mut self,expected:ReaderRequestId,cx:&mut Context<Self>)->bool{
         if self.phase!=Some(ReaderPhase::Running)||self.active_request!=Some(expected)||self.stop_pending{return false;}
-        self.owner_gate.invalidate();
+        self.invalidate_owner_offer();
         let sent=self.sender.send(Command::Stop(expected)).is_ok();
         self.stop_pending=sent;
         if !sent{self.error=true;}
@@ -723,10 +741,10 @@ impl Dialog {
         anyhow::ensure!(sent,"Reading dialog action unavailable");Ok(())
     }
     fn confirm_launch(&mut self,approved:bool,cx:&mut Context<Self>){
-        if self.launch.take().is_none(){return;}self.owner_gate.invalidate();if !approved{self.awaiting_prompt=false;}if approved&&self.continuing{self.continuation_started=true;}self.preparing=approved;let _=self.sender.send(Command::Launch(approved));cx.notify();
+        if self.launch.take().is_none(){return;}self.invalidate_owner_offer();if !approved{self.awaiting_prompt=false;}if approved&&self.continuing{self.continuation_started=true;}self.preparing=approved;let _=self.sender.send(Command::Launch(approved));cx.notify();
     }
     fn confirm_prompt(&mut self,approved:bool,cx:&mut Context<Self>){
-        let Some((question,_,_))=self.prompt.take()else{return;};self.owner_gate.invalidate();
+        let Some((question,_,_))=self.prompt.take()else{return;};self.invalidate_owner_offer();
         self.active_question=(approved&&self.purpose==ReaderAssistantKind::Conversation).then_some(question);
         self.preparing=approved;let _=self.sender.send(Command::Submit(approved));cx.notify();
     }
@@ -766,10 +784,10 @@ impl Dialog {
             },cx)?;Ok(stamp)
         });
         let stamp=match started{Ok(Ok(stamp))=>stamp,_=>{self.error=true;cx.notify();return;}};
-        self.owner_gate.invalidate();self.saving=true;
+        self.invalidate_owner_offer();self.saving=true;
         cx.spawn(async move|weak,cx|{
             let saved=rx.await.unwrap_or(false);let _=weak.update(cx,|this,cx|{
-                this.owner_gate.invalidate();this.saving=false;this.saved=saved;this.error=!saved;
+                this.invalidate_owner_offer();this.saving=false;this.saved=saved;this.error=!saved;
                 if saved{this.pending_record=None;if retained.key.kind==ReaderAssistantKind::Conversation{this.thread_record=Some(retained);}}
                 if saved{let _=this.owner.update_entity(cx,|owner,cx|{
                     // Durable save is independent of the current UI. Do

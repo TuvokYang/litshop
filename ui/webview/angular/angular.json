@@ -133,6 +133,16 @@
               "outputPath": "dist-owners/native-settings-window-owner",
               "tsConfig": "tsconfig.owners.json"
             },
+            "native-reader-assistant-owner": {
+              "browser": "src/entries/native-reader-assistant.ts",
+              "index": {
+                "input": "src/entries/native-reader-assistant.html",
+                "output": "assistant.html"
+              },
+              "outputPath": "dist-owners/native-reader-assistant-owner",
+              "tsConfig": "tsconfig.owners.json",
+              "styles": ["src/entries/native-reader-assistant.css"]
+            },
             "native-workbench-owner": {
               "browser": "src/entries/native-workbench.ts",
               "index": {

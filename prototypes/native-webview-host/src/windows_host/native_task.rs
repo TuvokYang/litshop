@@ -42,6 +42,9 @@ impl TaskLane{
   if self.closed||!self.visible||!self.owner.read_current()||!self.owner.menu_surface_visible(){return false}
   self.enabled=true;true
  }
+ pub(super) fn running_selection(&self)->Option<NativeTaskSelection>{
+  if !self.active(){return None}self.projection.current_running_selection(self.read_fence.get()).cloned()
+ }
  pub(super) fn projection_current(&self)->bool{self.active()&&self.projection.current(self.read_fence.get())}
  pub(super) fn visibility(&mut self,shown:bool){if !shown{self.disable()}self.visible=shown;}
  pub(super) fn new_document(&mut self){self.disable();self.projection.new_document();match self.document.checked_add(1){Some(v)=>self.document=v,None=>self.closed=true}}
@@ -110,14 +113,14 @@ fn checked_payload(request:&NativeTaskRequest,payload:&[u8])->bool{
   return v.get("choice").and_then(Value::as_u64)==Some(*slot)
  }true
 }
-pub(super) fn install(view:&WebView,task:Rc<RefCell<TaskLane>>,router:Rc<RefCell<Router>>,menu:Rc<RefCell<MenuLane>>,notify:Rc<RefCell<NotifyLane>>,reader_busy:Rc<Cell<bool>>)->Result<()>{
+pub(super) fn install(view:&WebView,task:Rc<RefCell<TaskLane>>,router:Rc<RefCell<Router>>,menu:Rc<RefCell<MenuLane>>,notify:Rc<RefCell<NotifyLane>>,reader_busy:Rc<Cell<bool>>,artifact_busy:Rc<std::cell::Cell<bool>>)->Result<()>{
  let web=view.webview();let mut token=0i64;
  unsafe{web.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new(move|sender,args|{
   let (Some(sender),Some(args))=(sender,args)else{return Ok(())};
   let active={task.borrow().active()};
-  if !active||reader_busy.get()||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
+  if !active||artifact_busy.get()||reader_busy.get()||!sender_source(&sender)||!event_source(&args)||!no_additional_objects(&args){return Ok(())}
   let mut raw=PWSTR::null();let ok=args.WebMessageAsJson(&mut raw).is_ok();let body=bounded_text(raw,MAX_TASK_WIRE);
-  if ok&&!reader_busy.get(){if let Some(body)=body{
+  if ok&&!artifact_busy.get()&&!reader_busy.get(){if let Some(body)=body{
    if router.borrow().pending.is_empty()&&!menu.borrow().intent_pending()&&!notify.borrow().intent_pending(){task.borrow_mut().offer(body.into_bytes())}
   }}Ok(())
  })),&mut token)?;}Ok(())

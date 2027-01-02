@@ -1378,6 +1378,44 @@ impl NativeTaskReplacementReview {
     pub fn profile_name(&self)->&str{&self.profile.name}
     pub fn preview(&self)->&crate::study_scheduler::TaskReplacementPreview{self.review.preview()}
 }
+/// Move-only owner-local source for a background presentation read. It
+/// contains no caller-selected path, and cannot add a receipt or dispatch.
+pub struct PreparedActiveTaskArtifactPreview{
+    lease:Arc<ResearchSessionLease>,receipts:Vec<WorkspaceArtifactReceipt>,
+    scope:crate::artifact_preview::ArtifactPreviewScope,authority:Arc<dyn Fn()->bool+Send+Sync>,
+}
+impl PreparedActiveTaskArtifactPreview{
+    /// No GUI/STA borrow here; each ticket is bound to the current scope
+    /// and actual committed file bytes. The owner rechecks the live selected
+    /// scheduler attempt after the worker returns before publishing.
+    pub fn build(self)->Result<(crate::artifact_preview::OwnerArtifactPreview,Vec<crate::artifact_preview::ArtifactRef>)>{
+        self.build_guarded(&||true)
+    }
+    pub fn build_guarded(self,current:&dyn Fn()->bool)->Result<(crate::artifact_preview::OwnerArtifactPreview,Vec<crate::artifact_preview::ArtifactRef>)>{
+        self.build_reusing_verified(None,current)
+    }
+    /// Only a freshly prepared exact owner scope can reuse an unchanged
+    /// dormant sealed receipt set. Reissue never accepts arbitrary paths.
+    pub fn build_reusing_verified(self,prior:Option<crate::artifact_preview::OwnerArtifactPreview>,current:&dyn Fn()->bool)
+        ->Result<(crate::artifact_preview::OwnerArtifactPreview,Vec<crate::artifact_preview::ArtifactRef>)>{
+        let Self{lease,receipts,scope,authority}=self;
+        ensure!(current()&&authority(),"task artifact preparation retired");
+        if let Some(prior)=prior{
+            if let Ok(result)=prior.reissue_verified(lease.clone(),scope.clone(),&receipts,authority.clone()){
+                ensure!(current()&&authority()&&lease.authorized(),"task artifact preparation retired");
+                return Ok(result)
+            }
+        }
+        let mut owner=crate::artifact_preview::OwnerArtifactPreview::new_guarded(lease.clone(),scope,authority.clone())?;
+        let mut refs=Vec::new();
+        for receipt in &receipts{
+            ensure!(current()&&authority(),"task artifact preparation retired");
+            if let Ok(reference)=owner.publish(receipt.clone()){refs.push(reference);}
+        }
+        ensure!(current()&&authority()&&lease.authorized(),"task artifact preparation retired");
+        owner.seal_scheduled_issued(receipts);Ok((owner,refs))
+    }
+}
 pub struct StudyRunner { state: Option<RunnerState> }
 impl StudyRunner {
     pub fn new(store: StudyStore, max_active: usize) -> Result<Self> {
@@ -1654,6 +1692,17 @@ impl StudyRunner {
     pub fn active_task_artifact_preview_current(&self,project:&str,generation:u64,task:&str,task_revision:u64,attempt:&str)->bool{
         self.active_artifact_grant(project,generation,task,task_revision,attempt).is_some()
     }
+    /// Pure in-memory scheduling hint only. Zero/None avoids expensive
+    /// idle project/store verification. It grants no preview or read and
+    /// callers must use the exact active-task methods before publication.
+    pub fn active_task_artifact_observation_hint(&self,project:&str,generation:u64,task:&str,attempt:&str)->Option<u64>{
+        let s=self.state();
+        let active=s.active.get(attempt).filter(|a|a.task_id==task)?;
+        if s.faulted||!matches!(active.phase,Phase::Waiting{..}|Phase::ResidentIdle){return None}
+        let journal=&active.grant.as_ref()?.artifacts;
+        if journal.project!=project||journal.generation!=generation{return None}
+        journal.revision()
+    }
     /// Cheap receipt revision, not a file read. The actual scheduler/lease
     /// checks still apply; do not issue a fresh preview per UI frame.
     pub fn active_task_artifact_receipt_revision(&self,project:&str,generation:u64,task:&str,task_revision:u64,attempt:&str)->Option<u64>{
@@ -1664,22 +1713,21 @@ impl StudyRunner {
     /// READ lease. A newer write invalidates a prior digest; unsupported or
     /// stale receipts simply yield no offered artifact. No historical grant
     /// is reconstructed and no model text/result envelope is consulted.
-    pub fn prepare_active_task_artifact_preview(&self,project:&str,generation:u64,task:&str,task_revision:u64,attempt:&str,view_revision:u64)
-        ->Result<(crate::artifact_preview::OwnerArtifactPreview,Vec<crate::artifact_preview::ArtifactRef>)>{
-        use crate::artifact_preview::{ArtifactPreviewScope,OwnerArtifactPreview};
+    pub fn prepare_active_task_artifact_scope(&self,project:&str,generation:u64,task:&str,task_revision:u64,attempt:&str,view_revision:u64)->Result<PreparedActiveTaskArtifactPreview>{
         let (active,grant)=self.active_artifact_grant(project,generation,task,task_revision,attempt).context("current task artifact authority unavailable")?;
         let receipts=grant.artifacts.snapshot().context("task artifact journal unavailable")?;
         let role=active.role.clone();let executor=active.executor.clone();let gate=grant.gate.clone();
-        let mut owner=OwnerArtifactPreview::new_guarded(grant.lease.clone(),
-            ArtifactPreviewScope{project_id:project.into(),task_id:task.into(),view_revision},
-            Arc::new(move||gate.load(Ordering::Acquire)&&role.as_ref().is_none_or(ReviewedStudyRole::current)
-                &&executor.as_ref().is_none_or(ReviewedExecutor::current)&&gate.load(Ordering::Acquire)))?;
-        let mut refs=Vec::new();
-        for receipt in receipts{
-            if let Ok(reference)=owner.publish(receipt){refs.push(reference);}
-        }
+        Ok(PreparedActiveTaskArtifactPreview{lease:grant.lease.clone(),receipts,scope:crate::artifact_preview::ArtifactPreviewScope{
+            project_id:project.into(),task_id:task.into(),view_revision},
+            authority:Arc::new(move||gate.load(Ordering::Acquire)&&role.as_ref().is_none_or(ReviewedStudyRole::current)
+                &&executor.as_ref().is_none_or(ReviewedExecutor::current)&&gate.load(Ordering::Acquire))})
+    }
+    pub fn prepare_active_task_artifact_preview(&self,project:&str,generation:u64,task:&str,task_revision:u64,attempt:&str,view_revision:u64)
+        ->Result<(crate::artifact_preview::OwnerArtifactPreview,Vec<crate::artifact_preview::ArtifactRef>)>{
+        let prepared=self.prepare_active_task_artifact_scope(project,generation,task,task_revision,attempt,view_revision)?;
+        let result=prepared.build()?;
         ensure!(self.active_task_artifact_preview_current(project,generation,task,task_revision,attempt),"task artifact authority changed");
-        owner.seal_issued();Ok((owner,refs))
+        Ok(result)
     }
     /// Bounded live tail for the selected exact attempt; a previous epoch
     /// or turn's completed transcript cannot suppress a newly admitted turn.

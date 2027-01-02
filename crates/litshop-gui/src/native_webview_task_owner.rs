@@ -4,7 +4,7 @@
 //! launch path. No default capability is enabled by linking this module.
 use super::*;
 use crate::agent_ui::{AgentWindow,webview_actions::{NativeWebviewOwnerActions,NativeWebviewOwnerSelection,
-    NativeWebviewOwnerProjection,NativeWebviewOwnerIntent,NativeWebviewActionReceipt}};
+    NativeWebviewOwnerProjection,NativeWebviewOwnerIntent,NativeWebviewActionReceipt,NativeTaskArtifactKey}};
 use std::{cell::Cell,rc::Rc,sync::{Weak as ArcWeak,Arc}};
 use uuid::Uuid;
 
@@ -178,6 +178,17 @@ impl NativeWebviewTaskOwner{
         if self.available(wb,window,cx).is_none()||!route.current(){self.gate.hide_observation();return NativeTaskOwnerState::Unavailable}
         self.gate.issue(self.owner,&||route.current(),&||chat_root.as_ref().is_some_and(|root|root()),&route.selected,agent.read(cx),window,cx)
             .map(|v|NativeTaskOwnerState::Ready(v.live_with_connect_review())).unwrap_or(NativeTaskOwnerState::Unavailable)
+    }
+    pub(super) fn artifact_key(&self,wb:&Workbench,window:&Window,cx:&App)->Option<NativeTaskArtifactKey>{
+        let agent=self.available(wb,window,cx)?;
+        let route=self.route.as_ref().filter(|r|r.current())?;
+        agent.read(cx).webview_artifact_key(&route.selected)
+    }
+    pub(super) fn prepare_artifact_scope(&self,wb:&Workbench,window:&Window,cx:&App,key:&NativeTaskArtifactKey,revision:u64)
+        ->Option<litshop_research::study_runner::PreparedActiveTaskArtifactPreview>{
+        let agent=self.available(wb,window,cx)?;
+        let route=self.route.as_ref().filter(|r|r.current())?;
+        agent.read(cx).webview_prepare_artifact_scope(&route.selected,key,revision)
     }
     /// Decode strict original bytes, not raw model text or an authority-bearing
     /// selection. No side effect. Only actual conversation Send/Stop/Close.

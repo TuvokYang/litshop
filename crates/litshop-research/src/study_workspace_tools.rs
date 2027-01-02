@@ -1148,6 +1148,26 @@ mod tests {
             gate.store(false,std::sync::atomic::Ordering::Release);
             assert!(!guarded.diff_available(&guarded_ref));
             assert!(guarded.read_diff(&request(guarded_ref,ArtifactAction::Open)).is_err());
+            // Ordinary exact read refresh: the owner can reissue verified
+            // metadata without rereading unchanged files, but all handles
+            // change, prior expiry remains unchanged, and actual content
+            // revalidates current committed bytes.
+            let mut cached=OwnerArtifactPreview::new(lease.clone(),scope.clone())?;
+            let cached_ref=cached.publish(changed_html.clone())?;
+            cached.seal_scheduled_issued(vec![changed_html.clone(),html_receipt.clone()]);
+            let expiry=cached.test_expiry(&cached_ref).unwrap();
+            let mut refreshed_scope=scope.clone();refreshed_scope.view_revision+=1;
+            assert!(cached.reissue_verified(lease.clone(),refreshed_scope.clone(),&[changed_html.clone()],Arc::new(||true)).is_err());
+            assert!(cached.reissue_verified(lease.clone(),scope.clone(),&[changed_html.clone(),html_receipt.clone()],Arc::new(||true)).is_err());
+            let (refreshed,refs)=cached.reissue_verified(lease.clone(),refreshed_scope.clone(),&[changed_html.clone(),html_receipt.clone()],Arc::new(||true))?;
+            assert_eq!(refs.len(),1);let refreshed_ref=refs[0].clone();
+            assert_ne!(refreshed_ref.document_handle,cached_ref.document_handle);
+            assert_ne!(refreshed_ref.file.workspace_id,cached_ref.file.workspace_id);
+            assert_eq!(refreshed.test_expiry(&refreshed_ref),Some(expiry));
+            let refreshed_request=|artifact|ArtifactPreviewRequest{project_id:refreshed_scope.project_id.clone(),task_id:refreshed_scope.task_id.clone(),view_revision:refreshed_scope.view_revision,artifact,action:ArtifactAction::Open};
+            assert!(refreshed.read(&refreshed_request(cached_ref)).is_err());
+            assert_eq!(refreshed.read_diff(&refreshed_request(refreshed_ref.clone()))?.before_text,html);
+            assert!(cached.reissue_verified(lease.clone(),refreshed_scope.clone(),&[changed_html.clone(),html_receipt.clone()],Arc::new(||false)).is_err());
             let changed_request=request(changed_ref,ArtifactAction::Preview);
             let closed_candidate=host.prepare_interactive_candidate(&changed_request)?;
             host.revalidate_interactive_candidate(&closed_candidate)?;
@@ -1167,6 +1187,10 @@ mod tests {
             let unsafe_artifact=host.publish(unsafe_receipt)?;let fallback=host.read(&request(unsafe_artifact,ArtifactAction::Preview))?;assert!(fallback.rendered.is_none());assert_eq!(fallback.preview_unavailable,Some(true));assert_eq!(fallback.source_text,unsafe_svg);
             receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("plot.svg",&receipt.sha256,"utf8","new exact source"))?).unwrap();
             assert!(host.read(&request(artifact,ArtifactAction::Open)).is_err());let current=host.publish(receipt)?;assert_eq!(host.read(&request(current.clone(),ArtifactAction::Open))?.source_text,"new exact source");
+            let replaced_again=lease.call_tool("write_workspace_file",&write_args("report.html",&refreshed_ref.file.sha256,"utf8","<p>Changed again</p>"))?;
+            assert_eq!(replaced_again["committed"],true);
+            assert!(refreshed.read(&refreshed_request(refreshed_ref.clone())).is_err());
+            assert!(refreshed.read_diff(&refreshed_request(refreshed_ref)).is_err());
             let mut other=OwnerArtifactPreview::new(lease.clone(),scope.clone())?;assert!(other.read(&request(current.clone(),ArtifactAction::Open)).is_err());other.revoke();lease.revoke()?;assert!(host.read(&request(current,ArtifactAction::Open)).is_err());assert!(host.revalidate_interactive_candidate(&final_candidate).is_err());
             Ok(())
         }

@@ -326,3 +326,11 @@ pub(crate) use native_task::{TaskProjection,TaskProjectionGate,TaskDisplay,TaskD
 mod native_settings;
 pub use native_settings::{classify_settings_asset,parse_settings_request,valid_settings_binding,SettingsCommand,SettingsDefaultsResult,SettingsRequest,SettingsReview,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT,SETTINGS_ENTRY};
 pub(crate) use native_settings::{SettingsGate,SettingsProjection,SettingsProfile,SettingsCapabilities,role as settings_role};
+
+mod native_artifact;
+pub use native_artifact::{ArtifactIntent,ArtifactOperation,parse_artifact_intent,MAX_ARTIFACT_REQUEST};
+pub(crate) use native_artifact::{ArtifactProjection,ArtifactChoice,ArtifactGate};
+pub(crate) use native_reader::canonical_uuid;
+
+mod native_reader_assistant;
+pub use native_reader_assistant::{classify_reader_assistant_asset,parse_reader_assistant_request,valid_reader_assistant_scope,ReaderAssistantRequest,READER_ASSISTANT_ENTRY,MAX_READER_ASSISTANT_REQUEST,MAX_READER_ASSISTANT_SNAPSHOT};

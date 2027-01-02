@@ -67,6 +67,9 @@ function nativeDisplay(display:NativeTaskDisplay|undefined,retained:ResearchSnap
  * smaller nativeOwner projection. Display archived research/chat history
  * from the separate exact read owner; this service supplies live controls only. */
 export class NativeTaskOwnerService{
+ private artifactFence?:{pending:()=>boolean;retire:()=>void};
+ bindArtifactFence(f:{pending:()=>boolean;retire:()=>void}):()=>void{if(this.destroyed||this.artifactFence)throw Error("Artifact fence unavailable");this.artifactFence=f;return()=>{if(this.artifactFence===f)this.artifactFence=undefined;};}
+ currentArtifactSelection():NativeTaskSelection|undefined{const s=this.selection(),p=this.snapshot();return s&&p?.projection.kind==='running_task'&&this.bindingCurrent(s)&&same(p.selection,s.selection)?s.selection:undefined;}
  private readonly selection=signal<SelectionState|null>(null);
  private readonly snapshot=signal<NativeTaskSnapshot|null>(null);
  private readonly drafts=signal<ReadonlyMap<string,Draft>>(new Map());
@@ -85,7 +88,7 @@ export class NativeTaskOwnerService{
  readonly view=computed(()=>{
   const state=this.selection(),snapshot=this.snapshot(),p=snapshot?.projection,loc=this.locale(),d=state?this.drafts().get(state.local.actor)??empty:empty;
   const current=!!state&&this.enabled()&&state.physicalEpoch===this.transport.epoch()&&state.current();
-  const busy=this.selecting()||!!this.pendingAction()||!!p&&p.revision<=this.consumed;
+  const busy=this.selecting()||!!this.pendingAction()||this.artifactFence?.pending()===true||!!p&&p.revision<=this.consumed;
   const permitted=current&&!!p&&!busy;
   const local=state?.local??null;
   const candidate=this.retainedResearch(),verified=candidate&&state&&same(nativeTaskSelectionFromResearch(candidate),state.selection)?candidate:undefined;
@@ -107,6 +110,7 @@ export class NativeTaskOwnerService{
  constructor(private readonly transport:NativeTaskTransport,host:TaskReadFenceHost,private readonly refresh:NativeTaskRefresh){
   this.enabled.set(transport.epoch()!==undefined);
   this.releaseFence=host.bindNativeTaskReadFence(()=>{
+   if(this.artifactFence?.pending())return;
    const completion=this.transport.beginRead();if(!completion)return;
    // Every noncapability read retires the old exact action view before bytes
    // arrive. Local draft/IME belongs to the retained actor, not a poll head.
@@ -130,7 +134,7 @@ export class NativeTaskOwnerService{
   return this.dispatch(expected,kind==='model'?'choose_model':'choose_thinking',slot);
  }
  epoch():number|undefined{return this.destroyed?undefined:this.transport.epoch();}
- pending():boolean{return !this.destroyed&&(this.transport.pending()||this.selecting()||!!this.pendingAction());}
+ pending():boolean{return !this.destroyed&&(this.transport.pending()||this.selecting()||!!this.pendingAction()||this.artifactFence?.pending()===true);}
  captureSelection(hint:NativeTaskSelectionHint):object|undefined{
   if(this.destroyed)return;
   const permit=this.transport.captureSelection(hint),state=this.selection();
@@ -159,7 +163,7 @@ export class NativeTaskOwnerService{
   // owner/selection/action and directory observation were already checked.
   this.capabilityPresentation.set({owner:prior?.owner??{},revision:(prior?.revision??0)+1,rows:directory.rows});
  }
- private invalidateProjection():void{this.snapshot.set(null);this.clearCapabilityPresentation();this.closeConfiguration();}
+ private invalidateProjection():void{this.artifactFence?.retire();this.snapshot.set(null);this.clearCapabilityPresentation();this.closeConfiguration();}
  /** The caller may retire the entire selected lane before changing mode. No
   * physical request in flight is discarded or retried by this operation. */
  unbind():boolean{

@@ -23,6 +23,7 @@ enum WireCommand{Send{question:String},Stop}
 pub(super) enum Command{Send(String),Stop(ReaderRequestId)}
 pub(super) struct Gate{scope:Uuid,revision:u64,offer:Offer,retired:bool}
 impl Gate{
+    pub fn scope(&self)->Uuid{self.scope}
     pub fn new()->Self{Self{scope:Uuid::new_v4(),revision:1,offer:Offer::None,retired:false}}
     pub fn invalidate(&mut self){
         if let Some(next)=self.revision.checked_add(1){self.revision=next;}else{self.retired=true;}
