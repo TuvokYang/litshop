@@ -41,6 +41,7 @@ mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
 mod reader_view_memory;
+mod reference_navigation;
 mod reader_cascade_menu;
 mod submenu_aim;
 mod reader_encoding;
@@ -63,6 +64,7 @@ mod services_ui;
 mod browser_connector_ui;
 mod literature_search_ui;
 mod stable_organization;
+mod startup_projection;
 mod recovery_history_ui;
 mod import_recovery_ui;
 mod sync_dialog_ui;
@@ -324,6 +326,7 @@ struct Workbench {
     research_dialog_attempted: Option<Arc<()>>,
     rows_next: Option<litshop_core::DesktopCursor>,
     rows_total: u64,
+    rows_library_total: Option<u64>,
     selected: Option<String>,
     item: Option<UnitManifest>,
     title_input: Entity<InputState>,
@@ -355,6 +358,7 @@ struct Workbench {
     library_results:Option<research_results_ui::EmbeddedResults>,
     tabs: reader_tabs::Tabs,
     reader_view_memory:reader_view_memory::ViewMemory,
+    reference_navigation:reference_navigation::NavigationQueue,
     reader_cascade_menu:Option<gpui::Entity<reader_cascade_menu::CascadeMenu>>,
     editable_text:reader_text_edit_ui::EditableTextTab,
     comparison: reader_comparison::ComparisonViews,
@@ -556,6 +560,7 @@ impl Workbench {
             research_dialog_attempted:None,
             rows_next: None,
             rows_total: 0,
+            rows_library_total: None,
             selected: None,
             item: None,
             title_input,
@@ -587,6 +592,7 @@ impl Workbench {
             library_results:None,
             tabs: reader_tabs::Tabs::default(),
             reader_view_memory:Default::default(),
+            reference_navigation:Default::default(),
             reader_cascade_menu:None,
             editable_text:reader_text_edit_ui::EditableTextTab::default(),
             comparison: reader_comparison::ComparisonViews::default(),
@@ -702,18 +708,23 @@ impl Workbench {
         // Do not wait for a later paint to retire queued material disclosure.
         self.quick_assistant.release_owner(cx);
         self.library_open_epoch=Arc::new(());
+        self.reference_navigation.clear();
+        self.rows_library_total=None;
         self.clear_operation_feedback();
         let root = self.root.clone();
+        let epoch=self.library_open_epoch.clone();
+        self.desktop.normalize_native_sort();
+        let sort=self.desktop.native_sort();
         self.job = Some(jobs::State::start(
             prepared,
             crate::i18n::text("status.open-library"),
+            false,
             false,
             move |prepared, control| {
                 let transferred=prepared.is_some();
                 let library = prepared.map(Ok).unwrap_or_else(||Library::open_metadata_ready(&root));
                 match library {
                     Ok(mut library) => {
-                        let _=reader_research_link::restore(&root);
                         let result = (|| {
                             let mut outcome =
                                 jobs::Outcome::message(crate::i18n::text(if transferred{"library.transfer.handoff"}else{"status.library-opened"}));
@@ -725,6 +736,10 @@ impl Workbench {
                             if !library.warnings().is_empty() {
                                 outcome.message = crate::i18n::text("status.open-warnings").replace("{count}", &library.warnings().len().to_string());
                             }
+                            outcome.startup_projection=Some(startup_projection::StartupProjection::build(
+                                &library,root.clone(),epoch,sort,outcome.selected.as_deref())?);
+                            outcome.selected=None;
+                            outcome.skip_refresh=true;
                             Ok(outcome)
                         })();
                         jobs::Done {
@@ -748,6 +763,13 @@ impl Workbench {
         f: impl FnOnce(&mut Library, jobs::Control) -> Result<jobs::Outcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.start_job_kind(label,cancellable,false,f,cx)
+    }
+    fn start_job_kind(
+        &mut self,label:&str,cancellable:bool,reader_open:bool,
+        f:impl FnOnce(&mut Library,jobs::Control)->Result<jobs::Outcome>+Send+'static,
+        cx:&mut Context<Self>,
+    )->Result<()>{
         self.profiles.require_current()?;
         if self.job.is_some() {
             return Err(anyhow!("文献库已有后台写任务，请等待完成"));
@@ -759,6 +781,7 @@ impl Workbench {
             Some(lib),
             label,
             cancellable,
+            reader_open,
             move |library, control| {
                 let mut library = library.expect("writer provided by UI");
                 let result = f(&mut library, control);
@@ -770,6 +793,22 @@ impl Workbench {
         ));
         self.clear_operation_feedback();
         self.schedule_job_poll(cx);
+        Ok(())
+    }
+    /// A verified reader open borrows the writer immutably. Completion never
+    /// refreshes the library projection; only this role can be superseded by
+    /// another literature navigation without dropping a write result.
+    fn start_reader_open_job(
+        &mut self,label:&str,cancellable:bool,target:(String,String,Option<String>),
+        f:impl FnOnce(&Library,jobs::Control)->Result<jobs::Outcome>+Send+'static,
+        cx:&mut Context<Self>,
+    )->Result<()>{
+        self.start_job_kind(label,cancellable,true,move|lib,control|{
+            let mut result=f(lib,control)?;
+            result.skip_refresh=true;
+            Ok(result)
+        },cx)?;
+        if let Some(job)=self.job.as_mut(){job.reader_target=Some(target);}
         Ok(())
     }
     fn schedule_job_poll(&mut self, cx: &mut Context<Self>) {
@@ -791,7 +830,8 @@ impl Workbench {
         };
         match job.receiver.try_recv() {
             Ok((done, index_snapshot)) => {
-                let index_job = job.last_progress.contains("后台补全索引");
+                let index_job = job.background_index;
+                let reader_open=job.reader_open;
                 let package_control = job.control.clone();
                 self.finish_sync_modal_job(&package_control, &done.result);
                 let mut package_completion = self.package_panel.owns_job(&package_control)
@@ -799,7 +839,7 @@ impl Workbench {
                 self.job = None;
                 self.profiles.finish_transfer_job();
                 self.library = done.library;
-                self.index_status = index_snapshot.and_then(|snapshot| {
+                if !reader_open || index_snapshot.is_some(){self.index_status = index_snapshot.and_then(|snapshot| {
                     if let Some(issue) = self.coverage_notifications.observe(snapshot.root, snapshot.observation) {
                         let message = issue.message();
                         if issue.is_error() {
@@ -809,7 +849,24 @@ impl Workbench {
                         }
                     }
                     snapshot.status
-                });
+                });}
+                // The worker has returned the same library. If a later
+                // exact reference was requested during this read-only open,
+                // discard the superseded render outcome before it touches UI.
+                // Mutating jobs cannot enter this path.
+                if index_job {
+                    // Index completion is derived-only. Preserve its real status/error
+                    // before admitting a pending foreground navigation.
+                    if let Err(error)=&done.result{
+                        self.index_autocomplete=false;
+                        self.notifications.record_from(notify::Source::Index,&format!("{error:#}"),true,Instant::now());
+                    }
+                }
+                if (reader_open||index_job)&&self.take_queued_reference(cx){
+                    cx.notify();
+                    // A new open, if started, already owns its own poll.
+                    return false;
+                }
                 match done.result {
                     Ok(mut outcome) => {
                         if outcome.skip_refresh && outcome.index_changed {
@@ -845,13 +902,22 @@ impl Workbench {
                             self.batch_preview = None;
                             self.pause_deleted_unit_sessions(&id);
                         }
-                        let refresh = if outcome.skip_refresh {
+                        let opening=outcome.startup_projection.is_some();
+                        let refresh = if let Some(projection)=outcome.startup_projection.take(){
+                            self.apply_startup_projection(projection)
+                        }else if outcome.skip_refresh {
                             Ok(())
                         } else {
                             self.plaintext_index.invalidate();
                             self.pdf_index_reset_review = None;
                             self.refresh()
                         };
+                        if opening&&refresh.is_ok(){
+                            // Restore the optional recent-study menu independently
+                            // of initial list publication; root identity is captured.
+                            let root=self.root.clone();
+                            cx.background_executor().spawn(async move{let _=reader_research_link::restore(&root);}).detach();
+                        }
                         let import_report_warning=package_ui::notify_import_report_warning(&outcome,&mut self.notifications,Instant::now());
                         if import_report_warning {
                             self.status=outcome.message.clone();self.error=false;
@@ -950,7 +1016,7 @@ impl Workbench {
                             let anchor = self.jump_anchor.take().filter(|(u, a, v)| {
                                 u == &source.unit_id && a == &source.attachment_id && v.page == page
                             });
-                            if let Err(e) = self.launch_reader(source, page, cx) {
+                            if let Err(e) = self.launch_reader(source, page, outcome.reader_viewport.take(), cx) {
                                 self.tabs.abort();self.cancel_literature_default();self.report(Err(e), "");
                             } else if let (Some((_, _, anchor)), Some(r)) =
                                 (anchor, self.reader.as_mut())
@@ -1190,7 +1256,7 @@ impl Workbench {
                         if index_job {
                             self.index_autocomplete = false;
                         }
-                        if self.library.is_some() {
+                        if !reader_open&&!index_job&&self.library.is_some() {
                             let _ = self.refresh();
                         }
                         let cancelled=package_control.cancelled()||jobs::is_cancelled_error(&error);
@@ -1216,7 +1282,9 @@ impl Workbench {
                     self.package_panel.finish(&package_control,completion,cx);
                 }
                 cx.notify();
-                self.job.is_some()
+                // All new jobs, including reader retries, schedule their own
+                // poll. The completed job never polls another owner.
+                false
             }
             Err(mpsc::TryRecvError::Empty) => {
                 self.package_panel.progress(&job.control,cx);
@@ -1232,6 +1300,7 @@ impl Workbench {
                 self.sync_modal_worker_disconnected(&package_control);
                 self.package_panel.finish(&package_control,package_ui::Completion::interrupted(),cx);
                 self.job = None;
+                self.reference_navigation.clear();
                 self.tabs.abort();self.cancel_literature_default();
                 self.profiles.finish_transfer_job();
                 if let Some(r)=self.reader.as_mut().filter(|r|r.markup_pending){
@@ -1305,6 +1374,8 @@ impl Workbench {
                                 cx.notify();
                             }
                         } else if this.index_autocomplete
+                            && this.rows_library_total.is_some()
+                            && !this.reader.as_ref().is_some_and(|r|r.loading)
                             && this.index_status.as_ref().is_some_and(|s| s.pending > 0)
                         {
                             let result = this.start_job(
@@ -1312,7 +1383,7 @@ impl Workbench {
                                 true,
                                 move |lib, control| {
                                     control.check()?;
-                                    let status = lib.complete_index_step(16)?;
+                                    let status = lib.complete_index_step(1)?;
                                     Ok(jobs::Outcome {
                                         message: if status.pending==0&&!status.complete {crate::i18n::text("dynamic-label.index-warning").into()}else{crate::i18n::format_text("dynamic.index.progress",&[("pending",format!("{}",status.pending)),("total",format!("{}",status.units))])},
                                         skip_refresh: true,
@@ -1323,7 +1394,7 @@ impl Workbench {
                             );
                             if result.is_err() {
                                 this.index_autocomplete = false;
-                            }
+                            }else if let Some(job)=this.job.as_mut(){job.background_index=true;}
                         }
                     }
                 })
@@ -2018,25 +2089,23 @@ impl Workbench {
         let tags=if self.search_hits.is_none()&&!self.search_pending{self.tag_facets.tags()}else{vec![]};
         self.desktop.normalize_native_sort();
         let sort = self.desktop.native_sort();
-        let first = self.lib()?.desktop_page_tagged(
-            sort,
-            collection.as_deref(),
-            &tags,
-            None,
-            Self::INITIAL_PAGE,
-        )?;
-        self.rows_total = if !tags.is_empty(){self.lib()?.desktop_tagged_count(collection.as_deref(),&tags)?}else if let Some(id) = collection.as_ref() {
+        let unclassified=self.stable_org.active_unclassified&&tags.is_empty()&&self.search_hits.is_none()&&!self.search_pending;
+        let first=if unclassified{self.lib()?.desktop_unclassified_page(sort,None,Self::INITIAL_PAGE)?}
+            else{self.lib()?.desktop_page_tagged(sort,collection.as_deref(),&tags,None,Self::INITIAL_PAGE)?};
+        let library_total=self.lib()?.summary_count()?;
+        self.rows_total = if unclassified{self.lib()?.desktop_unclassified_count()?}else if !tags.is_empty(){self.lib()?.desktop_tagged_count(collection.as_deref(),&tags)?}else if let Some(id) = collection.as_ref() {
             let key = litshop_core::collection_membership_key(id)?;
             self.facets_collections
                 .iter()
                 .find(|f| f.value == key)
                 .map_or(0, |f| f.count)
         } else {
-            self.lib()?.summary_count()?
+            library_total
         };
         self.rows_next = first.next;
         self.desktop.replace_page(&first.items);
         self.rows = first.items.into_iter().map(|i| (i.id, i.title)).collect();
+        self.rows_library_total=Some(library_total);
         Ok(())
     }
     fn refresh(&mut self) -> Result<()> {
@@ -2091,13 +2160,10 @@ impl Workbench {
             return Ok(());
         };
         let tags=self.tag_facets.tags();
-        let page = self.lib()?.desktop_page_tagged(
-            self.desktop.native_sort(),
-            self.stable_org.active_collection.as_deref(),
-            &tags,
-            Some(&cursor),
-            Self::INITIAL_PAGE,
-        )?;
+        let sort=self.desktop.native_sort();
+        let page=if self.stable_org.active_unclassified&&tags.is_empty(){
+            self.lib()?.desktop_unclassified_page(sort,Some(&cursor),Self::INITIAL_PAGE)?
+        }else{self.lib()?.desktop_page_tagged(sort,self.stable_org.active_collection.as_deref(),&tags,Some(&cursor),Self::INITIAL_PAGE)?};
         self.desktop.extend_page(&page.items);
         self.rows
             .extend(page.items.into_iter().map(|i| (i.id, i.title)));
@@ -2626,6 +2692,13 @@ impl Render for Workbench {
             }
             self.mode = WorkbenchMode::Library;
         }
+        // Do not present an empty library as an authoritative zero while its
+        // initial metadata and first page are still being loaded.
+        if self.rows_library_total.is_none(){
+            let body=div().size_full().bg(rgb(design_system::APP_BG)).flex().items_center().justify_center()
+                .child(div().text_sm().text_color(rgb(design_system::MUTED)).child(self.library_initial_status()));
+            return self.workspace_shell(body,window,cx);
+        }
         if !self.comparison_open() && !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
         self.schedule_desktop_cells(cx);
         self.schedule_tag_facets(cx);
@@ -2674,6 +2747,14 @@ impl Render for Workbench {
             self.render_publication(cx)
         } else if self.reader.is_some() {
             self.render_reader((split_total-panes.left-panes.right).max(0.),cx)
+        } else if self.job.as_ref().is_some_and(|j|j.reader_open){
+            // Keep the reader slot (and narrow literature column) while
+            // loading. Never flash the selected unit's management page or
+            // release the slot back to the document list between opens.
+            div().id("reader-open-loading").flex_1().min_w_0().h_full().flex()
+                .items_center().justify_center()
+                .text_sm().text_color(rgb(design_system::MUTED))
+                .child(crate::i18n::text("reader-label.reader.rendering")).into_any_element()
         } else if !self.desktop.details {
             self.render_desktop_table(cx)
         } else if let Some(item) = self.item.as_ref() {

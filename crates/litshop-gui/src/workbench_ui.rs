@@ -785,6 +785,7 @@ impl Workbench {
         let effective=crate::tag_facets_ui::effective_query(query.clone(),&sidebar_tags)?;
         if !same_scope{self.tag_facets.clear();}
         self.stable_org.active_collection = collection.clone();
+        self.stable_org.active_unclassified=false;
         self.typed_query_baseline = Some(query.clone());
         self.stable_org.active_saved = saved.clone();
         self.tag_facets.search_phrase=phrase;
@@ -1340,6 +1341,7 @@ impl Workbench {
                     this.search_kinds.clear();
                     this.search_literal_phrase = false;
                     this.stable_org.active_collection = None;
+                    this.stable_org.active_unclassified=false;
                     this.stable_org.active_saved = None;
                     this.typed_query_baseline = None;
                     this.tag_facets.clear();

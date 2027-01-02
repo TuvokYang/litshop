@@ -208,6 +208,7 @@ pub struct Outcome {
     /// report could not be durably published. This is not a failed import.
     pub import_report_unverified: bool,
     pub selected: Option<String>,
+    pub startup_projection:Option<crate::startup_projection::StartupProjection>,
     pub trash_page: Option<crate::trash_ui::PageUpdate>,
     pub trash_target: Option<crate::trash_ui::TrashTarget>,
     pub trash_review: Option<crate::trash_ui::RestoreReview>,
@@ -216,6 +217,7 @@ pub struct Outcome {
     pub resume_external: Option<litshop_external::Session>,
     pub external_report: Option<(std::path::PathBuf, String)>,
     pub reader: Option<(crate::reader::Source, u32)>,
+    pub reader_viewport: Option<crate::reader::ViewportReply>,
     pub publication: Option<crate::publication_ui::Publication>,
     pub encoding_reopen:Option<crate::reader_encoding::Reopen>,
     pub reader_comparison:Option<crate::reader_comparison_ui::ComparisonBatch>,
@@ -316,6 +318,10 @@ pub struct State {
     pub control: Control,
     pub receiver: mpsc::Receiver<(Done, Option<crate::coverage_notice::Snapshot>)>,
     pub cancellable: bool,
+    /// Only the three immutable attachment-open entry points set this.
+    pub reader_open: bool,
+    pub reader_target:Option<(String,String,Option<String>)>,
+    pub background_index: bool,
     pub last_progress: String,
 }
 impl State {
@@ -323,6 +329,7 @@ impl State {
         library: Option<Library>,
         label: &str,
         cancellable: bool,
+        reader_open: bool,
         f: impl FnOnce(Option<Library>, Control) -> Done + Send + 'static,
     ) -> Self {
         let control = Control::new(label);
@@ -333,13 +340,16 @@ impl State {
         // UI detects the disconnected completion channel and offers reopen.
         std::thread::spawn(move || {
             let result = f(library, worker);
-            let snapshot = result.library.as_ref().map(crate::coverage_notice::Snapshot::read);
+            let snapshot = if reader_open{None}else{result.library.as_ref().map(crate::coverage_notice::Snapshot::read)};
             let _ = tx.send((result, snapshot));
         });
         Self {
             control,
             receiver,
             cancellable,
+            reader_open,
+            reader_target:None,
+            background_index: false,
             last_progress: label.to_owned(),
         }
     }

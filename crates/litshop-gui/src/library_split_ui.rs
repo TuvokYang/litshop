@@ -13,7 +13,7 @@ impl Workbench {
     /// management/source/record view must not reserve the compact left pane.
     pub(super) fn reader_in_center(&self)->bool{
         if self.editable_text.active(){return true;}
-        (self.comparison_open()||self.reader.is_some()||self.publication.is_some()||self.media.is_some())
+        (self.comparison_open()||self.reader.is_some()||self.publication.is_some()||self.media.is_some()||self.job.as_ref().is_some_and(|j|j.reader_open))
             &&self.library_results.is_none()&&!self.trash.open
             &&self.item.as_ref().is_none_or(|m|!m.deleted)&&!self.records.active()
             &&self.note_source_view.is_none()&&self.note_backlink_view.is_none()

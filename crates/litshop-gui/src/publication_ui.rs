@@ -973,9 +973,10 @@ impl Workbench {
         } else {
             (offset, fragment)
         };
-        self.start_job(
+        self.start_reader_open_job(
             crate::i18n::text("reader-label.publication.parse-job"),
             true,
+            (unit_id.clone(),id.clone(),None),
             move |lib, control| {
                 control.check()?;let item = lib.load(&unit_id)?;
                 let attachment = item

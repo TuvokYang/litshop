@@ -1516,7 +1516,7 @@ impl Workbench {
         self.trash.close();self.close_active_view();self.close_note_backlinks();
         self.services.open=false;self.organization.management=false;self.note_source_view=None;
         self.desktop.details=false;self.selected=None;self.item=None;
-        self.stable_org.active_collection=None;self.stable_org.active_saved=None;self.search_hits=None;
+        self.stable_org.active_collection=None;self.stable_org.active_unclassified=false;self.stable_org.active_saved=None;self.search_hits=None;
         self.search_generation=self.search_generation.wrapping_add(1);self.search_pending=false;
         self.tag_facets.clear();self.typed_query_baseline=None;
         let binding=Arc::new(());let owner=ResultOwner::Embedded{parent:cx.weak_entity(),binding:binding.clone(),library:library.clone()};

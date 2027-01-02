@@ -722,6 +722,26 @@ impl Library {
         );
         Ok(path)
     }
+    /// Bind a PDF reader operation to the exact current edition, including
+    /// a reviewed display delta. This is not a content-digest receipt: the
+    /// native PDF operation must do complete SHA verification before AND
+    /// after rendering, and the caller must recheck this binding afterwards.
+    pub fn check_pdf_reader_binding(&self,id:&str,attachment_id:&str,version:u64,delta_id:Option<&str>,sha:&str,bytes:u64)->Result<PathBuf>{
+        let m=self.load(id)?;
+        ensure!(!m.deleted,"PDF reader unit deleted");
+        let a=m.attachments.iter().find(|a|a.id==attachment_id&&a.version==version).context("PDF attachment changed")?;
+        let relative=if let Some(delta)=delta_id{
+            let d=m.deltas.iter().find(|d|d.id==delta&&d.attachment_id==attachment_id&&d.attachment_version==version&&d.sha256==sha&&d.size==bytes).context("PDF display edition changed")?;
+            d.relative_path.as_str()
+        }else{
+            ensure!(a.sha256==sha&&a.size==bytes,"PDF original edition changed");
+            a.relative_path.as_str()
+        };
+        let path=checked_file(&self.unit_path(id)?,relative)?;
+        ensure!(fs::metadata(&path)?.len()==bytes,"PDF source length changed");
+        Ok(path)
+    }
+
     /// Exact manifest/version/path check for an already verified reader. This
     /// is NOT a content-digest receipt. The streaming reader verifies the
     /// pinned source on initial open and the requested group SHA on navigation.
