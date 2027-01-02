@@ -7,6 +7,7 @@ import {ArtifactRaster} from './artifact-raster.js';
 @Component({
  selector:'lit-artifact-panel',standalone:true,imports:[Icon,IconButton,ArtifactRaster],providers:[ArtifactPanelStore],
  changeDetection:ChangeDetectionStrategy.OnPush,templateUrl:'./artifact-panel.html',
+ styles:'.artifact-view-toggle{display:grid;place-items:center;width:24px;height:24px;padding:0;flex:none}.artifact-view-toggle svg{width:16px;height:16px;display:block}.artifact-static-status{display:block;font-size:11px;color:var(--muted);margin-bottom:6px}',
  host:{'class':'artifact-tab-panel','role':'complementary','[hidden]':'!available()','[class.collapsed]':'collapsed()','[attr.aria-label]':'store.copy().panel'},
 })
 export class ArtifactPanel{
@@ -26,7 +27,7 @@ export class ArtifactPanel{
  clear():void{this.store.clear();}
  protected select(tab:ArtifactTabView):void{this.store.synchronize(this.snapshot());this.store.select(tab);}
  protected toggle():void{this.store.synchronize(this.snapshot());this.store.toggle();}
- protected switch(mode:'source'|'render'):void{this.store.synchronize(this.snapshot());this.store.switch(mode);}
+ protected toggleMode(tab:ArtifactTabView):void{this.store.synchronize(this.snapshot());this.store.toggleMode(tab);}
  protected close(tab:ArtifactTabView):void{
   this.store.synchronize(this.snapshot());
   const active=this.root.ownerDocument.activeElement;

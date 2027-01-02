@@ -10,8 +10,8 @@ type Preview={kind:'svgRaster';width:number;height:number;rgba:Uint8ClampedArray
 interface DocumentState{doc:VerifiedArtifactDocument;allowSource:boolean;allowRender:boolean;preview?:Preview}
 export interface ArtifactTabView {id:string;name:string;relativePath:string;active:boolean;allowSource:boolean;allowRender:boolean;preview?:Preview;sourceText?:string;unavailable:boolean}
 const labels={
- 'zh-CN':{panel:'预览',fold:'折叠预览',unfold:'展开预览',close:'关闭 ',source:'源码',render:'渲染',file:'源文件',static:'静态预览',svg:'SVG 预览',unavailable:'预览不可用'},
- 'en-US':{panel:'Preview',fold:'Collapse preview',unfold:'Expand preview',close:'Close ',source:'Source',render:'Render',file:'Source file',static:'Static preview',svg:'SVG preview',unavailable:'Preview unavailable'},
+ 'zh-CN':{panel:'预览',fold:'折叠预览',unfold:'展开预览',close:'关闭 ',source:'源码',render:'渲染',file:'源文件',static:'静态预览',staticHtml:'静态 · 未运行 JS/CSS',emptyStaticHtml:'无静态文档内容。',svg:'SVG 预览',unavailable:'预览不可用'},
+ 'en-US':{panel:'Preview',fold:'Collapse preview',unfold:'Expand preview',close:'Close ',source:'Source',render:'Render',file:'Source file',static:'Static preview',staticHtml:'Static · JS/CSS not run',emptyStaticHtml:'No static document content.',svg:'SVG preview',unavailable:'Preview unavailable'},
 } as const;
 function hasAction(snapshot:ResearchSnapshot,artifact:ArtifactRef,action:ArtifactAction):boolean{
  return !!matchArtifactIntent(snapshot,{version:1,type:'research.intent',projectId:snapshot.projectId,taskId:snapshot.taskId,expectedRevision:snapshot.revision,requestId:'artifact-panel-retain',command:{kind:'open_artifact',artifact,mode:action}});
@@ -66,6 +66,7 @@ export class ArtifactPanelStore implements OnDestroy{
   return current.unavailable?'unavailable':undefined;
  });
  readonly toggleAvailable=computed(()=>!!this.current()?.allowSource&&!!this.current()?.allowRender);
+ readonly toggleLabel=computed(()=>this.showing()==='source'?this.copy().render:this.copy().source);
  readonly foldIcon=computed(()=>this.folded()?'icons/chevron-right.svg':'icons/chevron-down.svg');
  readonly foldLabel=computed(()=>this.folded()?this.copy().unfold:this.copy().fold);
  setLocale(locale:'zh-CN'|'en-US'):void{this.language.set(locale);}
@@ -108,7 +109,7 @@ export class ArtifactPanelStore implements OnDestroy{
   if(!rest.length)this.folded.set(false);
   const selected=this.selected();if(restoreFocus&&selected)this.focus.set({id:selected,sequence:++this.focusSequence});
  }
- switch(mode:Mode):void{if(this.toggleAvailable())this.mode.set(mode);}
+ toggleMode(tab:ArtifactTabView):void{if(this.current()===tab&&this.toggleAvailable())this.mode.set(this.showing()==='source'?'render':'source');}
  toggle():void{if(this.available())this.folded.update(value=>!value);}
  clear():void{this.epoch++;this.documents.set([]);this.selected.set(undefined);this.folded.set(false);this.focus.set(undefined);}
  ngOnDestroy():void{this.retired=true;this.clear();}

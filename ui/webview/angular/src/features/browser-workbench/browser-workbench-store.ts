@@ -18,6 +18,7 @@ import { appendStandaloneHistory, type StandaloneHistory } from '../../../../src
 import { matchHandoffNavigation, matchHandoffDetail, type HandoffHistory, type HandoffQuery, type HandoffNavigation, type HandoffDetailQuery } from '../../../../src/handoff-presentation.js';
 import type { NotificationCategory, NotificationSource } from '../../../../src/browser-notifications.js';
 import {NativeReaderStore} from '../native-reader';
+import type {SidebarReferenceActivation} from './sidebar/sidebar-store';
 import type {LibraryReferenceActivation} from '../library/library-store';
 
 type ProjectIndexPage=ProjectPage&{readonly nextToken?:string};
@@ -117,19 +118,38 @@ export class BrowserWorkbenchStore {
   // The backend may support an independently approved chat creation route,
   // but this workbench intentionally exposes only read capabilities.
   const readonlyCaps=actual?{...actual,independentChatCreate:undefined}:undefined;
-  const result=this.libraryResult();
+  const result=this.libraryResult(),tree=this.library.collectionTree(),collection=this.library.selectedCollection();
+  const message=this.libraryProjection(),snapshot=message?.type==='library.snapshot'?message.snapshot:undefined;
+  const native=this.mode()==='library'&&actual?.libraryTree===true;
+  const libraryPage=native&&snapshot?.mode==='list_detail'?{
+   scopeKey:JSON.stringify([tree?.treeOwner??'',tree?.organizationRevision??'',collection?.collection??(result.root?'results':'all')]),
+   snapshot,...(this.libraryPrevious()===snapshot.viewRevision?{previousRevision:snapshot.viewRevision}:{})}:undefined;
+  const child=native?this.nativeReader?.view():undefined;
+  const readerChildren=libraryPage&&child&&snapshot?.selectedItemId===child.itemId&&snapshot?.detail?.summary.revision===child.itemRevision?child:undefined;
   return {epoch:this.libraryEpoch()+this.researchEpoch()+this.projectIndexEpoch(),mode:this.mode(),locale:this.locale(),
    capabilities:readonlyCaps,projectPage:this.projects()??undefined,project:this.project()??undefined,
    projectPaging:this.nativeProjectPager()?{depth:this.projectDepth(),nextToken:this.projectDepth()<128?this.projects()?.nextToken:undefined}:undefined,
    projectSnapshot:this.projectSnapshot()??undefined,coordinator:this.coordinator()??undefined,
    selectedTask:this.taskSnapshot()?.taskId,coordinatorSelected:this.researchView()==='coordinator',
    chatPage:this.chats()??undefined,selectedChat:this.chatHistory()?.summary,resultRoot:result.root,
-   resultUnverified:result.unverified,collectionTree:this.library.collectionTree()??undefined,selectedCollection:this.library.selectedCollection()??undefined,busy:this.busy()};
+   resultUnverified:result.unverified,collectionTree:tree??undefined,selectedCollection:collection??undefined,libraryPage,readerChildren,nativeReferenceAvailable:this.canOpenReference(),busy:this.busy()};
  });
  sidebarIntent(intent:SidebarIntent):boolean{
   const shown=this.sidebarProjection();
   if(intent.epoch!==shown.epoch||shown.busy)return false;
   switch(intent.kind){
+   case 'inspect-reference':{
+    const selection=this.sidebarReferenceIntent(intent,shown);
+    return !!selection&&this.libraryIntent(selection,this.libraryEpoch());
+   }
+   case 'open-reference':case 'open-reference-child':return false; // only the dedicated local trusted activation below
+   case 'more-references':case 'previous-references':{
+    const page=shown.libraryPage;
+    if(this.mode()!=='library'||!page||page.scopeKey!==intent.scopeKey||page.snapshot.viewRevision!==intent.viewRevision)return false;
+    if(intent.kind==='previous-references')return this.previousLibrary(intent.viewRevision,this.libraryEpoch());
+    if(!page.snapshot.hasMore)return false;
+    return this.libraryIntent({version:1,type:'library.intent',requestId:'sidebar-page',expectedViewRevision:page.snapshot.viewRevision,command:{kind:'load_more'}},this.libraryEpoch());
+   }
    case 'library-all':if(this.mode()!=='library')return false;this.openAllLiterature();return true;
    case 'select-collection':if(this.mode()!=='library'||!shown.capabilities?.libraryTree)return false;return this.library.openCollection(intent.selection);
    case 'more-collections':{
@@ -301,6 +321,31 @@ export class BrowserWorkbenchStore {
    }
    this.rememberSelection();
   });
+ }
+ /** The tree only projects the exact current issued library page. An old
+  * collection, revision or detached child button may not select anything. */
+ private sidebarReferenceIntent(intent: Extract<SidebarIntent,{kind:'inspect-reference'|'open-reference'|'open-reference-child'}>,shown:SidebarProjection):LibraryIntent|undefined{
+  const page=shown.libraryPage;
+  if(this.mode()!=='library'||!page||shown.epoch!==intent.epoch||page.scopeKey!==intent.scopeKey||
+    page.snapshot.viewRevision!==intent.viewRevision||!page.snapshot.canSelect||
+    !page.snapshot.items.some(row=>row.id===intent.itemId&&row.revision===intent.itemRevision))return;
+  return {version:1,type:'library.intent',requestId:'sidebar-reference',expectedViewRevision:page.snapshot.viewRevision,
+   command:{kind:'select_item',itemId:intent.itemId,expectedRevision:intent.itemRevision}};
+ }
+ sidebarReference(activation:SidebarReferenceActivation):boolean{
+  const shown=this.sidebarProjection(),intent=activation.intent;
+  if(this.closed||!activation.event.isTrusted||shown.busy||this.settingsLease())return false;
+  const selection=this.sidebarReferenceIntent(intent,shown);if(!selection)return false;
+  if(intent.kind==='open-reference'){
+    // If physical reader readiness is unavailable, ordinary metadata is
+    // still useful, but do not invent or replay any default-open.
+    return this.canOpenReference()?this.libraryReference({intent:selection,event:activation.event},this.libraryEpoch())
+      :this.libraryIntent(selection,this.libraryEpoch());
+  }
+  const children=shown.readerChildren;
+  if(!children||children.serial!==intent.readerSerial||children.itemId!==intent.itemId||
+    children.itemRevision!==intent.itemRevision||!children.choices.some(c=>c.handle===intent.handle))return false;
+  return this.nativeReader?.openDocument(intent.readerSerial,intent.handle,activation.event)??false;
  }
  libraryIntent(intent:LibraryIntent,shownEpoch:number):boolean{
   const message=this.libraryProjection();

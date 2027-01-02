@@ -4,7 +4,7 @@ import {
 } from '@angular/core';
 import { Icon, IconButton } from '../../../shared/icon/icon';
 import { SidebarRowComponent } from './sidebar-row.component';
-import { BrowserSidebarStore, type SidebarIntent, type SidebarProjection } from './sidebar-store';
+import { BrowserSidebarStore, type SidebarIntent, type SidebarProjection,type SidebarReferenceActivation } from './sidebar-store';
 
 @Component({
   selector: 'lit-workbench-sidebar',
@@ -19,6 +19,7 @@ export class WorkbenchSidebarComponent {
   readonly projection = input.required<SidebarProjection>();
   readonly sidebarId = input('browser-sidebar');
   readonly intent = output<SidebarIntent>();
+  readonly reference = output<SidebarReferenceActivation>();
   protected readonly store = inject(BrowserSidebarStore);
   private readonly tree = viewChild.required<ElementRef<HTMLElement>>('tree');
 
@@ -29,6 +30,8 @@ export class WorkbenchSidebarComponent {
     });
     afterNextRender(() => this.store.observe(this.tree().nativeElement));
   }
+
+  protected emitReference(activation:SidebarReferenceActivation|undefined):void{if(activation)this.reference.emit(activation);}
 
   protected emit(intent: SidebarIntent | undefined): void {
     if (intent) this.intent.emit(intent);

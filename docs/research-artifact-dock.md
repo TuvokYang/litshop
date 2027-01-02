@@ -89,3 +89,70 @@ Primary platform references:
 - [WebView2 Win32 API](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/webview2-idl)
 
 - [WebView2 request-source filter scope](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2_22)
+
+## Dedicated interactive owner: admission contract (not enabled)
+
+The existing workspace/native Angular entries retain frame-src 'none',
+their current script policy and their current private route tables. The
+VS Code owner also retains its frame-src 'none' policy. No untrusted
+artifact can be inserted via innerHTML, srcdoc, an executable blob,
+a browser fallback, or a new generic IPC request.
+
+The crate-private InteractiveArtifactCandidate is a dormant byte-admission
+proof. It accepts only an already-issued exact HTML Preview receipt, on its
+original owner/project/task/view revision, with a still-live reviewed READ
+lease. It reads the existing durable transaction and full SHA-256 again;
+the stored candidate is bounded exact UTF-8 bytes. A new candidate retires
+the prior owner witness. Replacement of the committed bytes, ticket expiry,
+view/owner replacement, explicit close/revoke and lease revocation invalidate
+revalidation. Standalone JS stays source-only. This type cannot serialize,
+release bytes, start a process, or assert runtime sandbox isolation. The
+ordinary static artifact DTO and UI do not advertise it.
+
+A subsequent **separate native artifact renderer** must be reviewed and
+implemented before a genuine interactive switch is enabled:
+
+1. Only an actual user click requesting interactive execution can enter the
+   separate native owner. The physical owner rechecks the exact current view,
+   lease and committed artifact receipt and revalidates the candidate immediately
+   before admission. A newly selected source, tab, scope or owner retires the
+   exact old candidate; no implicit execution when an HTML file opens.
+2. Create a separate ephemeral browser profile/process tree, not the workspace
+   WebView, using independently verified OS-level containment. No user
+   profile/cookies, workspace mount, file access, persistence, outbound
+   networking or external URL handler. Destroy this profile and process tree
+   on close, scope retirement, expiry, failure or explicit Source switch.
+3. An immutable one-shot in-memory resource gate admits only the actual
+   isolated shell and exact artifact bytes. One candidate maps to one child
+   frame with a unique opaque origin (sandbox="allow-scripts", no
+   allow-same-origin, forms, popups, or top-navigation permission). The
+   isolated shell is not the app or a child of the workspace document; it
+   has no application message handlers, opener, web messages, host objects,
+   parent IPC, or other callback surface. No browser-supplied path, query or
+   artifact handle can request another document. Preserve the exact artifact
+   bytes; enforce policy in the driver's isolated response metadata, never by
+   inserting strings into untrusted markup.
+4. The isolated renderer's policy permits self-contained inline HTML/JS and
+   CSS only within that opaque frame. Deny all remote/local subresources,
+   network connections, service workers/web workers, WebSocket, WebRTC,
+   forms, downloads, arbitrary navigation, new windows, permissions, device
+   access, external protocol handlers, host objects, developer-tool bridging
+   and clipboard access. The outer native chrome owns Source/close only.
+   Resource/nav/permission callbacks are deny-by-default and independent
+   process network containment remains mandatory; neither CSP nor a browser
+   request filter is on its own an egress proof.
+5. Admit the real renderer only after platform acceptance: actual harmless
+   interactive inline JS changes its own display; exact input SHA remains
+   unchanged; actual opaque-origin and parent-access denial; all attempted
+   navigation/network/file/host-message/cross-window/worker/permission paths
+   denied; no persistent profile and no surviving process tree after explicit
+   close or owner replacement. A failed or unsupported platform preserves
+   the existing static preview/source view. No fallback to a system browser,
+   unsandboxed interpreter, or altered global application CSP.
+
+The current native and VS Code interactive artifact owner delivery is not
+wired: the existing Angular artifact panel accepts verified static owner
+documents, but no actual private physical/VS Code producer publishes those
+documents to it yet. Keep the functioning native static artifact dock until
+the actual owner replacement. Do not present a mock interactive result as
+evidence of that integration.

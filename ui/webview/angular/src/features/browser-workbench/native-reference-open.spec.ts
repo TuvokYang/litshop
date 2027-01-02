@@ -5,9 +5,11 @@ import {BROWSER_READ_HOST,ReadOnlyLibraryPort} from '../../core/read-only-librar
 import {BrowserWorkbenchStore,BROWSER_SELECTION_STORAGE} from './browser-workbench-store';
 import {NativeReadHost} from '../native-workbench/native-read-host';
 import {NativeReaderStore,NATIVE_READER_OWNER_PORT,type NativeReaderOpen,type NativeReaderOwnerPort} from '../native-reader';
+import {WorkbenchSidebarComponent} from './sidebar/workbench-sidebar.component';
+import {BrowserSidebarStore} from './sidebar/sidebar-store';
 
 const id=(n:number)=>'321e1794-9eeb-4f19-b41a-'+String(n).padStart(12,'0');
-const article={id:id(1),title:'Paper',revision:'5'},category=id(2),categoryOwner=id(3),readerOwner=id(4),defaultHandle=id(5),note=id(6);
+const article={id:id(1),title:'Paper',revision:'5'},category=id(2),categoryOwner=id(3),readerOwner=id(4),defaultHandle=id(5),note=id(6),second={id:id(7),title:'Second paper',revision:'8'},secondDefault=id(8),secondPdf=id(9);
 function mount(){
  let listener:((raw:unknown)=>void)|undefined,rev=0,stale=false;
  const sent:NativeReaderOpen[]=[],requests:{route:string;body:unknown}[]=[];
@@ -16,20 +18,21 @@ function mount(){
   const route=String(input).replace('/api/preview/',''),body=typeof init?.body==='string'?JSON.parse(init.body):undefined;
   requests.push({route,body});
   if(route==='capabilities')return Response.json({version:1,readOnly:true,library:true,libraryPagination:true,libraryTree:true,researchProgress:false});
-  if(route==='library')return Response.json({items:[article],hasMore:false});
-  if(route==='library/tree')return Response.json({treeOwner:categoryOwner,organizationRevision:'7',total:1,unclassified:0,
+  if(route==='library')return Response.json({items:[article,second],hasMore:false});
+  if(route==='library/tree')return Response.json({treeOwner:categoryOwner,organizationRevision:'7',total:2,unclassified:0,
    collections:[{id:category,name:'Research papers'}],hasMore:false});
   if(route==='library/collection'){
    expect(body).toEqual({treeOwner:categoryOwner,organizationRevision:'7',collection:category});
-   return Response.json({items:[article],hasMore:false});
+   return Response.json({items:[article,second],hasMore:false});
   }
   if(route==='library/select'){
-   expect(body).toEqual({itemId:article.id,revision:article.revision});
+   const chosen=body.itemId===article.id?article:second,first=chosen===article;
+   expect(body).toEqual({itemId:chosen.id,revision:chosen.revision});
    if(stale)return Response.json({},{status:409});
-   return Response.json({version:1,type:'library.snapshot',snapshot:{mode:'detail',viewRevision:++rev,locale:'zh-CN',items:[],selectedItemId:article.id,
-    canSelect:false,canSearch:false,hasMore:false,canReviewMetadata:false,detail:{summary:article,creators:[],attachments:0,notes:1,annotations:0},
-    nativeReader:{owner:readerOwner,itemId:article.id,itemRevision:article.revision,viewRevision:rev,defaultHandle,
-     choices:[{handle:note,title:'An exact note',kind:'rich_note'}],truncated:false}}});
+   return Response.json({version:1,type:'library.snapshot',snapshot:{mode:'detail',viewRevision:++rev,locale:'zh-CN',items:[],selectedItemId:chosen.id,
+    canSelect:false,canSearch:false,hasMore:false,canReviewMetadata:false,detail:{summary:chosen,creators:[],attachments:first?0:1,notes:first?1:0,annotations:0},
+    nativeReader:{owner:readerOwner,itemId:chosen.id,itemRevision:chosen.revision,viewRevision:rev,defaultHandle:first?defaultHandle:secondDefault,
+     choices:first?[{handle:note,title:'An exact note',kind:'rich_note'}]:[{handle:secondPdf,title:'Second.pdf',kind:'pdf'}],truncated:false}}});
   }
   throw Error('Unexpected route '+route);
  };
@@ -64,6 +67,55 @@ describe('Native reference activation through actual Angular owner and adapter',
   expect(f.workbench.libraryReference({intent:shown(f.workbench).intent,event:trust},shown(f.workbench).epoch)).toBe(false);
   f.result(1);await vi.waitFor(()=>expect(f.workbench.busy()).toBe(false));
   expect(f.workbench.libraryReference({intent:current.intent,event:trust},current.epoch)).toBe(false);
+ });
+ it('left tree disclosure selects exact metadata only; children keep current alias, collapse is local and child opens directly',async()=>{
+  const f=mount();await f.workbench.start();expect(f.sent).toHaveLength(0);
+  const fix=TestBed.createComponent(WorkbenchSidebarComponent);
+  fix.componentInstance.intent.subscribe(intent=>f.workbench.sidebarIntent(intent));
+  fix.componentInstance.reference.subscribe(activation=>f.workbench.sidebarReference(activation));
+  const present=async()=>{fix.componentRef.setInput('projection',f.workbench.sidebarProjection());await fix.whenStable();};
+  await present();const root=fix.nativeElement as HTMLElement,sidebar=fix.debugElement.injector.get(BrowserSidebarStore);
+  const first=root.querySelector<HTMLButtonElement>('button[aria-label="展开 Paper"]')!;
+  const selectionCalls=()=>f.requests.filter(r=>r.route==='library/select').length;
+  expect(root.querySelectorAll('.browser-reference-row')).toHaveLength(2);
+  expect(root.querySelector('.browser-reference-child')).toBeNull();
+  first.click();await fix.whenStable();
+  expect(root.querySelector('.browser-reference-child')?.textContent).toContain('An exact note');
+  expect(selectionCalls()).toBe(1);expect(f.sent).toHaveLength(0);
+  const noteRow=sidebar.view()!.library.find(r=>r.kind==='reference-child')!;
+  const staleActivation=sidebar.referenceActivation(noteRow,trust)!;
+  expect(staleActivation.intent.kind).toBe('open-reference-child');
+  // Collapse does not select, open or clear an unrelated user draft.
+  root.querySelector<HTMLButtonElement>('button[aria-label="折叠 Paper"]')!.click();await fix.whenStable();
+  expect(root.querySelector('.browser-reference-child')).toBeNull();expect(selectionCalls()).toBe(1);
+  expect(sidebar.referenceActivation(noteRow,trust)).toBeUndefined();
+  root.querySelector<HTMLButtonElement>('button[aria-label="展开 Second paper"]')!.click();
+  await vi.waitFor(()=>expect(f.workbench.libraryStatus()).toBe('ready'));await present();
+  expect(selectionCalls()).toBe(2);expect(f.sent).toHaveLength(0);
+  expect(root.querySelector('.browser-reference-child')?.textContent).toContain('Second.pdf');
+  expect(root.textContent).not.toContain('An exact note');
+  expect(f.workbench.sidebarReference(staleActivation)).toBe(false);
+  // A synthetic DOM click must not open a native document. The explicit
+  // fixture of a genuinely trusted activation opens only its current child.
+  root.querySelector<HTMLButtonElement>('button[aria-label="Second.pdf"]')!.click();
+  expect(f.sent).toHaveLength(0);
+  const child=sidebar.view()!.library.find(r=>r.kind==='reference-child')!;
+  const activation=sidebar.referenceActivation(child,trust)!;
+  expect(f.workbench.sidebarReference(activation)).toBe(true);
+  expect(f.sent.map(x=>x.target)).toEqual([secondPdf]);
+  expect(selectionCalls()).toBe(2);expect(f.workbench.sidebarReference(activation)).toBe(false);
+ });
+ it('left tree genuine reference body activation routes default without needing disclosure',async()=>{
+  const f=mount();await f.workbench.start();
+  const fix=TestBed.createComponent(WorkbenchSidebarComponent);
+  fix.componentRef.setInput('projection',f.workbench.sidebarProjection());await fix.whenStable();
+  const sidebar=fix.debugElement.injector.get(BrowserSidebarStore);
+  const row=sidebar.view()!.library.find(r=>r.kind==='reference'&&r.title===article.title)!;
+  expect(sidebar.referenceActivation(row,new Event('click'))).toBeUndefined();
+  const activation=sidebar.referenceActivation(row,trust)!;
+  expect(f.workbench.sidebarReference(activation)).toBe(true);
+  await vi.waitFor(()=>expect(f.sent).toHaveLength(1));
+  expect(f.sent[0]?.target).toBe(defaultHandle);
  });
  it('organization stale selection fails before default or note alias and does not retry',async()=>{
   const f=mount();await f.workbench.start();const current=shown(f.workbench);f.stale();

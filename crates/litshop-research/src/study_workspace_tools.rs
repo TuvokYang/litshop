@@ -1104,14 +1104,50 @@ mod tests {
             // raw img tags or already rejected untrusted URLs.
             let html=r#"<h1>Actual result</h1><p><a href="https://private.invalid">label</a></p><script>SECRET_SCRIPT</script><img src="file:///private/SECRET_IMAGE"><img src="assets/local.svg" alt="Inert diagram">"#;
             let html_receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("report.html","missing","utf8",html))?).unwrap();
-            let html_artifact=host.publish(html_receipt)?;let html_doc=host.read(&request(html_artifact,ArtifactAction::Preview))?;assert_eq!(html_doc.source_text,html);
+            let html_artifact=host.publish(html_receipt.clone())?;
+            let html_request=request(html_artifact.clone(),ArtifactAction::Preview);
+            let html_doc=host.read(&html_request)?;assert_eq!(html_doc.source_text,html);
+            assert!(serde_json::to_value(&html_doc)?.get("interactive").is_none());
+            // A byte-exact candidate is a dormant owner-only proof, never
+            // runtime enablement. It rechecks actual durable workspace bytes.
+            let first_candidate=host.prepare_interactive_candidate(&html_request)?;
+            host.revalidate_interactive_candidate(&first_candidate)?;
+            assert!(host.prepare_interactive_candidate(&request(html_artifact.clone(),ArtifactAction::Open)).is_err());
+            let mut wrong=html_request.clone();wrong.artifact.document_handle=Uuid::new_v4().simple().to_string();
+            assert!(host.prepare_interactive_candidate(&wrong).is_err());
+            wrong=html_request.clone();wrong.view_revision+=1;assert!(host.prepare_interactive_candidate(&wrong).is_err());
+            let second_candidate=host.prepare_interactive_candidate(&html_request)?;
+            assert!(host.revalidate_interactive_candidate(&first_candidate).is_err());
+            host.revalidate_interactive_candidate(&second_candidate)?;
+            let other=OwnerArtifactPreview::new(lease.clone(),scope.clone())?;
+            assert!(other.revalidate_interactive_candidate(&second_candidate).is_err());
+            let js_receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("script.js","missing","utf8","throw Error('source only')"))?).unwrap();
+            let js_artifact=host.publish(js_receipt)?;
+            assert!(host.prepare_interactive_candidate(&request(js_artifact.clone(),ArtifactAction::Preview)).is_err());
+            assert!(host.prepare_interactive_candidate(&request(js_artifact,ArtifactAction::Open)).is_err());
+            let changed_html=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("report.html",&html_receipt.sha256,"utf8","<h1>Replaced document</h1>"))?).unwrap();
+            assert!(host.revalidate_interactive_candidate(&second_candidate).is_err());
+            let changed_ref=host.publish(changed_html.clone())?;
+            let changed_request=request(changed_ref,ArtifactAction::Preview);
+            let closed_candidate=host.prepare_interactive_candidate(&changed_request)?;
+            host.revalidate_interactive_candidate(&closed_candidate)?;
+            host.retire_interactive_candidate();
+            assert!(host.revalidate_interactive_candidate(&closed_candidate).is_err());
+            assert_eq!(host.read(&changed_request)?.source_text,"<h1>Replaced document</h1>");
+            let final_candidate=host.prepare_interactive_candidate(&changed_request)?;
+            host.revalidate_interactive_candidate(&final_candidate)?;
+            let mut revoked_owner=OwnerArtifactPreview::new(lease.clone(),scope.clone())?;
+            let revoked_ref=revoked_owner.publish(changed_html)?;
+            let revoked_candidate=revoked_owner.prepare_interactive_candidate(&request(revoked_ref,ArtifactAction::Preview))?;
+            revoked_owner.revalidate_interactive_candidate(&revoked_candidate)?;
+            revoked_owner.revoke();assert!(revoked_owner.revalidate_interactive_candidate(&revoked_candidate).is_err());
             match html_doc.rendered.unwrap(){StaticArtifactProjection::HtmlDocument{blocks,omitted_resources}=>{assert_eq!(omitted_resources,1);assert!(blocks.iter().any(|b|matches!(b,HtmlBlock::Text{text,..} if text=="Actual result")));let projection=serde_json::to_string(&blocks)?;assert!(!projection.contains("private.invalid")&&!projection.contains("SECRET_SCRIPT")&&!projection.contains("SECRET_IMAGE")&&!projection.contains("assets/local.svg"));},_=>panic!("expected inert HTML document")}
             let unsafe_svg=r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="file:///private/secret"/></svg>"#;
             let unsafe_receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("unsafe.svg","missing","utf8",unsafe_svg))?).unwrap();
             let unsafe_artifact=host.publish(unsafe_receipt)?;let fallback=host.read(&request(unsafe_artifact,ArtifactAction::Preview))?;assert!(fallback.rendered.is_none());assert_eq!(fallback.preview_unavailable,Some(true));assert_eq!(fallback.source_text,unsafe_svg);
             receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("plot.svg",&receipt.sha256,"utf8","new exact source"))?).unwrap();
             assert!(host.read(&request(artifact,ArtifactAction::Open)).is_err());let current=host.publish(receipt)?;assert_eq!(host.read(&request(current.clone(),ArtifactAction::Open))?.source_text,"new exact source");
-            let mut other=OwnerArtifactPreview::new(lease.clone(),scope.clone())?;assert!(other.read(&request(current.clone(),ArtifactAction::Open)).is_err());other.revoke();lease.revoke()?;assert!(host.read(&request(current,ArtifactAction::Open)).is_err());
+            let mut other=OwnerArtifactPreview::new(lease.clone(),scope.clone())?;assert!(other.read(&request(current.clone(),ArtifactAction::Open)).is_err());other.revoke();lease.revoke()?;assert!(host.read(&request(current,ArtifactAction::Open)).is_err());assert!(host.revalidate_interactive_candidate(&final_candidate).is_err());
             Ok(())
         }
         #[test]

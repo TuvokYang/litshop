@@ -56,11 +56,23 @@ describe('owner-verified artifact tabs',()=>{
    {kind:'tableRow',cells:[{header:false,text:'误差'},{header:false,text:'0.1'}]},{kind:'divider'}]};
   expect(await t.accept(raw(s,a,source,{rendered}))).toBe(true);
   expect(t.root.querySelector('h2')?.textContent).toBe('真实结果');
+  expect(t.root.querySelector('.artifact-static-status')?.textContent).toBe('静态 · 未运行 JS/CSS');
   expect(t.root.querySelectorAll('.artifact-static-table')).toHaveLength(1);
   expect(t.root.querySelectorAll('tr')).toHaveLength(2);
   expect(t.root.querySelector('p')?.textContent).toContain('<img');
-  expect(t.root.querySelector('.artifact-static-preview img,script')).toBeNull();
-  t.button('源码').click();await t.fixture.whenStable();expect(t.root.querySelector('pre')?.textContent).toBe(source);
+  expect(t.root.querySelector('.artifact-static-preview img,script,iframe')).toBeNull();
+  const toggle=t.root.querySelector<HTMLButtonElement>('.artifact-view-toggle')!;
+  expect(t.root.querySelectorAll('.artifact-view-modes button')).toHaveLength(1);
+  expect(toggle.getAttribute('aria-label')).toBe('源码');
+  expect(toggle.querySelector('path')?.getAttribute('d')).toBe('m9 6-6 6 6 6m6-12 6 6-6 6');
+  toggle.click();await t.fixture.whenStable();expect(t.root.querySelector('pre')?.textContent).toBe(source);
+  expect(toggle.getAttribute('aria-label')).toBe('渲染');expect(toggle.querySelector('circle')).not.toBeNull();
+  toggle.click();await t.fixture.whenStable();expect(t.root.querySelector('h2')).not.toBeNull();
+  // Even hash-valid bytes cannot create an interactive capability in this
+  // static owner. A future independent verified renderer owns that proof.
+  expect(await t.accept(raw(s,a,source,{rendered,interactive:true}))).toBe(false);
+  expect(t.root.querySelector('iframe,script')).toBeNull();
+  toggle.click();await t.fixture.whenStable();expect(t.root.querySelector('pre')?.textContent).toBe(source);
   t.fixture.componentRef.setInput('snapshot',{...s,artifactCapabilities:{html:['preview']}});
   await t.fixture.whenStable();
   expect(t.root.querySelector('.artifact-tab-source')).toBeNull();

@@ -1,18 +1,20 @@
-# Angular 文献阅读迁移边界（统一树实际源码核查）
+# Angular 文献阅读迁移边界
 
-| 行为 | 当前真实状态 | 尚需工作 |
+以真实文献库、作用域明确的宿主及已有阅读器为准，不使用前端假数据弥补权限或功能缺口。
+
+| 行为 | 当前实现及验证 | 剩余工作 |
 |--|--|--|
-| 所有文献不丢未分类 | `NativeWebviewRead::ListLibrary` → `ReadScope::ListLibrary` → `list_page_indexed_only`：没有集合过滤。Angular 只呈现当前页，而不是全量库。 | 未分类真实数量尚未在 RPC 投影中提供；不能用当前页计数代替全库。 |
-| 列表/选择 | Angular `LibraryStore` 使用真实 `LibrarySnapshot`，选择凭据为已发放行 ID+revision；服务层实际选择请求取元数据。 | 修正候选避免点击竞争，加载期间不切换旧展示、不反复读取；上一页仅在真实 native pagination 可用时通过新 token 重读。 |
-| 集合树/分类点击 | GPUI `library_reference_tree.rs` 具有 occurrence scope、分类节点列表、展开文献引用的附件/笔记。 | Angular sidebar 当前只有我的文献/成果两个根；私有 host routes `native_webview_library.rs` 不提供 organization/membership/children DTO。需新增有界、审查过的私有投影，不可由前端猜测父子关系。 |
-| 点击文献引用打开上次阅读视图 | GPUI `execute_reference_leaf` → `open_literature_last_view`：保存本机附件 ID/version/SHA 和游标，校验后恢复；未保存优先 PDF，按真实失败情况回退 HTML/MD/其他；同已打开文献不重开。 | 当前 Angular row 仅获取元数据；`NativePresentedReader` 只投影初始位置的 PDF/HTML/MD/EPUB 附件别名，不能宣称引用一键打开。应复用 GPUI 默认阅读函数，而不是 Angular 选第一个附件。 |
-| 点击具体附件 | Native private reader offers: PDF/publication/EPUB，显示精确附件行，真实 click 发送一次当前 owner+revision+target；native 重新核对不可变 source，实际 HWND 交接才执行 reader。 | `native_reader_host::attachment_kind` 严格 PDF MIME，而旧 GPUI `pdf_candidate` 支持兼容 MIME/扩展名，应统一且保留底层读取检查。当前受支持的附件打开不是每个节点 tree 子项，且尚无此处实际 native window load 证据。 |
-| 具体笔记 | GPUI `execute_reference_note` 验证 occurrence、note ID 与 SHA 后原生编辑；`NativeReaderHost` 有私有 note witness。 | 实际 `NativePresentedReader` receipt 目前只允许 `Target::Document` 并绑定 attachment count。不能伪造 note 从普通计数开。需扩展真实私有 projection/receipt/action 和 native draft/foreground guards。 |
-| 右栏阅读详情 | GPUI `reader_inspector_ui.rs` 已有 upper metadata/attachments，lower summary/history/notes，可折叠与调节。 | Angular 只有 metadata/verification/count 和投影的 native attachment choices；需要实际读取/编辑 capability 后才可迁移真正两层面板、历史与笔记，不能展示空白冒充。 |
-| 预览/物理 | 普通 HTTP preview 只有 read-only metadata/results（可能搜索/分页）；绝不具备读取本地 PDF 原文/native owner 权限。Native private custom protocol 通过 actual typed receipt 接物理 host。 | 验收必须区分 Angular TestBed/真实 HTTP read 回归与实际 native reader bitmap/text ready。 |
+| 所有文献和未分类 | 私有 native owner 原子读取准确总数、未分类数和有界的分类树，分类 membership 分页使用真实核心数据，不以当前页替代全库。普通 HTTP 预览只读，仍使用真实分页/检索。 | 大库交互需要继续检查启动、展开、翻页。 |
+| 分类节点 | 分类点击只切换列表，依据实际组织 revision 和已发放的分类凭据；旧组织和重放请求拒绝。 | 左树已显示当前分类的真实分页、引用及可展开的附件/笔记子节点；只保留当前确切投影，不缓存旧权限或猜测未发放数据。 |
+| 点击文献引用打开上次阅读视图 | 用户的真实选择先进行一次精确读取，返回本条文献的一次性默认阅读凭据；调用既有 GPUI 上次阅读恢复。启动、刷新、程序化重选及分类点击不会触发打开。原生确认只证明接收操作，不证明实际页面加载。 | 验证跨文献切换、重新打开及重启后的真实保存位置。 |
+| 点击具体附件/笔记 | 私有投影按实际附件或普通笔记提供独立的一次性别名；接收前比对真实所有者、文献 revision、源与物理窗口范围。未收到打开回执时有限等待、解除导航锁定并短暂提示；不自动重发，不复活旧选择。 | 左树三角仅展开（必要时读取确切元数据），子节点直接打开，不重新选择文献。继续真实打开验收。 |
+| 右栏阅读详情 | 原生阅读器保留实际已实现的上部元数据/附件和下部摘要/历史/笔记。Angular 宿主展示真实选择信息及当前附件、笔记，不伪造无法取得的内容。 | 需要实际宿主提供摘要、历史及笔记读写权限后，才完整迁移 Angular 两段式折叠面板。 |
+| 翻译、阅读助手 | 原生 PDF/正文选区均使用确切文献、窗口、选区和一次性操作凭据；已有原生翻译单次、不重复选择模型，文献助手保持独立持久会话。 | Angular 真实阅读者选区、助手回复通道仍未接管，不用 mock 或通用 IPC 代替。 |
+| 浏览器预览 | 普通只读 HTTP 经实际 daemon，文献及研究看板真实数据联调通过。当前不开放任意文件或本机私有原文。 | 真实可访问的视觉预览及原生宿主读写交互验收，不能用组件、RPC 或 AOT 结果冒充。 |
 
-## 建议接入顺序
-1. 新增仅 native owner 私有的 `organization` 投影（实时组织 revision、根/分类 ID,parent,完整准确 total/unclassified count，分页直接 membership），在真实 owner 管理下发放 occurrence token。沿用 core desktop indexed SQL；不全量加载数千篇。
-2. 分类节点与条目入场语义区分：分类只更新列表；引用用唯一 occurrence+item ID+revision；展开 disclosure 只异步读本条目的 children，独立 guard，不触发默认阅读；附件/笔记 click 直接走 exact alias。
-3. 为已明确点击的引用新增单独 owner-open 请求：选取时由 native receipt 拿到并锁定真实行与 root epoch，沿用现有 transport one-use physical admission、draft/job/foreground fence；调用 `open_literature_last_view`，不传文件路径或前端猜测位置，不自动重试。仅真正 native ready event 反映阅读成功；metadata fallback 对不支持/无附件文献明确。
-4. 独立回归：同一文献不同集合引用/无分类/单击/连续重复/选择切换旧请求迟到必须一致；PDF 有兼容 MIME、无 PDF 有 HTML/MD、正常或失效的保存页码/编码、notes 真附件、跨 view root 清空旧 token。Windows 实际原生 reader 可加载时再验物理显示，先不假冒。
+## 验证要求
+
+- 实际分类及无分类计数、多处引用、分页；同一文献单击、重复点击、选择切换后的旧回执与断开重连。
+- 真实 PDF、HTML/Markdown、普通笔记打开，以及按原有保存位置恢复；对旧文件版本及修改后源重新校验。
+- 双侧面板宽度与折叠，文献树整行 hover，三角不独立背景；正文保持已有确认布局。
+- 当前 Angular 全量 TestBed 及真实本地 RPC 联调通过，并不等于真实窗口/视觉验收。原有已使用的阅读组件继续工作，直至新宿主完整接管。

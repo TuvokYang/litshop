@@ -32,6 +32,15 @@ fn fit_dock_max(viewport:f32,embedded:bool,side:f32)->Option<f32>{
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 enum ViewMode{Source,Preview,Diff}
+/// One target-oriented toggle, matching the existing native publication
+/// reader's reviewed SVGs. Diff remains a separate view.
+fn artifact_source_toggle(mode:ViewMode,has_static_render:bool)->Option<(ViewMode,&'static str,&'static str)>{
+    match mode{
+        ViewMode::Source if has_static_render=>Some((ViewMode::Preview,"publication-preview",tr("Render","渲染"))),
+        ViewMode::Source=>None,
+        ViewMode::Preview|ViewMode::Diff=>Some((ViewMode::Source,"publication-code",tr("Source","源码"))),
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum FileKind{Svg,Html,Code,Text}
 impl FileKind {
@@ -375,8 +384,9 @@ impl AgentWindow{
         }
         if let Some(i)=dock.selected.filter(|i|artifact_live&&*i<dock.tabs.len()){
             let tab=&dock.tabs[i];let mode=tab.mode;
-            for (view,icon,label,available) in [(ViewMode::Source,"code-file",tr("Source","源码"),true),(ViewMode::Preview,"region",tr("Preview","预览"),tab.artifact.preview.is_some()||tab.artifact.html.is_some()||tab.artifact.blocker.is_some_and(|b|b!=PreviewBlocker::UnsupportedType)),(ViewMode::Diff,"diff",tr("Diff","差异"),tab.artifact.snapshot.previous_bytes().is_some())]{
-                if !available{continue;}
+            let toggle=artifact_source_toggle(mode,tab.artifact.preview.is_some()||tab.artifact.html.is_some());
+            let diff=tab.artifact.snapshot.previous_bytes().is_some().then_some((ViewMode::Diff,"diff",tr("Diff","差异")));
+            for (view,icon,label) in toggle.into_iter().chain(diff){
                 let id=c.id.clone();let mode_token=view_token.clone();let receipt=tab.artifact.snapshot.receipt().receipt_id.clone();
                 strip=strip.child(mini(("artifact-mode",view as usize),icon,label,mode==view).on_click(cx.listener(move|this,_,_,cx|{
                     if this.dock_view_current(&id,mode_token.as_ref()){if let Some(c)=this.conversations.get_mut(&id){if let Some(tab)=c.artifacts.tabs.get_mut(i).filter(|tab|tab.artifact.snapshot.receipt().receipt_id==receipt){tab.mode=view;cx.notify();}}}
@@ -428,6 +438,14 @@ impl AgentWindow{
                     }
                 }
                 ViewMode::Source=>{
+                    if let Some(blocker)=tab.artifact.blocker.filter(|b|*b!=PreviewBlocker::UnsupportedType){
+                        content=content.child(muted(match blocker{
+                            PreviewBlocker::InteractiveDriverUnavailable=>tr("Isolated interactive renderer unavailable.","隔离交互渲染器不可用。"),
+                            PreviewBlocker::RestrictedHtml=>tr("HTML is outside the bounded static subset.","HTML 超出静态预览范围。"),
+                            PreviewBlocker::RestrictedSvg=>tr("SVG preview is outside the safe subset.","SVG 超出安全预览范围。"),
+                            PreviewBlocker::UnsupportedType=>unreachable!(),
+                        }));
+                    }
                     if let Some(lines)=tab.artifact.source.as_ref(){
                         let lines=lines.clone();
                         let row_width=artifact_row_width(width);
@@ -630,6 +648,12 @@ mod tests{
         lease.revoke()?;
         assert!(!same_popout_lease(Some(&prior),Some(&lease)));
         Ok(())
+    }
+    #[test]fn artifact_source_render_uses_one_actual_toggle_and_keeps_diff_separate(){
+        assert_eq!(artifact_source_toggle(ViewMode::Source,true).map(|v|(v.0,v.1)),Some((ViewMode::Preview,"publication-preview")));
+        assert_eq!(artifact_source_toggle(ViewMode::Preview,true).map(|v|(v.0,v.1)),Some((ViewMode::Source,"publication-code")));
+        assert_eq!(artifact_source_toggle(ViewMode::Diff,false).map(|v|(v.0,v.1)),Some((ViewMode::Source,"publication-code")));
+        assert!(artifact_source_toggle(ViewMode::Source,false).is_none());
     }
     #[test]fn artifact_dock_empty_state_and_file_kind(){
         assert_eq!(FileKind::from_name("a.SVG"),FileKind::Svg);

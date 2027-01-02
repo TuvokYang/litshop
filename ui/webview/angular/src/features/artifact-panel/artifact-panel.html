@@ -16,8 +16,16 @@
     <span class="artifact-tab-relative" [title]="doc.relativePath">{{doc.relativePath}}</span>
     @if(store.toggleAvailable()){
      <div class="artifact-view-modes">
-      <button class="artifact-view-mode" type="button" [attr.aria-pressed]="store.showing()==='source'" (click)="switch('source')">{{store.copy().source}}</button>
-      <button class="artifact-view-mode" type="button" [attr.aria-pressed]="store.showing()==='render'" (click)="switch('render')">{{store.copy().render}}</button>
+      <button class="artifact-view-mode artifact-view-toggle" type="button" [attr.aria-label]="store.toggleLabel()" [title]="store.toggleLabel()" (click)="toggleMode(doc)">
+       <!-- Same reviewed publication-preview / publication-code SVG shapes
+            as the actual GPUI reader; never SVG received from an artifact. -->
+       <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        @if(store.showing()==='source'){
+         <path d="M4 10V5.5A2 2 0 0 1 6 3.5h14a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2h-5.5M13 3.5v17"/>
+         <circle cx="6.5" cy="14.5" r="4.5"/><path d="m9.7 17.7 4.1 4.1"/>
+        }@else{<path d="m9 6-6 6 6 6m6-12 6 6-6 6"/>}
+       </svg>
+      </button>
      </div>
     }
    </div>
@@ -29,6 +37,8 @@
        @if(preview.kind==='svgRaster'){
         <canvas [litArtifactRaster]="preview" role="img" [attr.aria-label]="store.copy().svg"></canvas>
        }@else{
+        <small class="artifact-static-status">{{store.copy().staticHtml}}</small>
+        @if(!preview.blocks.length){<p>{{store.copy().emptyStaticHtml}}</p>}
         @for(block of preview.blocks;track $index){
          @if(block.kind==='table'){
           <table class="artifact-static-table"><tbody>@for(row of block.rows;track $index){<tr>@for(cell of row.cells;track $index){@if(cell.header){<th>{{cell.text}}</th>}@else{<td>{{cell.text}}</td>}}</tr>}</tbody></table>

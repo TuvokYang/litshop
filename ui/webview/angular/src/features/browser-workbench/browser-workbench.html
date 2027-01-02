@@ -10,7 +10,7 @@
         (click)="workbench.switchMode(item.mode)"></button>
     }
   </div>
-  <lit-workbench-sidebar workbench-sidebar [projection]="presentation.sidebar()" (intent)="workbench.sidebarIntent($event)" />
+  <lit-workbench-sidebar workbench-sidebar [projection]="presentation.sidebar()" (intent)="workbench.sidebarIntent($event)" (reference)="workbench.sidebarReference($event)" />
   <div workbench-main class="browser-content angular-workbench-main" [class.angular-inspector-hidden]="!presentation.inspectorVisible()">
     @if(workbench.mode()==='library'){
       @for(scope of workbench.libraryScopes();track scope.epoch){

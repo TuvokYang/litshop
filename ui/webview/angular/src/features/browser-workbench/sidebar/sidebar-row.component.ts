@@ -25,6 +25,12 @@ export class SidebarRowComponent {
   readonly downIcon = input.required<string>();
   readonly rightIcon = input.required<string>();
   readonly activate = output<SidebarRow>();
+  readonly reference = output<{row:SidebarRow;event:Event}>();
+  protected activateRow(event:Event):void{
+    const row=this.row();
+    if(row.kind==='reference'||row.kind==='reference-child')this.reference.emit({row,event});
+    else this.activate.emit(row);
+  }
   readonly toggle = output<SidebarRow>();
   readonly rowKey = output<{ row: SidebarRow; event: KeyboardEvent }>();
 }

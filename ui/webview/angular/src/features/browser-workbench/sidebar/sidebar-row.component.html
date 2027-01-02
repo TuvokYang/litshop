@@ -20,7 +20,7 @@
     [attr.aria-current]="row().selected ? 'page' : 'false'"
     [attr.data-task-status]="row().status" [attr.title]="row().tooltip"
     [disabled]="row().disabled"
-    (click)="activate.emit(row())"
+    (click)="activateRow($event)"
     (keydown)="rowKey.emit({row: row(), event: $event})">
     <ng-container *ngTemplateOutlet="body"></ng-container>
   </button>

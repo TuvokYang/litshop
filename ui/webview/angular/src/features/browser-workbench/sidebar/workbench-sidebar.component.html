@@ -16,7 +16,7 @@
           @for (row of view.library; track row.key) {
             <div litSidebarTreeRow [row]="row" [downIcon]="view.downIcon" [rightIcon]="view.rightIcon"
               [disclosureLabel]="row.expanded ? view.t.collapse : view.t.expand"
-              (activate)="emit(store.activate($event))" (toggle)="emit(store.toggleRow($event))"
+              (activate)="emit(store.activate($event))" (reference)="emitReference(store.referenceActivation($event.row,$event.event))" (toggle)="emit(store.toggleRow($event))"
               (rowKey)="emit(store.rowKey($event.row, $event.event))"></div>
           }
           @if(view.moreCollections){<button type="button" class="browser-more-chats ghost" [disabled]="view.busy" (click)="emit(store.invoke(view.moreCollections))">{{view.t.moreCollections}}</button>}

@@ -46,7 +46,7 @@ export class NativeReaderStore {
   * manifest paths, actual attachment IDs or an inferred Open success. */
  readonly view=computed(()=>{
   const p=this.state();
-  return p?{serial:p.ticket.serial,choices:p.reader.choices,truncated:p.reader.truncated,defaultAvailable:p.reader.defaultHandle!==undefined}:null;
+  return p?{serial:p.ticket.serial,itemId:p.reader.itemId,itemRevision:p.reader.itemRevision,choices:p.reader.choices,truncated:p.reader.truncated,defaultAvailable:p.reader.defaultHandle!==undefined}:null;
  });
  constructor(){
   if(this.port){const close=this.port.subscribe(raw=>this.receive(raw));this.lifetime.onDestroy(close);}

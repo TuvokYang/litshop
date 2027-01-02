@@ -128,3 +128,5 @@
 }
 .browser-chat-row:not(.selected):hover,
 .browser-all-library:not(.selected):hover { background: var(--hover); }
+
+:host(.browser-reference-page.previous-page) .browser-tree-row .browser-glyph { transform: rotate(180deg); }

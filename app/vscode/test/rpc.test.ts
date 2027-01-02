@@ -545,7 +545,11 @@ function facadeBoard(messages:NativeResearchReadMessage[],selection:'project'|'t
  assert(!m.snapshot.canSend&&!m.snapshot.canStop&&!m.snapshot.canAttach&&!m.snapshot.messages.length&&!m.snapshot.queueModes.length);
  return m.snapshot;
 }
-function selectIntent(board:ResearchSnapshot,taskId:string,requestId=randomUUID()){
+// Match the actual Angular owner document's canonical monotonic request ID
+// grammar. A forged UUID is deliberately tested separately; do not relax
+// production replay checks to accommodate an outdated peer test helper.
+let facadeIntentSequence=0;
+function selectIntent(board:ResearchSnapshot,taskId:string,requestId='webview-'+(++facadeIntentSequence)){
  return {version:1 as const,type:'research.intent' as const,projectId:board.projectId,taskId:board.taskId,
   expectedRevision:board.revision,requestId,command:{kind:'select_task' as const,taskId}};
 }
@@ -628,6 +632,7 @@ test('native shared read facade selected task history is exact and stale board s
    const board=facadeBoard(messages),row=board.progress!.tasks!.find(t=>!!t.lastAttemptId);assert(row);
    const intent=selectIntent(board,row.id);
    assert(!facade.receive({...intent,projectId:randomUUID()}));
+   assert(!facade.receive({...intent,requestId:randomUUID()}));
    assert(facade.receive(intent));await facade.settled();
    const selected=facadeBoard(messages,'task');assert.equal(selected.taskId,row.id);assert.equal(selected.progress?.taskRevision,row.taskRevision);
    const history=await waitFacadeMessage(messages,m=>m.type==='research.task-history.snapshot');

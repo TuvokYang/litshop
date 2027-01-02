@@ -9,7 +9,7 @@ use anyhow::{ensure,Context,Result};
 use base64::{engine::general_purpose::STANDARD,Engine};
 use litshop_plugins::acp::WorkspaceArtifactReceipt;
 use serde::{Deserialize,Serialize};
-use std::{collections::BTreeMap,sync::Arc,time::{Duration,Instant}};
+use std::{collections::BTreeMap,sync::{Arc,Weak},time::{Duration,Instant}};
 use uuid::Uuid;
 
 const MAX_TICKETS:usize=256;
@@ -77,13 +77,21 @@ struct Ticket{reference:ArtifactRef,receipt:WorkspaceArtifactReceipt,expires:Ins
 /// Owned by the actual local application view. Clear/drop on view replacement
 /// or close. Tickets are random per instance, strictly bound to the current
 /// project/task/view revision and live READ lease, and never persisted/synced.
-pub struct OwnerArtifactPreview{lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,workspace_id:String,generation:u64,tickets:BTreeMap<String,Ticket>,revoked:bool}
+pub struct OwnerArtifactPreview{lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,workspace_id:String,generation:u64,tickets:BTreeMap<String,Ticket>,revoked:bool,interactive_epoch:Arc<()>}
+/// An immutable HTML candidate for a future independently attested native
+/// interactive renderer. Not a renderer capability, execution grant, URL,
+/// serializable DTO, or exposed byte accessor. It remains crate-private
+/// while no verified isolated runtime exists. The private owner witness is
+/// not claimed to be a physically isolated web origin.
+pub(crate) struct InteractiveArtifactCandidate{
+    owner_epoch:Weak<()>,request:ArtifactPreviewRequest,expires:Instant,source:Box<[u8]>,
+}
 impl OwnerArtifactPreview{
     pub fn new(lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope)->Result<Self>{
         ensure!(scope.valid(),"invalid artifact view scope");
         let (project,task,generation)=lease.artifact_preview_scope().context("artifact workspace read unavailable")?;
         ensure!(project==scope.project_id&&task==scope.task_id&&(1..=MAX_SAFE_INTEGER).contains(&generation),"artifact view scope differs from reviewed lease");
-        Ok(Self{lease,scope,workspace_id:Uuid::new_v4().simple().to_string(),generation,tickets:BTreeMap::new(),revoked:false})
+        Ok(Self{lease,scope,workspace_id:Uuid::new_v4().simple().to_string(),generation,tickets:BTreeMap::new(),revoked:false,interactive_epoch:Arc::new(())})
     }
     pub fn scope(&self)->&ArtifactPreviewScope{&self.scope}
     fn current(&self)->Result<()>{
@@ -108,13 +116,17 @@ impl OwnerArtifactPreview{
         let reference=ArtifactRef{project_id:receipt.project_id.clone(),receipt_id:receipt.receipt_id.clone(),file:ArtifactFileRef{workspace_id:self.workspace_id.clone(),generation:receipt.generation,relative_path:receipt.path.clone(),sha256:receipt.sha256.clone()},kind,document_handle:handle.clone(),actions};
         self.tickets.insert(handle,Ticket{reference:reference.clone(),receipt,expires:now+TICKET_LIFETIME});Ok(reference)
     }
-    /// Host-only adapter for exact issued UI intent. No fallback to a direct
-    /// filesystem read, no new grant, no lookup by user-supplied path/hash.
-    pub fn read(&self,request:&ArtifactPreviewRequest)->Result<ArtifactDocumentProjection>{
+    fn ticket_for_request(&self,request:&ArtifactPreviewRequest)->Result<&Ticket>{
         self.current()?;
         ensure!(request.project_id==self.scope.project_id&&request.task_id==self.scope.task_id&&request.view_revision==self.scope.view_revision,"stale artifact view");
         let ticket=self.tickets.get(&request.artifact.document_handle).context("artifact ticket unavailable")?;
         ensure!(ticket.expires>Instant::now()&&ticket.reference==request.artifact&&ticket.reference.actions.contains(&request.action),"artifact ticket mismatch or expired");
+        Ok(ticket)
+    }
+    /// Host-only adapter for exact issued UI intent. No fallback to a direct
+    /// filesystem read, no new grant, no lookup by user-supplied path/hash.
+    pub fn read(&self,request:&ArtifactPreviewRequest)->Result<ArtifactDocumentProjection>{
+        let ticket=self.ticket_for_request(request)?;
         let snapshot=self.lease.read_workspace_artifact(ticket.receipt.clone())?;
         let source_text=checked_text(&snapshot)?.to_owned();
         let mut document=ArtifactDocumentProjection{project_id:self.scope.project_id.clone(),task_id:self.scope.task_id.clone(),view_revision:self.scope.view_revision,artifact:ticket.reference.clone(),source_text,rendered:None,preview_unavailable:None};
@@ -125,7 +137,42 @@ impl OwnerArtifactPreview{
         ensure!(serde_json::to_vec(&document)?.len()<=MAX_DOCUMENT_JSON,"artifact response exceeds view budget");
         self.current()?;ensure!(ticket.expires>Instant::now(),"artifact ticket expired");Ok(document)
     }
-    pub fn revoke(&mut self){self.revoked=true;self.tickets.clear()}
+    /// Admission proof only. A future physical owner must call this after
+    /// its independently reviewed explicit native interactive switch. Do
+    /// not route the existing ordinary HTML Preview action here by default.
+    /// It cannot start a browser, add JS execution to the current renderer,
+    /// or release source bytes. Publish/read continue serving static DTOs.
+    pub(crate) fn prepare_interactive_candidate(&mut self,request:&ArtifactPreviewRequest)->Result<InteractiveArtifactCandidate>{
+        let ticket=self.ticket_for_request(request)?;
+        ensure!(request.action==ArtifactAction::Preview&&ticket.reference.kind==ArtifactDocumentKind::Html,"interactive HTML candidate unavailable");
+        let snapshot=self.lease.read_workspace_artifact(ticket.receipt.clone())?;
+        checked_text(&snapshot)?;
+        self.current()?;
+        let expires=ticket.expires;
+        ensure!(expires>Instant::now(),"artifact ticket expired");
+        let source=snapshot.bytes().to_vec().into_boxed_slice();
+        // A newly verified candidate revokes the previous candidate, even
+        // under the same still-live owner. No old tab/gesture can be reused.
+        self.retire_interactive_candidate();
+        Ok(InteractiveArtifactCandidate{owner_epoch:Arc::downgrade(&self.interactive_epoch),request:request.clone(),expires,source})
+    }
+    /// Revalidate exact held bytes and authority before any eventual native
+    /// host admission. This is still NOT proof of sandbox/origin/network
+    /// isolation. No raw data escapes the candidate from this API.
+    pub(crate) fn revalidate_interactive_candidate(&self,candidate:&InteractiveArtifactCandidate)->Result<()>{
+        ensure!(candidate.owner_epoch.upgrade().is_some_and(|epoch|Arc::ptr_eq(&epoch,&self.interactive_epoch))&&candidate.expires>Instant::now(),"interactive artifact candidate retired");
+        let ticket=self.ticket_for_request(&candidate.request)?;
+        ensure!(ticket.expires==candidate.expires&&ticket.reference.kind==ArtifactDocumentKind::Html&&candidate.request.action==ArtifactAction::Preview,"interactive artifact candidate changed");
+        let snapshot=self.lease.read_workspace_artifact(ticket.receipt.clone())?;
+        checked_text(&snapshot)?;self.current()?;
+        ensure!(ticket.expires>Instant::now()&&snapshot.bytes()==candidate.source.as_ref(),"interactive artifact bytes changed");
+        Ok(())
+    }
+    /// Source switch or physical artifact viewer close retires only this
+    /// candidate, retaining the still-authorized static artifact tickets.
+    pub(crate) fn retire_interactive_candidate(&mut self){self.interactive_epoch=Arc::new(());}
+    pub fn revoke(&mut self){self.revoked=true;self.tickets.clear();self.retire_interactive_candidate();}
+
 }
 fn checked_text(snapshot:&ArtifactSnapshot)->Result<&str>{
     let text=snapshot.text().context("artifact source is not UTF-8")?;

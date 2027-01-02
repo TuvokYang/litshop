@@ -8,6 +8,8 @@ import { projectSidebarTaskRows, sidebarSectionSplit, sidebarVisualDepth } from 
 
 import type {NativeCollectionTree,NativeCollectionSelection} from '../../native-reader-owner/native-collection-tree';
 import {projectCollectionTree} from './collection-tree-presenter';
+import type {LibrarySnapshot} from '../../../../../src/library-contracts.js';
+import type {NativeReaderChoice} from '../../native-reader';
 
 export interface SidebarProjection {
   readonly epoch: number | string;
@@ -27,11 +29,22 @@ export interface SidebarProjection {
   readonly collectionTree?:NativeCollectionTree;
   readonly selectedCollection?:NativeCollectionSelection;
   readonly resultUnverified?: number;
+  readonly libraryPage?: {readonly scopeKey:string;readonly snapshot:LibrarySnapshot;readonly previousRevision?:number};
+  readonly readerChildren?: {readonly serial:number;readonly itemId:string;readonly itemRevision:string;readonly choices:readonly NativeReaderChoice[];readonly truncated:boolean};
+  readonly nativeReferenceAvailable?:boolean;
   readonly busy?: boolean;
 }
 type Base = { readonly epoch: SidebarProjection['epoch'] };
+type ReferenceCoordinates = Base & {readonly scopeKey:string;readonly viewRevision:number;readonly itemId:string;readonly itemRevision:string};
+type ReferenceOpenIntent = ReferenceCoordinates & {kind:'open-reference'};
+type ReferenceChildIntent = ReferenceCoordinates & {kind:'open-reference-child';readonly readerSerial:number;readonly handle:string};
+export interface SidebarReferenceActivation {readonly intent:ReferenceOpenIntent|ReferenceChildIntent;readonly event:Event}
 export type SidebarIntent = Base & (
   | { kind: 'library-all' }
+  | (ReferenceCoordinates & {kind:'inspect-reference'})
+  | ReferenceOpenIntent
+  | ReferenceChildIntent
+  | {kind:'more-references'|'previous-references';scopeKey:string;viewRevision:number}
   | { kind: 'library-results' }
   | { kind:'select-collection';selection:NativeCollectionSelection }
   | { kind:'more-collections';treeOwner:string;organizationRevision:string;token:string }
@@ -51,7 +64,7 @@ export interface SidebarRow {
   readonly epoch: SidebarProjection['epoch'];
   readonly branchTaskId?: string;
   readonly collectionId?:string;
-  readonly kind: 'project' | 'coordinator' | 'task' | 'chat' | 'library' | 'collection';
+  readonly kind: 'project' | 'coordinator' | 'task' | 'chat' | 'library' | 'collection' | 'reference' | 'reference-child';
   readonly title: string;
   readonly tooltip?: string;
   readonly description?: string;
@@ -78,13 +91,13 @@ interface SplitDrag {
 export const SIDEBAR_GLYPH = new InjectionToken<(name: string) => string>('Sidebar shipped icon resolver');
 
 const labels = (en: boolean) => en ? {
-  library: 'Library', all: 'My Library', results: 'Research results', unclassified:'Unclassified', moreCollections:'More classifications', refreshCollections:'Reload classifications', research: 'Research', chats: 'Chats',
+  library: 'Library', all: 'My Library', results: 'Research results', unclassified:'Unclassified', moreCollections:'More classifications', refreshCollections:'Reload classifications', moreReferences:'Next page',previousReferences:'Previous page',partialChildren:'More attachments or notes exist', research: 'Research', chats: 'Chats',
   newChat: 'New conversation', moreChats: 'More conversations', moreRecords: 'More conversations exist', nextProjects:'Next page', previousProjects:'Previous page',
   moreTasks: 'Only loaded tasks are shown', moreProjects: 'Only loaded research is shown',
   unverified: 'Unverified candidates: ', assigned: 'Assigned ', original: 'Original task: ',
   expand: 'Expand', collapse: 'Collapse', split: 'Research and conversations height',
 } : {
-  library: '文献', all: '我的文献', results: '研究成果', unclassified:'未分类', moreCollections:'更多分类', refreshCollections:'重新加载分类', research: '研究', chats: '对话',
+  library: '文献', all: '我的文献', results: '研究成果', unclassified:'未分类', moreCollections:'更多分类', refreshCollections:'重新加载分类', moreReferences:'下一页',previousReferences:'上一页',partialChildren:'还有附件或笔记', research: '研究', chats: '对话',
   newChat: '新建对话', moreChats: '更多对话', moreRecords: '还有更多记录', nextProjects:'下一页', previousProjects:'上一页',
   moreTasks: '仅显示已加载任务', moreProjects: '仅显示已加载研究',
   unverified: '本页未核验成果：', assigned: '已分派 ', original: '原始任务：',
@@ -104,6 +117,9 @@ export class BrowserSidebarStore {
   private readonly collapsedTasks = signal<ReadonlySet<string>>(new Set());
   private readonly openCollections=signal<ReadonlySet<string>>(new Set());
   private readonly libraryExpanded=signal(true);
+  private readonly resultsExpanded=signal(true);
+  /** One current issued reference may display its actual selected children. */
+  private readonly expandedReference=signal<string|null>(null);
   private readonly expanded = signal(true);
   private readonly height = signal(0);
   private readonly requestedShare = signal(.5);
@@ -132,21 +148,72 @@ export class BrowserSidebarStore {
 
     if (p.mode === 'library') {
       const tree=caps?.libraryTree===true?p.collectionTree:undefined;
+      const current=caps?.libraryTree===true?p.libraryPage:undefined;
+      const referenceRows=(depth:number):SidebarRow[]=>{
+        if(!current||current.snapshot.mode!=='list_detail'||!current.snapshot.canSelect)return [];
+        const page=current.snapshot,rows:SidebarRow[]=[];
+        for(const item of page.items){
+          const key='reference:'+current.scopeKey+':'+item.id+':'+item.revision;
+          const exactChildren=page.selectedItemId===item.id&&page.detail?.summary.revision===item.revision&&p.readerChildren?.itemId===item.id&&p.readerChildren.itemRevision===item.revision?p.readerChildren:undefined;
+          const expanded=this.expandedReference()===key;
+          const coordinates={...base,scopeKey:current.scopeKey,viewRevision:page.viewRevision,itemId:item.id,itemRevision:item.revision};
+          rows.push(make({key,kind:'reference',title:item.title,iconSrc:this.glyph('lit-unit'),depth,tree:true,
+            hasChildren:!exactChildren||exactChildren.choices.length>0,expanded:expanded&&(!exactChildren||exactChildren.choices.length>0),
+            selected:page.selectedItemId===item.id,intent:{...coordinates,kind:'open-reference'},
+            outerClass:'browser-tree-node browser-reference-row',innerClass:'browser-tree-row'}));
+          if(expanded&&exactChildren){
+            for(const child of exactChildren.choices){
+              const suffix=child.kind==='publication'?/\.(html?|md|markdown)$/i.exec(child.title)?.[1]?.toLowerCase():undefined;
+              const label=child.kind==='pdf'?'PDF':child.kind==='epub'?'EPUB':child.kind==='rich_note'?(p.locale==='en-US'?'Note':'笔记'):suffix?.startsWith('htm')?'HTML':suffix?'MD':p.locale==='en-US'?'Document':'文档';
+              const icon=child.kind==='pdf'?'pdf':child.kind==='rich_note'?'note':child.kind==='epub'?'lit-unit':'document';
+              rows.push(make({key:key+':child:'+child.handle,kind:'reference-child',title:child.title,count:label,iconSrc:this.glyph(icon),depth:depth+1,tree:true,
+                hasChildren:false,expanded:false,selected:false,intent:{...coordinates,kind:'open-reference-child',readerSerial:exactChildren.serial,handle:child.handle},
+                outerClass:'browser-tree-node browser-reference-child',innerClass:'browser-tree-row'}));
+            }
+            if(exactChildren.truncated)rows.push(make({key:key+':truncated',kind:'reference-child',title:t.partialChildren,iconSrc:this.glyph('list'),depth:depth+1,tree:true,
+              hasChildren:false,expanded:false,selected:false,outerClass:'browser-tree-node browser-reference-child',innerClass:'browser-tree-row'}));
+          }
+        }
+        const paging=(kind:'more-references'|'previous-references',title:string)=>make({key:current.scopeKey+':'+kind,kind:'library',title,iconSrc:this.glyph('chevron-right'),depth,tree:true,hasChildren:false,expanded:false,selected:false,
+         intent:{...base,kind,scopeKey:current.scopeKey,viewRevision:page.viewRevision},outerClass:'browser-tree-node browser-reference-page'+(kind==='previous-references'?' previous-page':''),innerClass:'browser-tree-row'});
+        if(current.previousRevision===page.viewRevision)rows.splice(0,0,paging('previous-references',t.previousReferences));
+        if(page.hasMore)rows.push(paging('more-references',t.moreReferences));
+        return rows;
+      };
       const allOpen=this.libraryExpanded();
+      const allActive=!p.resultRoot&&!p.selectedCollection;
       library.push(make({ ...plain, key: 'all-library', kind: 'library', title: t.all, iconSrc: this.glyph('library'),
-        ...(tree?{tree:true,hasChildren:true,expanded:allOpen,count:String(tree.total)}:{}),
-        selected: !p.resultRoot&&!p.selectedCollection, intent: caps?.library === true ? { ...base, kind: 'library-all' } : undefined,
-        outerClass: tree?'browser-tree-node browser-library-root':'', innerClass: tree?'browser-tree-row':'browser-all-library' }));
-      if(tree&&allOpen)for(const row of projectCollectionTree(tree,this.openCollections(),t.unclassified))
-        library.push(make({key:row.key,kind:'collection',collectionId:row.collection,title:row.title,iconSrc:this.glyph(row.collection==='unclassified'?'lit-unit':'list'),
-          depth:row.depth,tree:true,hasChildren:row.hasChildren,expanded:row.expanded,count:row.count,
-          selected:!p.resultRoot&&p.selectedCollection?.treeOwner===tree.treeOwner&&p.selectedCollection.organizationRevision===tree.organizationRevision&&p.selectedCollection.collection===row.collection,
-          intent:{...base,kind:'select-collection',selection:row.selection},outerClass:'browser-tree-node browser-collection-row',innerClass:'browser-tree-row'}));
-      if (caps?.sealedResearchResultList) library.push(make({
-        ...plain, key: 'sealed-results', kind: 'library', title: t.results, iconSrc: this.glyph('research'),
-        selected: !!p.resultRoot, intent: { ...base, kind: 'library-results' },
-        outerClass: '', innerClass: 'browser-all-library browser-results-root',
-      }));
+        ...(tree||allActive&&current?{tree:true,hasChildren:true,expanded:allOpen,...(tree?{count:String(tree.total)}:{})}:{}),
+        selected: allActive,intent: caps?.library === true ? { ...base, kind: 'library-all' } : undefined,
+        outerClass: tree||allActive&&current?'browser-tree-node browser-library-root':'', innerClass: tree||allActive&&current?'browser-tree-row':'browser-all-library' }));
+      if(tree&&allOpen){
+        const projected=projectCollectionTree(tree,this.openCollections(),t.unclassified);
+        let referenceInsertion:number|undefined,referenceDepth=1;
+        for(let i=0;i<projected.length;i++){
+          const row=projected[i]!;
+          const active=!p.resultRoot&&p.selectedCollection?.treeOwner===tree.treeOwner&&p.selectedCollection.organizationRevision===tree.organizationRevision&&p.selectedCollection.collection===row.collection;
+          const hasPage=active&&!!current&&(current.snapshot.items.length>0||current.snapshot.hasMore||current.previousRevision!==undefined);
+          const open=this.openCollections().has(row.collection);
+          library.push(make({key:row.key,kind:'collection',collectionId:row.collection,title:row.title,iconSrc:this.glyph(row.collection==='unclassified'?'lit-unit':'list'),
+            depth:row.depth,tree:true,hasChildren:row.hasChildren||hasPage,expanded:row.expanded||hasPage&&open,count:row.count,
+            selected:active,intent:{...base,kind:'select-collection',selection:row.selection},outerClass:'browser-tree-node browser-collection-row',innerClass:'browser-tree-row'}));
+          if(hasPage&&open){
+            let end=i+1;while(end<projected.length&&projected[end]!.depth>row.depth)end++;
+            referenceInsertion=1+end;referenceDepth=row.depth+1;
+          }
+        }
+        if(referenceInsertion!==undefined)library.splice(referenceInsertion,0,...referenceRows(referenceDepth));
+        else if(allActive)library.push(...referenceRows(1));
+      }
+      else if(allOpen&&allActive&&current)library.push(...referenceRows(1));
+      if (caps?.sealedResearchResultList){
+        const hasPage=!!(p.resultRoot&&current&&(current.snapshot.items.length||current.snapshot.hasMore||current.previousRevision!==undefined));
+        library.push(make({...plain,key:'sealed-results',kind:'library',title:t.results,iconSrc:this.glyph('research'),
+          ...(hasPage?{tree:true,hasChildren:true,expanded:this.resultsExpanded()}:{}),
+          selected:!!p.resultRoot,intent:{...base,kind:'library-results'},
+          outerClass:hasPage?'browser-tree-node browser-library-root':'',innerClass:hasPage?'browser-tree-row':'browser-all-library browser-results-root'}));
+        if(hasPage&&this.resultsExpanded())library.push(...referenceRows(1));
+      }
     }
     if (p.mode === 'research' && p.projectPage) {
       for (const project of p.projectPage.projects) {
@@ -247,10 +314,22 @@ export class BrowserSidebarStore {
     if (changedScope) {
       this.collapsedTasks.set(new Set());
       this.expanded.set(true);
+      this.expandedReference.set(null);
     }
     if(previous?.collectionTree?.treeOwner!==next.collectionTree?.treeOwner||previous?.collectionTree?.organizationRevision!==next.collectionTree?.organizationRevision){
-      this.openCollections.set(new Set());this.libraryExpanded.set(true);
+      this.openCollections.set(new Set());this.libraryExpanded.set(true);this.resultsExpanded.set(true);this.expandedReference.set(null);
     }
+    if(next.selectedCollection&&(previous?.selectedCollection?.collection!==next.selectedCollection.collection||
+      previous?.selectedCollection?.treeOwner!==next.selectedCollection.treeOwner)){
+      this.openCollections.update(old=>{
+        const open=new Set(old);let id:string|undefined=next.selectedCollection!.collection;
+        for(let depth=0;id&&depth<128;depth++){
+          open.add(id);id=next.collectionTree?.collections.find(node=>node.id===id)?.parentId;
+        }
+        return open;
+      });
+    }
+    if(previous?.libraryPage?.scopeKey!==next.libraryPage?.scopeKey)this.expandedReference.set(null);
     this.projection.set(next);
     if (!this.view()?.splitVisible || changedScope) this.retireDrag();
   }
@@ -274,10 +353,26 @@ export class BrowserSidebarStore {
     return current.intent;
   }
 
+  referenceActivation(row:SidebarRow,event:Event):SidebarReferenceActivation|undefined{
+    const intent=this.activate(row);
+    if(!event.isTrusted||!intent||!['open-reference','open-reference-child'].includes(intent.kind))return;
+    return {intent:intent as ReferenceOpenIntent|ReferenceChildIntent,event};
+  }
+
   toggleRow(row: SidebarRow, expand?: boolean): SidebarIntent | undefined {
     const current = this.currentRow(row.key);
     if (!current?.hasChildren || current.epoch !== row.epoch || (expand !== undefined && current.expanded === expand)) return;
-    if(current.kind==='library'&&current.key==='all-library'){this.libraryExpanded.set(expand??!current.expanded);}
+    if(current.kind==='reference'){
+      if(current.disabled||current.intent?.kind!=='open-reference'||!sameIntent(row.intent,current.intent))return;
+      const open=expand??!current.expanded;
+      this.expandedReference.set(open?current.key:null);
+      if(!open)return;
+      const p=this.projection(),children=p?.readerChildren,i=current.intent;
+      if(children&&children.itemId===i.itemId&&children.itemRevision===i.itemRevision&&p?.libraryPage?.snapshot.selectedItemId===i.itemId)return;
+      return {...i,kind:'inspect-reference'};
+    }
+    if(current.kind==='library'&&current.key==='sealed-results'){this.resultsExpanded.set(expand??!current.expanded);}
+    else if(current.kind==='library'&&current.key==='all-library'){this.libraryExpanded.set(expand??!current.expanded);}
     else if(current.kind==='collection'){
       if(!sameIntent(row.intent,current.intent)||!current.collectionId)return;
       const id=current.collectionId;
