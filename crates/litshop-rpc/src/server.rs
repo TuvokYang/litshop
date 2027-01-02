@@ -142,6 +142,13 @@ impl ReadScope {
             synthetic_agent:None,
         })
     }
+    /// The synthetic fixture owns its ACP writer and durable actor archive
+    /// independently. Keep its single reviewed research catalogue readable,
+    /// but remove the generic progress read/session port from this daemon.
+    pub(crate) fn without_general_research_progress(mut self)->Self{
+        self.progress=None;
+        self
+    }
     /// Optional explicitly reviewed configuration/archive base supplied by
     /// the local application startup. Never accepted through RPC.
     pub fn with_reviewed_progress_archive_base(mut self,base:&Path)->Result<Self>{

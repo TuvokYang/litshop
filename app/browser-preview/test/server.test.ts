@@ -10,6 +10,7 @@ import {openPreview,previewScope} from '../src/server';
 import {launchOptions} from '../src/launch_options';
 import {metadataLookupQuery} from '../src/metadata_search';
 import {LiveAssets} from '../src/assets';
+import {LiveAngularAssets} from '../src/angular_assets';
 import {decodeBoardEventBatch} from '../../../ui/webview/src/research-board-events';
 import {BrowserReadHost,parsePreviewSelection} from '../../../ui/webview/src/browser-host';
 const daemon=process.env.LITSHOP_PREVIEW_DAEMON,root=process.env.LITSHOP_PREVIEW_ROOT;
@@ -474,4 +475,25 @@ test('Angular library migration assets are explicitly opted in and do not widen 
   assert.equal(result.status,200);assert.equal(JSON.parse(result.body).readOnly,true);
   assert.equal((await request(server.port,'/api/preview/library/modify','POST',{...header,Origin:'http://127.0.0.1:'+server.port,'Content-Type':'application/json'},'{}')).status,404);
  }finally{await server.close();}
+});
+
+
+test('actual Angular AOT watch refresh publishes only a complete validated asset closure',{skip:!process.env.LITSHOP_ANGULAR_ASSETS},async()=>{
+ const directory=await mkdtemp(path.join(os.tmpdir(),'litshop-angular-live-'));
+ try{
+  const root=path.join(directory,'build');await cp(process.env.LITSHOP_ANGULAR_ASSETS!,root,{recursive:true});
+  const live=await LiveAngularAssets.open(root),original=live.version;
+  const originalCss=(await readFile(path.join(root,'styles.css'))).toString('utf8');
+  const originalJs=(await readFile(path.join(root,'main.js'))).toString('utf8');
+  await live.refresh();assert.deepEqual(live.version,original);
+  // A missing chunk is a real partial AOT emission: never publish its new entry.
+  await writeFile(path.join(root,'main.js'),originalJs+'\nimport("./chunk-NOTFOUND.js");');
+  await live.refresh();assert.deepEqual(live.version,original);assert.equal(live.get('/angular/main.js')?.body.toString('utf8'),originalJs);
+  await writeFile(path.join(root,'main.js'),originalJs);
+  const updated=originalCss+'\n/* verified AOT watch revision */';
+  await writeFile(path.join(root,'styles.css'),updated);
+  await Promise.all([live.refresh(),live.refresh()]);
+  assert.equal(live.version.jsRevision,original.jsRevision);assert.notEqual(live.version.cssRevision,original.cssRevision);
+  assert.equal(live.get('/angular/styles.css')?.body.toString('utf8'),updated);
+ }finally{await rm(directory,{recursive:true,force:true});}
 });

@@ -247,7 +247,10 @@ impl Drop for SyntheticAgentRuntime{fn drop(&mut self){let _=self.shutdown();}}
 #[doc(hidden)]
 pub fn serve_synthetic_agent_fixture(path:&Path,input:impl Read,output:impl Write)->Result<()>{
     let fixture=Fixture::create(path)?;
-    let mut scope=ReadScope::open(&fixture.library,Some(&fixture.studies))?.with_reviewed_progress_archive_base(fixture.config.path())?;
+    // The fixture actor owns its StudyStore and journal independently. Do not
+    // advertise the ordinary research read/progress/archives capabilities on
+    // this dedicated ACP control connection.
+    let mut scope=ReadScope::open(&fixture.library,Some(&fixture.studies))?.without_general_research_progress();
     scope.synthetic_agent=Some(SyntheticAgentRuntime::new(fixture));
     crate::serve(scope,input,output)
 }

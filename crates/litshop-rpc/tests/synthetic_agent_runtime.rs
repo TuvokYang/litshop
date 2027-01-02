@@ -25,6 +25,14 @@ impl Peer{
         let Reply::Capabilities(c)=p.call(init)? else{panic!("initialize failed")};
         assert_eq!(c.synthetic_agent_runtime,expected);assert_eq!(c.synthetic_agent_session.is_empty(),!expected);
         assert!(!c.agent_runtime_bridge&&!c.workspace_bridge&&!c.mutation&&!c.agent_settings_owner&&!c.inbound_mcp_owner);
+        if args.first().is_some_and(|arg| *arg==std::ffi::OsStr::new("--synthetic-agent-owner")){
+            assert!(c.research_read,"isolated fixture catalogue remains readable");
+            assert!(!c.research_progress&&!c.research_progress_events&&!c.research_coordinator_progress
+                &&!c.research_progress_coordinator_events&&!c.research_coordinator_history&&!c.research_task_history
+                &&!c.research_handoff_history&&!c.research_evidence&&!c.research_board_signals);
+            assert!(c.research_progress_session.is_empty());
+            assert_eq!((c.research_progress_max_views,c.research_progress_max_page,c.research_progress_idle_ms),(0,0,0));
+        }
         p.session=c.synthetic_agent_session;Ok(p)
     }
     fn call(&mut self,method:Method)->Result<Reply>{
@@ -101,6 +109,17 @@ fn actual_compiled_acp_peer_send_stream_stop_history_and_eof_reap()->Result<()>{
     let Reply::ResearchPage(projects)=projects else{panic!("actual synthetic research project unavailable")};
     assert_eq!(projects.projects.len(),1);assert_eq!(projects.projects[0].id,initial.project_id);
     assert_eq!(projects.projects[0].generation,initial.project_generation);
+    // Capabilities cannot merely conceal an available port. All actual
+    // generic progress routes must refuse the synthetic daemon, while the
+    // fixture-owned actor below remains able to write its durable archive.
+    for method in [
+        Method::OpenResearchProgress(Default::default()),Method::ReadCoordinatorProgress(Default::default()),
+        Method::ReadTaskHistory(Default::default()),Method::ReadResearchEvidence(Default::default()),
+        Method::ReadBoardSignals(Default::default()),Method::ReadHandoffHistory(Default::default()),
+        Method::ReadCoordinatorHistory(Default::default()),Method::ReadResearchProgressEvents(Default::default()),
+        Method::ReadResearchProgressPage(Default::default()),Method::ReleaseResearchProgress(Default::default())
+    ]{error(p.call(method)?,-32003);}
+
     let first_connect=op(&initial,SyntheticAgentOperation::Connect,None);
     assert_eq!(ctrl(&mut p,&initial,SyntheticAgentOperation::Connect,None)?.admitted_turn,None);
     error(p.call(Method::SyntheticAgentControl(first_connect))?,-32101);
