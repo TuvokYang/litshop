@@ -6,6 +6,7 @@
         <path [attr.d]="edge.path" [attr.class]="edge.className" [attr.marker-end]="store.markerLink"/>
       }
     </svg>
+    <lit-board-signal-overlay #signals [projection]="projection()" [layout]="layout" />
     @for(card of store.cards();track card.id){
       <button litBoardCard [card]="card" (click)="select(card)"></button>
     }

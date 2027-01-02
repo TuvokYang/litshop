@@ -11,7 +11,27 @@ export async function angularLibraryAssets(root: string): Promise<ReadonlyMap<st
     throw Error('Invalid Angular preview icons');
   }
   const files = new Map<string, Asset>();
-  const allow = ['index.html', 'main.js', 'styles.css', ...icons.map(name => 'icons/' + name)];
+  // Angular lazy standalone feature chunks are build-generated local ESM
+  // files, never arbitrary routes. Only this bounded fixed namespace is
+  // published beside the exact entry, CSS and existing icon registry.
+  const chunks=(await readdir(root)).filter(name=>/^chunk-[A-Z0-9]{6,32}\.js$/.test(name));
+  if(chunks.length>48)throw Error('Angular preview chunk bound exceeded');
+  const available=new Set(chunks),reachable=new Set<string>(),pending=['main.js'];
+  while(pending.length){
+    const name=pending.pop()!;
+    if(reachable.has(name))continue;
+    if(name!=='main.js'&&!available.has(name))throw Error('Missing Angular preview chunk');
+    reachable.add(name);
+    const file=await plainPath(path.join(root,name),'file'),info=await lstat(file);
+    if(info.size>1024*1024)throw Error('Angular preview module bound exceeded');
+    const bytes=await readFile(file);
+    if(bytes.length!==info.size)throw Error('Angular preview module changed');
+    for(const match of bytes.toString('utf8').matchAll(/(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/(chunk-[A-Z0-9]{6,32}\.js)['"]/g)){
+      pending.push(match[1]!);
+    }
+  }
+  if(chunks.some(name=>!reachable.has(name)))throw Error('Unreferenced Angular preview chunk');
+  const allow = ['index.html', 'main.js', 'styles.css', ...chunks, ...icons.map(name => 'icons/' + name)];
   let total = 0;
   for (const name of allow) {
     const file = await plainPath(path.join(root, name), 'file');
@@ -21,7 +41,7 @@ export async function angularLibraryAssets(root: string): Promise<ReadonlyMap<st
     if (body.length !== stat.size) throw Error('Angular preview asset changed');
     if (name === 'index.html') {
       const html = body.toString('utf8');
-      if (!html.includes('<head>') || html.includes('name="litshop-owner"') || !html.includes('<lit-app>')) {
+      if (!html.includes('<head>') || html.includes('name="litshop-owner"') || !html.includes('<lit-browser-workbench>')) {
         throw Error('Unexpected Angular preview entry');
       }
       body = Buffer.from(html.replace('<head>', '<head><meta name="litshop-owner" content="read-only-library-preview">'));

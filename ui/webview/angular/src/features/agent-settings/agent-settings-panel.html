@@ -14,7 +14,7 @@
   @if(vm.showPolicy){<details class="agent-settings-section"><summary>{{vm.t.policy}}</summary><div class="agent-policy-body">
     @if(vm.policy;as policy){<table class="agent-policy-table"><thead><tr><th></th><th>{{vm.t.inside}}</th><th>{{vm.t.outside}}</th><th>{{vm.t.mode}}</th></tr></thead><tbody>
     @for(row of policy;track row.key){<tr><td>{{row.label}}</td>@for(cell of row.cells;track cell.scope){<td><input type="checkbox" [attr.aria-label]="cell.label" [checked]="cell.checked" [disabled]="cell.disabled" (click)="$event.preventDefault();store.dispatch(cell.action)">@if(cell.effective!==undefined){<span [class]="cell.effective?'effective-mark':'agent-settings-muted'" [title]="vm.t.effective">{{cell.effective?'●':'○'}}</span>}</td>}
-    <td>@if(row.mode;as mode){<select class="agent-policy-mode" [attr.aria-label]="mode.label" [disabled]="mode.disabled" [ngModel]="mode.value" (ngModelChange)="store.setPolicyMode(mode,$event)" (change)="$any($event.target).value=mode.value">@for(option of mode.options;track option.value){<option [value]="option.value" [disabled]="option.disabled">{{option.label}}</option>}</select>}</td></tr>}
+    <td>@if(row.mode;as mode){<select class="agent-policy-mode" [attr.aria-label]="mode.label" [disabled]="mode.disabled" [ngModel]="mode.value" (ngModelChange)="store.setPolicyMode(mode,$event)" (change)="restoreSelect($event,mode.value)">@for(option of mode.options;track option.value){<option [value]="option.value" [disabled]="option.disabled">{{option.label}}</option>}</select>}</td></tr>}
     </tbody></table>}@else{<small class="agent-settings-muted">{{vm.t.unavailable}}</small>}
   </div></details>}
  }@else if(vm.rules;as rules){

@@ -1,0 +1,357 @@
+import { DestroyRef, Injectable, InjectionToken, computed, inject, signal } from '@angular/core';
+import type {
+  BrowserCapabilities, IndependentChatPage, IndependentChatSummary, ProjectPage, ResearchProject,
+} from '../../../../../src/browser-host.js';
+import { taskDisplayTitle, type ResearchSnapshot } from '../../../../../src/contracts.js';
+import type { CoordinatorSnapshot } from '../../../../../src/coordinator-presentation.js';
+import { projectSidebarTaskRows, sidebarSectionSplit, sidebarVisualDepth } from '../../../../../src/sidebar-tree.js';
+
+export interface SidebarProjection {
+  readonly epoch: number | string;
+  readonly mode: 'library' | 'research';
+  readonly locale: 'zh-CN' | 'en-US';
+  readonly capabilities?: BrowserCapabilities;
+  readonly projectPage?: ProjectPage;
+  readonly project?: ResearchProject;
+  readonly projectSnapshot?: ResearchSnapshot;
+  readonly coordinator?: CoordinatorSnapshot;
+  readonly selectedTask?: string;
+  readonly coordinatorSelected?: boolean;
+  readonly chatPage?: IndependentChatPage;
+  readonly selectedChat?: IndependentChatSummary;
+  readonly resultRoot?: boolean;
+  readonly resultUnverified?: number;
+  readonly busy?: boolean;
+}
+type Base = { readonly epoch: SidebarProjection['epoch'] };
+export type SidebarIntent = Base & (
+  | { kind: 'library-all' }
+  | { kind: 'library-results' }
+  | { kind: 'select-project'; project: ResearchProject }
+  | { kind: 'select-coordinator'; project: ResearchProject; conversationId: string; coordinatorRevision: string; viewRevision: number }
+  | { kind: 'select-task'; project: ResearchProject; taskId: string; viewRevision: number; taskRevision?: string }
+  | { kind: 'select-chat'; chat: IndependentChatSummary }
+  | { kind: 'create-chat' }
+  | { kind: 'more-chats'; cursor: string }
+);
+export type SidebarSection = 'library' | 'research' | 'chats';
+export interface SidebarRow {
+  readonly key: string;
+  readonly epoch: SidebarProjection['epoch'];
+  readonly branchTaskId?: string;
+  readonly kind: 'project' | 'coordinator' | 'task' | 'chat' | 'library';
+  readonly title: string;
+  readonly tooltip?: string;
+  readonly description?: string;
+  readonly iconSrc: string;
+  readonly depth: number;
+  readonly visualDepth: number;
+  readonly tree: boolean;
+  readonly hasChildren: boolean;
+  readonly expanded: boolean;
+  readonly selected: boolean;
+  readonly disabled: boolean;
+  readonly count?: string;
+  readonly status?: string;
+  readonly intent?: SidebarIntent;
+  readonly outerClass: string;
+  readonly innerClass: string;
+}
+interface SplitDrag {
+  readonly pointer: number;
+  readonly target: HTMLElement;
+  readonly startY: number;
+  readonly startFraction: number;
+}
+export const SIDEBAR_GLYPH = new InjectionToken<(name: string) => string>('Sidebar shipped icon resolver');
+
+const labels = (en: boolean) => en ? {
+  library: 'Library', all: 'My Library', results: 'Research results', research: 'Research', chats: 'Chats',
+  newChat: 'New conversation', moreChats: 'More conversations', moreRecords: 'More conversations exist',
+  moreTasks: 'Only loaded tasks are shown', moreProjects: 'Only loaded research is shown',
+  unverified: 'Unverified candidates: ', assigned: 'Assigned ', original: 'Original task: ',
+  expand: 'Expand', collapse: 'Collapse', split: 'Research and conversations height',
+} : {
+  library: '文献', all: '我的文献', results: '研究成果', research: '研究', chats: '对话',
+  newChat: '新建对话', moreChats: '更多对话', moreRecords: '还有更多记录',
+  moreTasks: '仅显示已加载任务', moreProjects: '仅显示已加载研究',
+  unverified: '本页未核验成果：', assigned: '已分派 ', original: '原始任务：',
+  expand: '展开', collapse: '折叠', split: '研究与对话分区高度',
+};
+const projectKey = (p: ResearchProject) => JSON.stringify([p.id, p.generation]);
+const counts = (value: { done: number; total: number }): string => value.done + '/' + value.total;
+const sameIntent = (a?: SidebarIntent, b?: SidebarIntent): boolean =>
+  a !== undefined && b !== undefined && JSON.stringify(a) === JSON.stringify(b);
+
+@Injectable()
+export class BrowserSidebarStore {
+  private readonly destroy = inject(DestroyRef);
+  private readonly glyph = inject(SIDEBAR_GLYPH, { optional: true }) ?? ((name: string) => './icons/' + name + '.svg');
+  private readonly projection = signal<SidebarProjection | null>(null);
+  private readonly collapsedSections = signal<ReadonlySet<SidebarSection>>(new Set());
+  private readonly collapsedTasks = signal<ReadonlySet<string>>(new Set());
+  private readonly expanded = signal(true);
+  private readonly height = signal(0);
+  private readonly requestedShare = signal(.5);
+  private drag: SplitDrag | null = null;
+  private stopObserver: (() => void) | null = null;
+
+  readonly view = computed(() => {
+    const p = this.projection();
+    const t = labels(p?.locale === 'en-US');
+    if (!p) return null;
+    const caps = p.capabilities, base = { epoch: p.epoch };
+    const collapsed = this.collapsedSections();
+    const libraryOpen = !collapsed.has('library');
+    const researchOpen = !collapsed.has('research');
+    const chatsOpen = !collapsed.has('chats');
+    const hasChats = p.mode === 'research' && caps?.independentChatRead === true && p.chatPage !== undefined;
+    const splitVisible = hasChats && researchOpen && chatsOpen;
+    const split = sidebarSectionSplit(Math.max(0, this.height() - 8), this.requestedShare());
+    const make = (value: Omit<SidebarRow, 'visualDepth' | 'disabled' | 'epoch'>): SidebarRow => ({
+      ...value, epoch: p.epoch, visualDepth: sidebarVisualDepth(value.depth), disabled: !!p.busy,
+    });
+    const library: SidebarRow[] = [];
+    const research: SidebarRow[] = [];
+    const chats: SidebarRow[] = [];
+    const plain = { depth: 0, tree: false, hasChildren: false, expanded: false };
+
+    if (p.mode === 'library') {
+      library.push(make({ ...plain, key: 'all-library', kind: 'library', title: t.all, iconSrc: this.glyph('library'),
+        selected: !p.resultRoot, intent: caps?.library === true ? { ...base, kind: 'library-all' } : undefined,
+        outerClass: '', innerClass: 'browser-all-library' }));
+      if (caps?.sealedResearchResultList) library.push(make({
+        ...plain, key: 'sealed-results', kind: 'library', title: t.results, iconSrc: this.glyph('research'),
+        selected: !!p.resultRoot, intent: { ...base, kind: 'library-results' },
+        outerClass: '', innerClass: 'browser-all-library browser-results-root',
+      }));
+    }
+    if (p.mode === 'research' && p.projectPage) {
+      for (const project of p.projectPage.projects) {
+        const key = projectKey(project);
+        const active = p.project !== undefined && projectKey(p.project) === key;
+        const expanded = active && this.expanded();
+        const snapshot = active && p.projectSnapshot?.projectId === project.id
+          && p.projectSnapshot.taskId === project.id && p.projectSnapshot.progress?.selection === 'project'
+          && (p.projectSnapshot.progress.projectGeneration === undefined || p.projectSnapshot.progress.projectGeneration === project.generation)
+          ? p.projectSnapshot : undefined;
+        const progress = snapshot?.progress;
+        research.push(make({
+          key: 'project:' + key, kind: 'project', title: project.name, iconSrc: this.glyph('research'), depth: 0,
+          tree: true, hasChildren: caps?.researchProgress === true, expanded, selected: active,
+          count: progress ? counts(progress.taskCounts) : undefined,
+          intent: caps?.researchProgress ? { ...base, kind: 'select-project', project } : undefined,
+          outerClass: 'browser-tree-node browser-project-row', innerClass: 'browser-tree-row',
+        }));
+        if (!expanded || !snapshot || !progress || !caps?.researchProgress) continue;
+        const coordinator = p.coordinator?.projectId === project.id && p.coordinator.generation === project.generation
+          && p.coordinator.viewRevision === snapshot.revision ? p.coordinator : undefined;
+        const main = coordinator?.main;
+        if (main) research.push(make({
+          key: 'coordinator:' + key + ':' + main.conversationId, kind: 'coordinator', title: main.title ?? main.name,
+          iconSrc: this.glyph('agent-coordinator'), depth: 1, tree: true, hasChildren: false, expanded: false,
+          selected: !!p.coordinatorSelected, count: counts(main.todoCounts),
+          intent: { ...base, kind: 'select-coordinator', project, conversationId: main.conversationId,
+            coordinatorRevision: main.revision, viewRevision: snapshot.revision },
+          outerClass: 'browser-tree-node browser-task-tree-node', innerClass: 'browser-tree-row task coordinator',
+        }));
+        if (progress.tasks) {
+          for (const entry of projectSidebarTaskRows(progress.tasks, this.collapsedTasks())) {
+            const task = entry.task;
+            const title = taskDisplayTitle(task.title, task.permanentTitle);
+            const role = task.actualAgent?.role ?? task.assignedRole?.role;
+            research.push(make({
+              key: 'task:' + key + ':' + task.id, branchTaskId: task.id, kind: 'task', title, depth: entry.depth + 1, tree: true,
+              tooltip: title !== task.title ? t.original + task.title : undefined,
+              description: !task.actualAgent?.role && task.assignedRole ? t.assigned + task.assignedRole.name : undefined,
+              iconSrc: this.glyph(role ? 'agent-' + role : 'list'), hasChildren: entry.hasChildren, expanded: entry.expanded,
+              selected: !p.coordinatorSelected && p.selectedTask === task.id,
+              status: task.status, count: counts(task.todoCounts),
+              intent: progress.canSelectTask === true ? { ...base, kind: 'select-task', project, taskId: task.id,
+                viewRevision: snapshot.revision, ...(task.taskRevision ? { taskRevision: task.taskRevision } : {}) } : undefined,
+              outerClass: 'browser-tree-node browser-task-tree-node', innerClass: 'browser-tree-row task',
+            }));
+          }
+        }
+      }
+    }
+    if (hasChats) {
+      for (const chat of p.chatPage!.chats) chats.push(make({
+        ...plain, key: 'chat:' + chat.id, kind: 'chat', title: chat.title || t.newChat, iconSrc: this.glyph('chat'),
+        selected: p.selectedChat?.id === chat.id && p.selectedChat.revision === chat.revision,
+        intent: { ...base, kind: 'select-chat', chat }, outerClass: '', innerClass: 'browser-tree-row task browser-chat-row',
+      }));
+    }
+
+    const activeProject = p.mode === 'research' && p.projectPage?.projects.some(row => p.project && projectKey(row) === projectKey(p.project)) ? p.project : undefined;
+    const activeSnapshot = activeProject && p.projectSnapshot?.projectId === activeProject.id
+      && p.projectSnapshot.taskId === activeProject.id && p.projectSnapshot.progress?.selection === 'project'
+      && (p.projectSnapshot.progress.projectGeneration === undefined || p.projectSnapshot.progress.projectGeneration === activeProject.generation)
+      ? p.projectSnapshot : undefined;
+    const moreTasks = !!(this.expanded() && activeSnapshot?.progress?.hasMoreTasks && caps?.researchProgress);
+    const createChat = hasChats && caps?.independentChatCreate ? { ...base, kind: 'create-chat' as const } : undefined;
+    const moreChats = hasChats && p.chatPage?.hasMore && p.chatPage.nextBefore
+      ? { ...base, kind: 'more-chats' as const, cursor: p.chatPage.nextBefore } : undefined;
+    return {
+      t, mode: p.mode, busy: !!p.busy, libraryOpen, researchOpen, chatsOpen,
+      library, research, chats, hasChats, createChat, moreChats,
+      moreTaskRecords: moreTasks, moreProjectRecords: !!p.projectPage?.hasMore,
+      moreChatRecords: hasChats && !!p.chatPage?.hasMore && !moreChats,
+      unverified: caps?.sealedResearchResultList && p.resultRoot && p.resultUnverified
+        ? t.unverified + p.resultUnverified : '',
+      splitVisible, researchShare: split.fraction, chatsShare: 1 - split.fraction,
+      splitMin: Math.round(split.min * 100), splitMax: Math.round(split.max * 100), splitNow: Math.round(split.fraction * 100),
+      downIcon: this.glyph('chevron-down'), rightIcon: this.glyph('chevron-right'), addIcon: this.glyph('add'),
+    };
+  });
+
+  constructor() {
+    this.destroy.onDestroy(() => {
+      this.retireDrag();
+      this.stopObserver?.();
+    });
+  }
+
+  receive(next: SidebarProjection): void {
+    const previous = this.projection();
+    const changedScope = previous?.epoch !== next.epoch
+      || (previous?.project ? projectKey(previous.project) : null) !== (next.project ? projectKey(next.project) : null);
+    if (changedScope) {
+      this.collapsedTasks.set(new Set());
+      this.expanded.set(true);
+    }
+    this.projection.set(next);
+    if (!this.view()?.splitVisible || changedScope) this.retireDrag();
+  }
+
+  toggleSection(section: SidebarSection): void {
+    const view = this.view();
+    if (!view || (section === 'library' ? view.mode !== 'library' : view.mode !== 'research')
+      || (section === 'chats' && !view.hasChats)) return;
+    this.collapsedSections.update(previous => {
+      const next = new Set(previous);
+      if (next.has(section)) next.delete(section);
+      else next.add(section);
+      return next;
+    });
+    if (!this.view()?.splitVisible) this.retireDrag();
+  }
+
+  activate(row: SidebarRow): SidebarIntent | undefined {
+    const current = this.currentRow(row.key);
+    if (!current || current.epoch !== row.epoch || current.disabled || !sameIntent(row.intent, current.intent)) return undefined;
+    return current.intent;
+  }
+
+  toggleRow(row: SidebarRow, expand?: boolean): SidebarIntent | undefined {
+    const current = this.currentRow(row.key);
+    if (!current?.hasChildren || current.epoch !== row.epoch || (expand !== undefined && current.expanded === expand)) return;
+    if (row.kind === 'project') {
+      if (current.selected) this.expanded.set(expand ?? !current.expanded);
+      else if (expand !== false) return this.activate(row);
+    } else if (row.kind === 'task') {
+      // A hidden/unmounted row key or different exact owner action must
+      // never carry over branch state to a replacement project.
+      if (row.intent && !sameIntent(row.intent, current.intent)) return;
+      const taskId = current.branchTaskId;
+      if (!taskId) return;
+      this.collapsedTasks.update(previous => {
+        const next = new Set(previous);
+        if (expand ?? !current.expanded) next.delete(taskId);
+        else next.add(taskId);
+        return next;
+      });
+    }
+    return;
+  }
+
+  rowKey(row: SidebarRow, event: KeyboardEvent): SidebarIntent | undefined {
+    if (!row.hasChildren || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+    event.preventDefault();
+    return this.toggleRow(row, event.key === 'ArrowRight');
+  }
+
+  invoke(intent: SidebarIntent | undefined): SidebarIntent | undefined {
+    const view = this.view();
+    if (!view || view.busy || !intent) return;
+    const current = intent.kind === 'create-chat' ? view.createChat : intent.kind === 'more-chats' ? view.moreChats : undefined;
+    return sameIntent(intent, current) ? current : undefined;
+  }
+
+  private currentRow(key: string): SidebarRow | undefined {
+    const view = this.view();
+    if (!view) return;
+    return [
+      ...(view.libraryOpen ? view.library : []), ...(view.researchOpen ? view.research : []),
+      ...(view.chatsOpen ? view.chats : []),
+    ].find(row => row.key === key);
+  }
+
+  measure(height: number): void { this.height.set(height); }
+
+  observe(tree: HTMLElement): void {
+    this.stopObserver?.();
+    const measure = () => this.measure(tree.getBoundingClientRect().height);
+    measure();
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(measure);
+      observer.observe(tree);
+      this.stopObserver = () => observer.disconnect();
+    } else if (tree.ownerDocument.defaultView) {
+      const window = tree.ownerDocument.defaultView;
+      window.addEventListener('resize', measure, { passive: true });
+      this.stopObserver = () => window.removeEventListener('resize', measure);
+    }
+  }
+
+  splitterKey(event: KeyboardEvent): void {
+    if (!this.view()?.splitVisible) return;
+    const height = this.height() - 8;
+    if (height <= 0) return;
+    const split = sidebarSectionSplit(height, this.requestedShare());
+    let next: number;
+    if (event.key === 'Home') next = split.min;
+    else if (event.key === 'End') next = split.max;
+    else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      next = split.fraction + (event.key === 'ArrowUp' ? -16 : 16) / height;
+    } else return;
+    event.preventDefault();
+    this.retireDrag();
+    this.setShare(next);
+  }
+
+  splitterDown(event: PointerEvent): void {
+    if (!this.view()?.splitVisible || event.button !== 0 || event.isPrimary === false || this.drag
+      || !Number.isFinite(event.clientY)) return;
+    const target = event.currentTarget as HTMLElement | null;
+    if (!target || typeof target.setPointerCapture !== 'function') return;
+    try { target.setPointerCapture(event.pointerId); } catch { return; }
+    this.drag = { pointer: event.pointerId, target, startY: event.clientY, startFraction: this.view()!.researchShare };
+    target.focus({ preventScroll: true });
+    event.preventDefault();
+  }
+
+  splitterMove(event: PointerEvent): void {
+    const drag = this.drag;
+    if (!drag || drag.pointer !== event.pointerId || event.currentTarget !== drag.target
+      || !Number.isFinite(event.clientY)) return;
+    const height = this.height() - 8;
+    if (height > 0) this.setShare(drag.startFraction + (event.clientY - drag.startY) / height);
+  }
+
+  splitterEnd(event: PointerEvent): void {
+    if (this.drag?.pointer === event.pointerId) this.retireDrag();
+  }
+
+  private setShare(fraction: number): void {
+    if (this.view()?.splitVisible) this.requestedShare.set(sidebarSectionSplit(this.height() - 8, fraction).fraction);
+  }
+
+  private retireDrag(): void {
+    const drag = this.drag;
+    this.drag = null;
+    if (drag?.target.hasPointerCapture?.(drag.pointer)) {
+      try { drag.target.releasePointerCapture(drag.pointer); } catch { /* already released */ }
+    }
+  }
+}

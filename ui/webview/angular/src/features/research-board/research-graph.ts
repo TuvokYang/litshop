@@ -1,10 +1,12 @@
-import {afterNextRender, ChangeDetectionStrategy, Component, DestroyRef, effect, ElementRef, inject, input, output, untracked} from '@angular/core';
+import {afterNextRender, ChangeDetectionStrategy, Component, DestroyRef, effect, ElementRef, inject, input, output, untracked, viewChild} from '@angular/core';
 import type {BoardGraphProjection} from '../../../../src/research-board-shell.js';
+import type {BoardStreamRecord} from '../../../../src/research-board-events.js';
+import {BoardSignalOverlayComponent} from './signal-overlay';
 import {ResearchBoardCard} from './research-board-card.js';
 import {ResearchGraphStore,type BoardCardView,type BoardSelection,type BoardLocale} from './research-graph-store.js';
 
 @Component({
-  selector:'lit-research-graph', standalone:true, imports:[ResearchBoardCard], providers:[ResearchGraphStore],
+  selector:'lit-research-graph', standalone:true, imports:[ResearchBoardCard,BoardSignalOverlayComponent], providers:[ResearchGraphStore],
   changeDetection:ChangeDetectionStrategy.OnPush,templateUrl:'./research-graph.html',
   host:{'class':'research-board-scroll','tabindex':'0','[attr.aria-label]':'store.aria()',
     '[class.board-panning]':'store.panning()','[attr.data-partial]':'store.partial()',
@@ -17,6 +19,8 @@ export class ResearchGraph{
   readonly locale=input<BoardLocale>('zh-CN');
   readonly selectedTask=output<BoardSelection>();
   protected readonly store=inject(ResearchGraphStore);
+  private readonly signalOverlay=viewChild<BoardSignalOverlayComponent>('signals');
+  animateSignal(record:BoardStreamRecord,abort:AbortSignal):Promise<boolean>{return this.signalOverlay()?.animate(record,abort)??Promise.resolve(false);}
   private readonly el=inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
   constructor(){
     effect(()=>{const projection=this.projection(),locale=this.locale();untracked(()=>this.store.update(projection,locale));});

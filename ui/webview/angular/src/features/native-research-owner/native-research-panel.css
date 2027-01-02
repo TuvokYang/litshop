@@ -1,0 +1,13 @@
+/* Common research header, message and TODO styling is reused from the
+ * shared conversation feature. These are only the native controls. */
+:host{height:100%;min-height:0;display:flex;flex-direction:column}
+.loading{align-self:center;margin-top:12px}
+.text-control{padding:3px 6px;font-size:12px;min-height:24px}
+.more{align-self:flex-start;font-size:12px;min-height:24px;color:var(--muted,#666);padding:3px 6px}
+.native-composer-shell{width:calc(100% - 24px);max-width:780px;margin-inline:auto;box-sizing:border-box;flex:none;padding:0 5px 3px}
+.composer-body{border:1px solid var(--line,#d0d0d0);border-radius:12px;background:var(--surface,#fff);padding:6px 8px 3px;min-width:0}
+textarea{width:100%;resize:vertical;max-height:32vh;min-height:3.75rem;box-sizing:border-box;display:block;border:0;outline:none;background:transparent;color:inherit;font:inherit;line-height:1.25rem;padding:5px 4px;field-sizing:content}
+.composer-actions,.composer-toolbar{display:flex;align-items:center;gap:6px;min-width:0;min-height:26px}
+.composer-actions button[litIconButton]{height:26px;width:26px;flex-shrink:0}
+.hint,.composer-toolbar{font-size:11px;color:var(--muted,#666);overflow-wrap:anywhere}
+.composer-toolbar{padding:0 3px;flex-wrap:wrap}

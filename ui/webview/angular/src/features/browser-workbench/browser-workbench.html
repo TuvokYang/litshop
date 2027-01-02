@@ -1,0 +1,62 @@
+<lit-workbench-layout [mode]="workbench.mode()" [surface]="presentation.surface()" [hasInspector]="false">
+  <div workbench-header class="angular-workbench-header">
+    <div class="browser-mark"><img litIcon class="browser-glyph" src="icons/app-mark.svg"></div>
+    <lit-workbench-menubar [locale]="workbench.locale()" [availability]="presentation.menu()" (activated)="presentation.menuAction($event)" />
+  </div>
+  <div workbench-rail class="angular-workbench-rail" aria-label="工作台">
+    @for(item of presentation.rail();track item.mode){
+      <button litIconButton class="browser-nav-item" [class.active]="item.active" [iconSrc]="item.icon"
+        iconClass="browser-glyph" [label]="item.label" [attr.aria-current]="item.active?'page':'false'"
+        (click)="workbench.switchMode(item.mode)"></button>
+    }
+  </div>
+  <lit-workbench-sidebar workbench-sidebar [projection]="presentation.sidebar()" (intent)="workbench.sidebarIntent($event)" />
+  <div workbench-main class="browser-content angular-workbench-main" [class.angular-inspector-hidden]="!presentation.inspectorVisible()">
+    @if(workbench.mode()==='library'){
+      @for(scope of workbench.libraryScopes();track scope.epoch){
+        <lit-library-panel [message]="scope.message" (intent)="workbench.libraryIntent($event,scope.epoch)" />
+      }
+    }@else {
+      @switch(workbench.researchView()){
+        @case('board'){
+          @defer (when workbench.researchView()==='board'){
+            @if(presentation.board();as board){
+              @for(scope of workbench.researchScopes();track scope.epoch){
+                <lit-browser-board-panel [projection]="board" [locale]="workbench.locale()" (selectedTask)="presentation.selectGraph($event)" />
+              }
+            }
+          } @loading { <div role="status" class="angular-owner-loading">正在加载看板…</div> }
+        }
+        @case('task'){
+          @defer (when workbench.researchView()==='task'){
+            @for(scope of workbench.researchScopes();track scope.epoch){
+              <lit-browser-research-view [epoch]="scope.epoch" [snapshot]="presentation.researchSnapshot()" [history]="presentation.researchHistory()" />
+            }
+          }
+        }
+        @case('coordinator'){
+          @defer (when workbench.researchView()==='coordinator'){
+            @for(scope of workbench.researchScopes();track scope.epoch){
+              <lit-browser-research-view [epoch]="scope.epoch" [snapshot]="presentation.researchSnapshot()"
+                [coordinator]="presentation.researchCoordinator()" [history]="presentation.researchHistory()" />
+            }
+          }
+        }
+        @case('chat'){
+          @defer (when workbench.researchView()==='chat'){
+            <lit-browser-chat-history [history]="workbench.chatHistory()" [busy]="workbench.busy()"
+              (refresh)="workbench.refresh()" (more)="workbench.loadMoreHistory()" />
+          }
+        }
+        @default {}
+      }
+    }
+  </div>
+  <div workbench-status class="angular-workbench-status">
+    <span class="spacer"></span>
+    @if(workbench.busy()){
+      <span class="angular-owner-loading" role="status">{{workbench.mode()==='library'?'正在加载文献…':'正在加载研究…'}}</span>
+    }
+    <lit-workbench-notifications #notify [locale]="workbench.locale()" />
+  </div>
+</lit-workbench-layout>

@@ -5,6 +5,7 @@
      @case('em'){<em>{{run.text}}</em>}
      @case('code'){<code>{{run.text}}</code>}
      @case('strike'){<del>{{run.text}}</del>}
+     @case('rich-image'){@if(run.reference;as reference){@defer (on immediate){<lit-inline-rich-reference [reference]="reference" />} @placeholder {<span>{{run.text}}</span>}}}
      @default{<span>{{run.text}}</span>}
    }
  }
@@ -18,6 +19,7 @@
   @case('list'){<ul>@for(item of block.items;track $index){<li><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:item}"></ng-container></li>}</ul>}
   @case('table'){<div class="table-scroll"><table><thead><tr>@for(cell of block.header;track $index){<th><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:cell}"></ng-container></th>}</tr></thead><tbody>@for(row of block.rows;track $index){<tr>@for(cell of row;track $index){<td><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:cell}"></ng-container></td>}</tr>}</tbody></table></div>}
   @case('rule'){<hr>}
+  @case('rich'){@if(block.reference;as reference){@defer (on immediate){<lit-rich-reference-fence [reference]="reference" />} @placeholder {<pre>正在准备预览…</pre>}}}
   @default{<pre class="literal"><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:block.runs}"></ng-container></pre>}
  }
 }

@@ -1,0 +1,62 @@
+@if(store.view();as vm){
+ @if(vm.scope;as scope){
+  <header class="conversation-header">
+    <div class="header-tools" role="toolbar">
+     <button litIconButton [iconSrc]="vm.summaryIcon" [label]="vm.l.summary" [disabled]="!vm.summary" [attr.aria-expanded]="vm.summaryOpen" (click)="store.toggleSummary(scope)"></button>
+     <button litIconButton [iconSrc]="vm.refreshIcon" [label]="vm.l.refresh" [disabled]="!vm.canRefresh" (click)="store.dispatch(scope,'refresh')"></button>
+     <span class="spacer"></span>
+     @if(vm.graphVisible){<button litIconButton [iconSrc]="vm.graphIcon" [label]="vm.l.graph" [disabled]="!vm.canGraph" (click)="store.dispatch(scope,'graph')"></button>}
+     @if(vm.residentVisible){<button litIconButton [iconSrc]="vm.residentIcon" [label]="vm.l.resident" [disabled]="!vm.canResident" (click)="store.dispatch(scope,'resident')"></button>}
+     @if(vm.reclaimVisible){<button type="button" class="text-control" [disabled]="!vm.canReclaim" (click)="store.dispatch(scope,'reclaim')">{{vm.l.reclaim}}</button>}
+     @if(vm.connectionVisible){
+      @if(vm.connectionOperation==='start'){<button type="button" class="text-control" [disabled]="!vm.canConnectOrClose" (click)="store.dispatch(scope,vm.connectionOperation)">{{vm.connectionLabel}}</button>}
+      @else{<button litIconButton [iconSrc]="vm.closeIcon" [label]="vm.connectionLabel" [disabled]="!vm.canConnectOrClose" (click)="store.dispatch(scope,vm.connectionOperation)"></button>}
+     }
+    </div>
+    <div class="title-row"><img litIcon [src]="vm.roleIcon"><span class="task-title">{{vm.title}}</span></div>
+    @if(vm.summaryOpen&&vm.summary){<div class="summary">{{vm.summary}}</div>}
+    @if(vm.progressVisible){
+     <button type="button" class="todo-disclosure" [class.complete]="vm.progressComplete" [attr.aria-expanded]="vm.progressOpen" [attr.aria-label]="vm.l.progress" (click)="store.toggleProgress(scope)">
+       <img litIcon [src]="vm.progressIcon"><span>{{vm.progressCount}}</span><span class="current-todo">{{vm.progressCurrent}}</span><span class="spacer"></span>
+       <img litIcon [src]="vm.chevronIcon" [class.open]="vm.progressOpen">
+       @if(!vm.progressComplete&&!vm.progressOpen){<span class="progress-edge" [style.width.%]="vm.progressRatio"></span>}
+     </button>
+    }
+  </header>
+  <div class="conversation-pane">
+    <div class="messages" role="log" #conversation (scroll)="store.captureScroll(conversation)">
+      @if(vm.manual){<span class="notice">{{vm.l.manual}}</span>}
+      @if(vm.historyIssue){<span class="notice">{{vm.historyIssue}}</span>}
+      @for(message of vm.messages;track message.index){
+        <article class="message" [class.human]="message.human" [class.api]="!message.human">
+          <lit-message-body [blocks]="message.blocks"></lit-message-body>
+          @if(!message.complete){<small class="notice">{{vm.l.partial}}</small>}
+        </article>
+      }
+      @if(vm.live){<article class="message api live-preview"><lit-message-body [blocks]="vm.live"></lit-message-body>@if(vm.livePartial){<small class="notice">{{vm.l.live}}</small>}</article>}
+      @else if(vm.livePartial){<small class="notice">{{vm.l.preview}}</small>}
+      @if(vm.empty){<small class="notice">{{vm.empty}}</small>}
+      @if(vm.moreVisible){<button type="button" class="more" [disabled]="!vm.canMore" (click)="store.dispatch(scope,'more')">{{vm.l.more}}</button>}
+    </div>
+    @if(vm.progressVisible&&vm.progressOpen){
+      <div class="todo-overlay" role="region" [attr.aria-label]="vm.l.progress">
+       @for(todo of vm.todos;track todo.index){
+         <div class="todo-row" [class]="todo.status" role="listitem">
+           <div class="todo-title">@if(todo.done){<img litIcon [src]="vm.checkIcon">}@else{<span class="todo-dot"></span>}<span class="todo-text">{{todo.title}}</span><span class="todo-state">{{todo.label}}</span></div>
+           @if(todo.timing){<small>{{todo.timing}}</small>}
+         </div>
+       }
+      </div>
+    }
+  </div>
+  <div class="native-composer-shell">
+   <div class="composer-body">
+    <textarea rows="3" maxlength="131072" [ngModel]="vm.draft" (ngModelChange)="store.editDraft($event)" [readOnly]="vm.readOnly" [placeholder]="vm.placeholder" [attr.aria-label]="vm.placeholder" [attr.aria-invalid]="vm.invalid" (compositionstart)="store.composition(true)" (compositionend)="store.composition(false)" (keydown)="store.submitKey($event,scope)"></textarea>
+    <div class="composer-actions"><small class="hint">{{vm.hint}}</small><span class="spacer"></span><button litIconButton [iconSrc]="vm.sendIcon" [label]="vm.sendLabel" [disabled]="!vm.canSendOrStop" (click)="store.dispatch(scope,vm.operation)"></button></div>
+   </div>
+   <div class="composer-toolbar" role="status"><span>{{vm.phase}}</span>@if(vm.replacement){<span>{{vm.replacement}}</span>}@if(vm.reclaim){<span>{{vm.reclaim}}</span>}<span class="spacer"></span>@if(vm.feedback){<span>{{vm.feedback}}</span>}</div>
+  </div>
+ }@else{
+  <p class="notice loading">{{vm.loading?vm.l.loading:vm.l.noOwner}}</p>
+ }
+}

@@ -1,0 +1,46 @@
+:host {
+  display: contents;
+  pointer-events: none;
+}
+
+.research-board-signal-overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  color: var(--muted);
+  overflow: visible;
+}
+.research-board-signal-motion {
+  pointer-events: none;
+  color: var(--muted);
+}
+.research-board-signal-path {
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-dasharray: 5 3;
+  stroke-opacity: .65;
+  fill: none;
+}
+.research-board-signal-dot {
+  fill: var(--ink);
+  stroke: var(--surface);
+  stroke-width: 1.4;
+}
+.research-board-signal-bubble {
+  position: absolute;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  z-index: 4;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 5px 7px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}

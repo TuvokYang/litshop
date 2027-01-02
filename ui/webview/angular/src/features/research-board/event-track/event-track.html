@@ -1,0 +1,24 @@
+<section #plane class="research-board-log" [style.--board-log-height.px]="store.reservation().planeHeight" [style.--board-log-gap.px]="store.reservation().bottomGap">
+ <div #track class="research-board-log-lines projected-conveyor" [id]="store.scrollId" tabindex="0" role="log" aria-live="off"
+      [attr.aria-description]="store.historyGap()?store.gapLabel():null" [attr.data-stream-phase]="store.motion()"
+      (scroll)="nativeScroll($event)" (pointerdown)="pointerOwner($event)" (wheel)="wheel($event)" (keydown)="key($event)">
+  <div class="projected-conveyor-extent" aria-hidden="true" [style.height.px]="store.logicalExtent()"></div>
+  @for(row of store.rows();track row.record.id){
+   <div class="projected-conveyor-row" [class.projected-conveyor-drop]="row.drop" [attr.data-event-key]="row.record.id" [attr.data-stream-phase]="row.phase"
+        [attr.data-stream-depth]="row.depth" [attr.data-stream-front]="row.front" [attr.aria-hidden]="row.drop?'true':null" [style]="row.style">
+    <time [attr.datetime]="row.record.dateTime">{{row.record.time}}</time><span class="research-board-log-name" [title]="row.record.title">{{row.record.title}}</span>
+    <span class="research-board-log-text" [title]="row.record.text">{{row.record.text}}</span>
+   </div>
+  }
+ </div>
+ @if(store.rail();as rail){
+  <svg class="projected-slanted-scrollbar" role="scrollbar" aria-orientation="vertical" tabindex="0" preserveAspectRatio="none"
+    [attr.viewBox]="store.railViewBox()" [attr.aria-controls]="store.scrollId" [attr.aria-label]="store.scrollLabel()" aria-valuemin="0" [attr.aria-valuemax]="rail.maximum" [attr.aria-valuenow]="rail.top"
+    [attr.data-dragging]="store.dragging()?'true':null" (pointerdown)="railStart($event)" (pointermove)="railMove($event)" (pointerup)="railEnd($event)" (pointercancel)="railEnd($event)" (lostpointercapture)="railEnd($event)" (wheel)="wheel($event)" (keydown)="key($event)">
+   <line class="projected-slanted-rail" [attr.x1]="rail.start.x" [attr.y1]="rail.start.y" [attr.x2]="rail.end.x" [attr.y2]="rail.end.y"/>
+   <line class="projected-slanted-thumb" [attr.x1]="rail.thumbStart.x" [attr.y1]="rail.thumbStart.y" [attr.x2]="rail.thumbEnd.x" [attr.y2]="rail.thumbEnd.y"/>
+   <line class="projected-slanted-hit" [attr.x1]="rail.start.x" [attr.y1]="rail.start.y" [attr.x2]="rail.end.x" [attr.y2]="rail.end.y"/>
+   <line class="projected-slanted-thumb-hit" [attr.x1]="rail.thumbStart.x" [attr.y1]="rail.thumbStart.y" [attr.x2]="rail.thumbEnd.x" [attr.y2]="rail.thumbEnd.y"/>
+  </svg>
+ }
+</section>

@@ -104,6 +104,14 @@ export class ResearchComposerStore {
     const current=this.scope(),s=this.snapshot();
     return current&&s&&expected.epoch===current.epoch&&expected.projectId===current.projectId&&expected.taskId===current.taskId&&expected.generation===current.generation&&expected.revision===current.revision?s:null;
   }
+  /** Local textarea events belong to the mounted session epoch, not a
+   * particular polling revision. Angular can still deliver buffered IME
+   * output before its template has rendered the next authoritative view.
+   * This does not authorize or rebase any host command. */
+  private localInput(expected:ComposerScope):ResearchSnapshot|null {
+    const current=this.scope(),s=this.snapshot();
+    return current&&s&&expected.epoch===current.epoch&&expected.projectId===current.projectId&&expected.taskId===current.taskId&&expected.generation===current.generation&&expected.revision<=current.revision?s:null;
+  }
   /** Called by owner upon receiving the exact authoritative snapshot. */
   receive(raw:unknown):boolean {
     const message=decodeHostMessage(raw);if(!message)return false;
@@ -123,18 +131,18 @@ export class ResearchComposerStore {
       this.writeDraft(key,{text:s.submissionResult.accepted&&draft.text===draft.pending.text?'':draft.text});
     }
     this.snapshot.set(s);
-    if(!live(s))this.panelState.set(null);
+    if(!live(s)){this.panelState.set(null);this.composing=false;}
     return true;
   }
   setSnapshot(snapshot:ResearchSnapshot|null):boolean{return snapshot===null?(this.clear(),true):this.receive({version:1,type:'research.snapshot',snapshot});}
   clear():void{this.epoch++;this.scope.set(null);this.snapshot.set(null);this.panelState.set(null);this.drafts.set(new Map());this.composing=false;}
   edit(expected:ComposerScope,text:string):void{
-    const s=this.exact(expected);if(!s||!this.host||!live(s))return;
+    const s=this.localInput(expected);if(!s||!this.host||!live(s))return;
     const key=keyOf(s),d=this.drafts().get(key)??emptyDraft;
     this.writeDraft(key,{...d,text});
     if(!this.composing&&text.endsWith('@')&&s.contextChoices?.length)this.panelState.set('context');
   }
-  composition(expected:ComposerScope,active:boolean){if(this.exact(expected))this.composing=active;}
+  composition(expected:ComposerScope,active:boolean){const s=this.localInput(expected);if(s&&this.host&&live(s))this.composing=active;}
   toggle(expected:ComposerScope,panel:ComposerPanel):void{
     const s=this.exact(expected);if(!s)return;const v=this.view();if(!v)return;
     const valid=panel==='capabilities'||panel==='usage'||(panel==='policy'&&!!v.policy)||(panel==='context'&&v.canContext)||(panel==='queue'&&v.canQueue)||
@@ -179,6 +187,6 @@ export class ResearchComposerStore {
   }
   sendOrStop(expected:ComposerScope):boolean{const s=this.exact(expected);return !!s&&(s.canStop?this.dispatch(expected,{kind:'stop'}):this.submit(expected));}
   shortcut(expected:ComposerScope,event:KeyboardEvent):void {
-    if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)&&!event.isComposing&&!this.composing&&this.submit(expected))event.preventDefault();
+    if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)&&!event.isComposing&&event.keyCode!==229&&!this.composing&&this.submit(expected))event.preventDefault();
   }
 }

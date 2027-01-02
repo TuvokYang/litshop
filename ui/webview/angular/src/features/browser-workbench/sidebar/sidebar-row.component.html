@@ -1,0 +1,37 @@
+@if (row().tree) {
+  @if (row().visualDepth) {
+    <span class="browser-tree-guides" aria-hidden="true"></span>
+  }
+  @if (row().hasChildren) {
+    <button type="button" class="browser-tree-toggle"
+      [attr.aria-label]="disclosureLabel() + ' ' + row().title"
+      [attr.aria-expanded]="row().expanded" [title]="disclosureLabel()"
+      (click)="toggle.emit(row())"
+      (keydown)="rowKey.emit({row: row(), event: $event})">
+      <img litIcon class="browser-glyph" [src]="row().expanded ? downIcon() : rightIcon()" />
+    </button>
+  } @else {
+    <span class="browser-tree-leaf" aria-hidden="true"></span>
+  }
+}
+@if (row().intent) {
+  <button type="button" [class]="row().innerClass" [class.selected]="row().selected"
+    [attr.aria-label]="row().title" [attr.aria-description]="row().description"
+    [attr.aria-current]="row().selected ? 'page' : 'false'"
+    [attr.data-task-status]="row().status" [attr.title]="row().tooltip"
+    [disabled]="row().disabled"
+    (click)="activate.emit(row())"
+    (keydown)="rowKey.emit({row: row(), event: $event})">
+    <ng-container *ngTemplateOutlet="body"></ng-container>
+  </button>
+} @else {
+  <div [class]="row().innerClass" class="static"
+    [attr.aria-label]="row().title" [attr.title]="row().tooltip">
+    <ng-container *ngTemplateOutlet="body"></ng-container>
+  </div>
+}
+<ng-template #body>
+  <img litIcon [src]="row().iconSrc" class="browser-glyph" />
+  <span class="browser-row-title">{{ row().title }}</span>
+  @if (row().count !== undefined) { <small class="browser-count">{{ row().count }}</small> }
+</ng-template>

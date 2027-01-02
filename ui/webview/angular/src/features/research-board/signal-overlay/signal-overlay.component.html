@@ -1,0 +1,13 @@
+@if (store.motion(); as frame) {
+  <svg class="research-board-signal-overlay"
+    [attr.viewBox]="frame.viewBox" [style.width.px]="frame.width" [style.height.px]="frame.height">
+    <g class="research-board-signal-motion" [attr.data-event-id]="frame.eventId">
+      <path class="research-board-signal-path" [attr.d]="frame.path" />
+      <circle class="research-board-signal-dot" r="4" [attr.cx]="frame.dotX" [attr.cy]="frame.dotY" />
+    </g>
+  </svg>
+  @if (frame.bubble; as bubble) {
+    <div class="research-board-signal-bubble" [style.left.px]="bubble.x" [style.top.px]="bubble.y"
+      [style.width.px]="bubble.width" [style.height.px]="bubble.height" [title]="frame.title">{{ frame.summary }}</div>
+  }
+}

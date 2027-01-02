@@ -63,12 +63,13 @@ describe('ResearchConversation validated projection',()=>{
   it('parses safe Markdown without HTML execution or external fetching',()=>{
     const blocks=projectMessageBlocks('# Header\n\n**strong** and `code`\n\n<img src=x onerror=alert(1)>\n\n```latex\na+b\n```',true);
     expect(blocks.some(x=>x.kind==='heading')).toBe(true);expect(blocks.some(x=>x.runs.some(r=>r.style==='strong'&&r.text==='strong'))).toBe(true);
-    expect(blocks.some(x=>x.kind==='literal'&&x.runs[0]?.text.includes('onerror'))).toBe(true);expect(blocks.find(x=>x.language==='latex')?.runs[0]?.text).toBe('a+b');
+    expect(blocks.some(x=>x.kind==='literal'&&x.runs[0]?.text.includes('onerror'))).toBe(true);expect(blocks.find(x=>x.kind==='rich')?.reference?.batch.inputs[0]?.language).toBe('latex');
   });
 });
 describe('ResearchConversation actual Angular DOM',()=>{
   it('keeps a physical message node on revision update, overlays TODO independently and treats markup as inert',async()=>{
     TestBed.configureTestingModule({imports:[ResearchConversation]});
+    await TestBed.compileComponents();
     const fixture=TestBed.createComponent(ResearchConversation);
     fixture.componentRef.setInput('snapshot',snapshot(3,{progress:progress()}));fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
     const root:HTMLElement=fixture.nativeElement,first=root.querySelector('article.message.human');

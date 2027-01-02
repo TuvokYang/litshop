@@ -35,6 +35,8 @@
               "../static/research.css",
               "../static/agent-settings.css",
               "../static/browser.css",
+              "../static/projected-conveyor.css",
+              "../static/rich-content.css",
               "src/styles.css"
             ],
             "aot": true
@@ -86,6 +88,21 @@
               "index": "src/entries/owner.html",
               "outputPath": "dist-owners/independent-owner",
               "tsConfig": "tsconfig.owners.json"
+            },
+            "workbench-preview": {
+              "browser": "src/entries/workbench-preview.ts",
+              "index": {
+                "input": "src/entries/workbench-preview.html",
+                "output": "index.html"
+              },
+              "outputPath": "dist-preview",
+              "tsConfig": "tsconfig.workbench.json"
+            },
+            "native-research-owner": {
+              "browser": "src/entries/native-research.ts",
+              "index": "src/entries/owner.html",
+              "outputPath": "dist-owners/native-research-owner",
+              "tsConfig": "tsconfig.owners.json"
             }
           },
           "defaultConfiguration": "production"
@@ -106,7 +123,8 @@
           "builder": "@angular/build:unit-test",
           "options": {
             "tsConfig": "tsconfig.spec.json",
-            "buildTarget": "litshop-webview:build:development"
+            "buildTarget": "litshop-webview:build:development",
+            "runnerConfig": "vitest.config.ts"
           }
         }
       }

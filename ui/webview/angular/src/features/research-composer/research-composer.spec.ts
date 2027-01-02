@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import { COMPOSITION_BUFFER_MODE } from '@angular/forms';
 import { describe, expect, it, afterEach } from 'vitest';
 import type { CommandEnvelope, ResearchSnapshot } from '../../../../src/contracts.js';
 import { ResearchComposer } from './research-composer';
@@ -66,6 +67,54 @@ describe('ResearchComposer owner-bound state',()=>{
   });
 });
 describe('ResearchComposer actual Angular controls',()=>{
+  it('accepts buffered Chinese composition from the still-mounted input after a same-scope snapshot, but sends only the current revision',async()=>{
+    const sent:CommandEnvelope[]=[];
+    TestBed.configureTestingModule({imports:[ResearchComposer],providers:[{provide:COMPOSITION_BUFFER_MODE,useValue:true},{provide:RESEARCH_COMPOSER_HOST,useValue:{send:(e:CommandEnvelope)=>sent.push(e)}}]});
+    const fixture=TestBed.createComponent(ResearchComposer),store=fixture.componentInstance.store;
+    const progress={selection:'task' as const,projectTitle:'Research',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:true,projectGeneration:'1'};
+    fixture.componentRef.setInput('snapshot',snapshot(1,{progress}));fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+    const root:HTMLElement=fixture.nativeElement,area=root.querySelector('textarea')!;
+    area.focus();area.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+    area.value='zhong';area.dispatchEvent(new Event('input',{bubbles:true}));
+    expect(store.view()!.draft).toBe(''); // actual Angular IME buffering
+    expect(store.setSnapshot(snapshot(2,{progress,stats:{rounds:2}}))).toBe(true);
+    // No detectChanges: the active DOM is still bound to revision 1.
+    area.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,isComposing:true,bubbles:true,cancelable:true}));
+    expect(sent).toHaveLength(0);
+    area.value='中文输入';area.dispatchEvent(new CompositionEvent('compositionend',{data:'中文输入',bubbles:true}));
+    expect(store.view()!.draft).toBe('中文输入');expect(sent).toHaveLength(0);
+    fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+    expect(root.querySelector('textarea')).toBe(area);expect(area.value).toBe('中文输入');
+    root.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click();
+    expect(sent).toHaveLength(1);expect(sent[0]).toMatchObject({expectedRevision:2,command:{kind:'submit',text:'中文输入'}});
+  });
+  it('discards late input and composition events when task/generation/clear changes the mounted input epoch',async()=>{
+    const sent:CommandEnvelope[]=[];
+    TestBed.configureTestingModule({imports:[ResearchComposer],providers:[{provide:COMPOSITION_BUFFER_MODE,useValue:true},{provide:RESEARCH_COMPOSER_HOST,useValue:{send:(e:CommandEnvelope)=>sent.push(e)}}]});
+    const fixture=TestBed.createComponent(ResearchComposer),store=fixture.componentInstance.store,root:HTMLElement=fixture.nativeElement;
+    const progress=(g:string)=>({selection:'task' as const,projectTitle:'Research',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:true,projectGeneration:g});
+    fixture.componentRef.setInput('snapshot',snapshot(1,{progress:progress('1')}));fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+    const changeScope=async(change:()=>void)=>{
+      const old=root.querySelector<HTMLTextAreaElement>('textarea')!;old.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+      change(); // old DOM event still bound to old local epoch.
+      old.value='旧输入';old.dispatchEvent(new CompositionEvent('compositionend',{data:'旧输入',bubbles:true}));
+      old.dispatchEvent(new Event('input',{bubbles:true}));expect(store.view()!.draft).toBe('');
+      fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+      const next=root.querySelector<HTMLTextAreaElement>('textarea')!;expect(next).not.toBe(old);
+      // Even an event delivered after the new task DOM is mounted cannot
+      // mutate the new task draft or auto-send old text.
+      old.value='旧任务迟到事件';old.dispatchEvent(new CompositionEvent('compositionend',{data:'旧任务迟到事件',bubbles:true}));
+      old.dispatchEvent(new Event('input',{bubbles:true}));
+      expect(store.view()!.draft).toBe('');expect(next.value).toBe('');expect(sent).toHaveLength(0);
+    };
+    await changeScope(()=>{expect(store.setSnapshot(snapshot(1,{taskId:'next',progress:progress('1')}))).toBe(true);});
+    await changeScope(()=>{expect(store.setSnapshot(snapshot(1,{taskId:'next',progress:progress('2')}))).toBe(true);});
+    await changeScope(()=>{store.clear();expect(store.setSnapshot(snapshot(1,{taskId:'next',progress:progress('2')}))).toBe(true);});
+    const area=root.querySelector<HTMLTextAreaElement>('textarea')!;area.value='当前任务';area.dispatchEvent(new Event('input',{bubbles:true}));
+    fixture.detectChanges();root.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click();
+    expect(sent[0]).toMatchObject({taskId:'next',expectedRevision:1,command:{kind:'submit',text:'当前任务'}});
+  });
+
   it('preserves native textarea and caret on polling; sends its value through the real button',async()=>{
     const sent:CommandEnvelope[]=[];
     TestBed.configureTestingModule({imports:[ResearchComposer],providers:[{provide:RESEARCH_COMPOSER_HOST,useValue:{send:(e:CommandEnvelope)=>sent.push(e)}}]});

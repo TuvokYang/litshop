@@ -1,0 +1,82 @@
+<div #tree class="browser-tree"
+  [attr.data-section-split]="store.view()?.splitVisible ?? false"
+  [style.--browser-research-share]="store.view()?.researchShare"
+  [style.--browser-chats-share]="store.view()?.chatsShare">
+  @if (store.view(); as view) {
+    @if (view.mode === 'library') {
+      <section class="browser-tree-section" data-sidebar-section="library" [attr.data-expanded]="view.libraryOpen">
+        <div class="browser-tree-section-heading">
+          <button class="browser-tree-section-toggle" type="button" [attr.aria-controls]="sidebarId() + '-library'"
+            [attr.aria-expanded]="view.libraryOpen" [attr.aria-label]="view.t.library" (click)="store.toggleSection('library')">
+            <img litIcon class="browser-glyph" [src]="view.libraryOpen ? view.downIcon : view.rightIcon" />
+            <span class="browser-row-title">{{ view.t.library }}</span>
+          </button>
+        </div>
+        <div class="browser-tree-section-body" role="group" [id]="sidebarId() + '-library'" [attr.aria-label]="view.t.library" [hidden]="!view.libraryOpen">
+          @for (row of view.library; track row.key) {
+            <div litSidebarTreeRow [row]="row" [downIcon]="view.downIcon" [rightIcon]="view.rightIcon"
+              [disclosureLabel]="view.t.expand" (activate)="emit(store.activate($event))"></div>
+          }
+          @if (view.unverified) { <small class="browser-truncated">{{ view.unverified }}</small> }
+        </div>
+      </section>
+    } @else {
+      <section class="browser-tree-section" data-sidebar-section="research" [attr.data-expanded]="view.researchOpen">
+        <div class="browser-tree-section-heading browser-research-heading">
+          <button class="browser-tree-section-toggle" type="button" [attr.aria-controls]="sidebarId() + '-research'"
+            [attr.aria-expanded]="view.researchOpen" [attr.aria-label]="view.t.research" (click)="store.toggleSection('research')">
+            <img litIcon class="browser-glyph" [src]="view.researchOpen ? view.downIcon : view.rightIcon" />
+            <span class="browser-row-title">{{ view.t.research }}</span>
+          </button>
+        </div>
+        <div class="browser-tree-section-body" role="group" [id]="sidebarId() + '-research'" [attr.aria-label]="view.t.research" [hidden]="!view.researchOpen">
+          @for (row of view.research; track row.key) {
+            <div litSidebarTreeRow [row]="row" [downIcon]="view.downIcon" [rightIcon]="view.rightIcon"
+              [disclosureLabel]="row.expanded ? view.t.collapse : view.t.expand"
+              (activate)="emit(store.activate($event))" (toggle)="emit(store.toggleRow($event))"
+              (rowKey)="emit(store.rowKey($event.row, $event.event))"></div>
+          }
+          @if (view.moreTaskRecords) {
+            <small class="browser-truncated" [title]="view.t.moreTasks" [attr.aria-label]="view.t.moreTasks">…</small>
+          }
+          @if (view.moreProjectRecords) {
+            <small class="browser-truncated" [title]="view.t.moreProjects" [attr.aria-label]="view.t.moreProjects">…</small>
+          }
+        </div>
+      </section>
+      @if (view.hasChats) {
+        <div class="browser-tree-section-splitter" role="separator" tabindex="0" aria-orientation="horizontal"
+          [hidden]="!view.splitVisible" [attr.aria-label]="view.t.split"
+          [attr.aria-controls]="sidebarId() + '-research ' + sidebarId() + '-chats'"
+          [attr.aria-valuemin]="view.splitMin" [attr.aria-valuemax]="view.splitMax" [attr.aria-valuenow]="view.splitNow"
+          (keydown)="store.splitterKey($event)" (pointerdown)="store.splitterDown($event)"
+          (pointermove)="store.splitterMove($event)" (pointerup)="store.splitterEnd($event)"
+          (pointercancel)="store.splitterEnd($event)" (lostpointercapture)="store.splitterEnd($event)"></div>
+        <section class="browser-tree-section" data-sidebar-section="chats" [attr.data-expanded]="view.chatsOpen">
+          <div class="browser-tree-section-heading browser-research-heading browser-chat-heading">
+            <button class="browser-tree-section-toggle" type="button" [attr.aria-controls]="sidebarId() + '-chats'"
+              [attr.aria-expanded]="view.chatsOpen" [attr.aria-label]="view.t.chats" (click)="store.toggleSection('chats')">
+              <img litIcon class="browser-glyph" [src]="view.chatsOpen ? view.downIcon : view.rightIcon" />
+              <span class="browser-row-title">{{ view.t.chats }}</span>
+            </button>
+            @if (view.createChat) {
+              <button litIconButton class="browser-tree-toggle" [iconSrc]="view.addIcon" iconClass="browser-glyph"
+                [label]="view.t.newChat" [disabled]="view.busy" (click)="emit(store.invoke(view.createChat))"></button>
+            }
+          </div>
+          <div class="browser-tree-section-body" role="group" [id]="sidebarId() + '-chats'" [attr.aria-label]="view.t.chats" [hidden]="!view.chatsOpen">
+            @for (row of view.chats; track row.key) {
+              <div litSidebarTreeRow [row]="row" [downIcon]="view.downIcon" [rightIcon]="view.rightIcon"
+                [disclosureLabel]="view.t.expand" (activate)="emit(store.activate($event))"></div>
+            }
+            @if (view.moreChats) {
+              <button type="button" class="browser-more-chats ghost" [disabled]="view.busy" (click)="emit(store.invoke(view.moreChats))">{{ view.t.moreChats }}</button>
+            } @else if (view.moreChatRecords) {
+              <small class="browser-truncated">{{ view.t.moreRecords }}</small>
+            }
+          </div>
+        </section>
+      }
+    }
+  }
+</div>

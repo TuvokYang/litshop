@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import {createHash,randomUUID} from 'node:crypto';
 import {spawn,execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath,symlink} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath,symlink,readdir} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
@@ -456,7 +456,13 @@ test('Angular library migration assets are explicitly opted in and do not widen 
   const entry=await request(server.port,'/angular/');
   assert.equal(entry.status,200);assert(entry.body.includes('content="read-only-library-preview"'));
   assert(entry.headers['content-security-policy']?.includes("frame-ancestors 'none'"));
-  for(const name of ['main.js','styles.css','icons/lit-unit.svg'])assert.equal((await request(server.port,'/angular/'+name)).status,200);
+  const chunks=(await readdir(angular)).filter(name=>/^chunk-[A-Z0-9]{6,32}\.js$/.test(name));
+  assert(chunks.length>0,'Actual Angular workbench lazily loads feature components');
+  for(const name of ['main.js','styles.css','icons/lit-unit.svg',...chunks]){
+   const response=await request(server.port,'/angular/'+name);
+   assert.equal(response.status,200);
+   assert.equal(response.body,(await readFile(path.join(angular,name))).toString('utf8'));
+  }
   for(const name of ['package.json','../main.js','main.js.map','index.html?other=1'])assert.equal((await request(server.port,'/angular/'+name)).status,404);
   assert.equal((await request(server.port,'/angular/', 'GET', {Origin:'https://foreign.invalid'})).status,403);
   const header={'X-Litshop-Preview':'1'};

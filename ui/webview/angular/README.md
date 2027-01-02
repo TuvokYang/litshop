@@ -46,35 +46,35 @@ npm test
 The default production Angular entry mounts the library panel with an already
 available VS Code owner port; it does not synthesize a development fixture if
 the port is absent. The separate reading assistant mount requires an expressly
-owned private host. Research composer, Agent settings, the research graph/card slice, and the
-shared draggable/collapsible workbench layout are Angular feature components
-ready for their existing owners to integrate; not yet switched into the
-production workbench. The existing board animation, live communication track
-and async hover details remain intact in the old renderer until the matching
-Angular features are complete. The legacy WebView stays usable.
+owned private host. Research composer, Agent settings, the research graph/cards, and the reusable
+draggable/collapsible workbench layout share typed services. The existing
+production renderer stays usable until its corresponding Angular owner routes
+are verified.
 
-For the actual local read-only daemon preview, use a separate explicitly
-marked disposable library fixture and the existing preview owner. Build the
-Angular entry first, then build the existing preview server. Set
-`LITSHOP_PREVIEW_ANGULAR=1` when starting the existing preview server as
-documented in app/browser-preview/README.md and open its `/angular/` route.
-No extra port or API is exposed, and the legacy preview remains at `/`.
-Angular's previously bounded read-only API client is reused. This route
-can read real items and scoped metadata, not native PDF attachments or live
-assistant/provider operations.
+For the assembled local read-only workbench, use a separately marked disposable
+library/research fixture and the existing preview owner. Run
+`npm run build:preview` (outputs to `dist-preview/browser`), then build the
+preview server, set `LITSHOP_PREVIEW_ANGULAR=1`, and open its `/angular/`
+route as documented in app/browser-preview/README.md. The old preview remains
+at `/`. The actual daemon-backed shell includes the three-column layout,
+literature paging/search/detail, research groups and tasks, board projections,
+event track, scoped historical dialogue, and notifications. Lazy graph and
+message components do not load as part of the first screen. There is no live
+model execution or native file-reader authority in this read-only owner.
 
-The optional `LITSHOP_ANGULAR_PREVIEW_URL=http://127.0.0.1:<port>` TestBed
-test verifies actual Angular-rendered rows, exact selection, pagination, and
-metadata search with a real local daemon. Use a marked fixture with at least
-65 records and the existing metadata-search capability. Without the explicit reviewed preview URL it is skipped (not reported
-as a pass). Component tests use jsdom, not real Playwright or a native reader.
-Keep genuine browser and native PDF/overlay acceptance separate.
+Optional TestBed integrations require explicit disposable preview URLs:
+`LITSHOP_ANGULAR_PREVIEW_URL=http://127.0.0.1:<port>` for the library (65+
+records and metadata search), and `LITSHOP_ANGULAR_RESEARCH_URL` for the
+research shell. They exercise real Angular DOM bindings and local Rust daemon
+RPC, not visual/native acceptance. Tests skip absent fixtures; component tests
+use jsdom, not Playwright. Keep genuine browser and native PDF acceptance
+separate.
 
 ### Dedicated owner entries
 
-`npm run build:owners` compiles separate AOT research, settings and
-independent-chat entrypoints using the same Angular components and owner
-services. Each requires a genuine pre-existing VS Code host port and does
+`npm run build:owners` compiles separate AOT research, settings,
+independent-chat and native research entrypoints using the same Angular components and owner
+services. Each requires its expressly owned native or VS Code host port and does
 not discover an external API. They remain migration bundles until complete
 feature and host parity are verified. All owner mounts share one lifecycle
 helper, creating and removing only their own child node.
@@ -91,19 +91,19 @@ legacy package is unchanged.
 ### Shared presentation and remaining integration
 
 The research transcript and independent chat use the same structured
-`shared/message-content` projection and Angular template. Marked is pinned
-in this package. Model-provided HTML and URL-bearing markup remain inert text;
-no `innerHTML` trust bypass is used. Complex MathML/LaTeX, SVG and interactive
-HTML still require the existing controlled rendering and artifact owner
-migration; their legacy production route must not be replaced by a partial
-fallback.
+`shared/message-content` service and Angular template. Marked, KaTeX and parse5
+are pinned. Bounded lazy rich-content parsing materializes checked MathML and
+SVG nodes and safe inline PNGs through the validated DOM renderer. Raw HTML/JS
+and foreign URLs remain inert text. Existing interactive artifact owner
+capabilities remain with their original controlled host.
 
-The workbench shell, resizable panels, menu, and notification components,
-research graph/cards, research composer and transcript, independent chat,
-and agent settings each have isolated stores and typed owner boundaries.
-Use the separate owner entrypoints only with the corresponding real owner
-port. Remaining work includes actual assembled multi-view workbench,
-research live/native-specific host protocol and coordinator/Handoff/evidence
-coverage, board communication animations, true reader/attachment paths and
-complete rich-content parity. Browser and native interactions need their
-own acceptance, beyond the TestBed/daemon tests.
+The assembled workbench and isolated owner entries share reusable components,
+pure presentation projections, injectable scoped stores and typed host
+boundaries. Components do not contain domain computations. The board event
+store and signal overlay consume actual scoped receipts; animation is not a
+source of task or communication state. The native-reader adapter is separately
+tested against the explicit scoped owner contract and requires native host
+integration; it cannot admit arbitrary paths or expose attachments through
+the read-only browser route. Remaining acceptance includes native reader and
+live-host integration, coordinator/Handoff/evidence coverage, controlled
+interactive artifact parity, and real visual interaction testing.

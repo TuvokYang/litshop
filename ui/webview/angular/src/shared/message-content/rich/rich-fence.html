@@ -1,0 +1,10 @@
+@let p=projection();
+<div class="rich-content">
+ @switch(p.kind){
+  @case('math'){<div class="rich-math" [litSafeRichTree]="p.tree"></div>}
+  @case('svg'){<div class="rich-svg-wrap" [litSafeRichTree]="p.tree"></div>}
+  @case('png'){<img class="rich-image" [src]="p.image.src" [alt]="p.image.alt" [width]="p.image.width" [height]="p.image.height" decoding="async" referrerpolicy="no-referrer">}
+  @case('source'){<span class="rich-notice">{{p.notice}}</span><pre class="rich-fallback">{{p.source}}</pre>}
+  @case('code'){@if(p.language){<small>{{p.language}}</small>}<pre><code>{{p.source}}</code></pre>}
+ }
+</div>

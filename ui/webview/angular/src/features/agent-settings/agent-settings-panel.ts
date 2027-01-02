@@ -17,5 +17,6 @@ export class AgentSettingsPanel {
  readonly intent=outputFromObservable(this.store.requests);
  readonly reviewEpoch=input(0);
  constructor(){effect(()=>{const owner=this.ownerChannel(),message=this.message();untracked(()=>{this.store.setOwner(owner);if(message)this.store.accept(message);else this.store.clear();});});effect(()=>{this.reviewEpoch();untracked(()=>this.store.reviewEnded());});}
+ protected restoreSelect(event:Event,value:string):void{if(event.target instanceof HTMLSelectElement)event.target.value=value;}
  reviewEnded():void{this.store.reviewEnded();}
 }

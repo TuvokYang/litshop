@@ -1,0 +1,22 @@
+@if(store.view();as chat){
+  <section class="mock-chat research-view independent-chat">
+    <header class="task-head">
+      <div class="task-header-tools">
+        <button litIconButton class="iconbtn ghost" iconClass="glyph" iconSrc="icons/refresh.svg" label="刷新"
+          [disabled]="busy()" (click)="refresh.emit()"></button>
+      </div>
+      <div class="task-title"><img litIcon class="glyph" src="icons/chat.svg"><span>{{chat.title}}</span></div>
+    </header>
+    <div class="conversation-pane"><div class="conversation" role="log">
+      @for(row of chat.rows;track row.messageIndex){
+        <article class="message" [class.user-msg]="row.human" [class.api-result]="!row.human">
+          <lit-message-body class="message-body" [blocks]="row.blocks" />
+          @if(!row.complete){<small class="independent-chat-partial">此消息尚未加载完整</small>}
+        </article>
+      }
+      @if(chat.more){
+        <button class="ghost independent-chat-more" type="button" [disabled]="busy()" (click)="more.emit()">加载后续记录</button>
+      }
+    </div></div>
+  </section>
+}

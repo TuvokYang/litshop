@@ -54,10 +54,12 @@
           }
         </div>
       }
-      <textarea rows="3" [ngModel]="vm.draft" (ngModelChange)="store.edit(vm.scope,$event)" [disabled]="vm.inputDisabled"
-        [attr.placeholder]="vm.t.placeholder" [attr.aria-label]="vm.t.placeholder"
-        (compositionstart)="store.composition(vm.scope,true)" (compositionend)="store.composition(vm.scope,false)"
-        (keydown)="store.shortcut(vm.scope,$event)"></textarea>
+      @for(inputScope of [vm.scope];track inputScope.epoch){
+        <textarea rows="3" [ngModel]="vm.draft" (ngModelChange)="store.edit(inputScope,$event)" [disabled]="vm.inputDisabled"
+          [attr.placeholder]="vm.t.placeholder" [attr.aria-label]="vm.t.placeholder"
+          (compositionstart)="store.composition(inputScope,true)" (compositionend)="store.composition(inputScope,false)"
+          (keydown)="store.shortcut(inputScope,$event)"></textarea>
+      }
       <div class="composer-actions">
         <div class="dropdown" data-composer-disclosure>
           <button litIconButton iconSrc="icons/at-sign.svg" [label]="vm.t.context" data-panel-trigger="context" [disabled]="!vm.canContext" [attr.aria-expanded]="vm.panel==='context'" (click)="store.toggle(vm.scope,'context')"></button>

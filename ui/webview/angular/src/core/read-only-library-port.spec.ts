@@ -67,6 +67,17 @@ describe.skipIf(!localOrigin)('Angular library through actual read-only daemon p
         expect(nextRow.getAttribute('data-library-item')).not.toBe(firstId);
         expect(second.isConnected).toBe(false);
         // Search only if the actual owner declares the capability.
+        // The Angular shell uses the exact same service to leave and restore
+        // a real page, rather than a second cursor/path implementation.
+        const selected = port.selection();
+        expect(selected.restoreToken).toBeDefined();
+        port.suspend();
+        await fixture.whenStable();
+        expect(root.querySelectorAll('button[role="option"]')).toHaveLength(0);
+        // A local refresh does not clear the actual owner's opaque anchor.
+        await port.openAll({token:selected.restoreToken,itemId:selected.itemId});
+        await waitReady();
+        expect(root.querySelector<HTMLButtonElement>('button[role="option"]')!.getAttribute('data-library-item')).toBe(nextRow.getAttribute('data-library-item'));
         const search = root.querySelector<HTMLInputElement>('input[type="search"]');
         expect(search).not.toBeNull(); // Existing actual metadata-search capability.
         if (search) {
@@ -78,6 +89,15 @@ describe.skipIf(!localOrigin)('Angular library through actual read-only daemon p
           const titles = [...root.querySelectorAll<HTMLButtonElement>('button[role="option"]')].map(row => row.title);
           expect(titles).toContain(title);
         }
+        const withdrawn=port.selection();
+        port.suspend();
+        await TestBed.inject(BROWSER_READ_HOST).clear('library');
+        await port.openAll({token:withdrawn.restoreToken,itemId:withdrawn.itemId});
+        await waitReady();
+        // Cross-mode owner clear intentionally invalidates the token; the
+        // port must report the reset, not bypass or reconstruct old authority.
+        expect(port.error()).toBe('library-reload-reset');
+        expect(root.querySelector<HTMLButtonElement>('button[role="option"]')!.getAttribute('data-library-item')).toBe(firstId);
       }
     } finally {
       fixture.destroy();

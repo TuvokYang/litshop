@@ -12,7 +12,8 @@
     "prebuild:development": "node prepare-assets.mjs",
     "prestart": "node prepare-assets.mjs",
     "pretest": "node prepare-assets.mjs",
-    "build:owners": "node prepare-assets.mjs && ng build --configuration production,research-owner && ng build --configuration production,settings-owner && ng build --configuration production,independent-owner"
+    "build:owners": "node prepare-assets.mjs && ng build --configuration production,research-owner && ng build --configuration production,settings-owner && ng build --configuration production,independent-owner && ng build --configuration production,native-research-owner",
+    "build:preview": "node prepare-assets.mjs && ng build --configuration production,workbench-preview"
   },
   "engines": {
     "node": "^20.19.0 || ^22.12.0 || >=24.0.0"
@@ -23,7 +24,9 @@
     "@angular/core": "21.2.28",
     "@angular/forms": "21.2.28",
     "@angular/platform-browser": "21.2.28",
+    "katex": "0.19.6",
     "marked": "18.4.5",
+    "parse5": "8.1.1",
     "rxjs": "7.8.2",
     "tslib": "2.8.1"
   },
