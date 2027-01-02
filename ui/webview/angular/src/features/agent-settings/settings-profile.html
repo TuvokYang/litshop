@@ -1,0 +1,28 @@
+@let p=profile();
+<summary class="agent-profile-heading">
+ <div class="agent-profile-description"><div class="agent-profile-name">{{p.name}}</div>
+ @if(p.roleNames.length){<div class="agent-profile-roles">@for(role of p.roleNames;track role){<span class="agent-role-tag">{{role}}</span>}</div>}
+ @if(p.subtitle){<small class="agent-profile-subtitle">{{p.subtitle}}</small>}</div>
+ <div class="agent-profile-tags">
+ @for(badge of p.badges;track badge){<span class="agent-cap-tag">{{badge}}</span>}
+ @for(group of p.groups;track group.source){<div class="agent-model-badge-group" [title]="group.title" [attr.aria-label]="group.title"><small class="agent-model-source">{{group.source}}</small>
+ @for(name of group.names;track $index){<span class="agent-cap-tag agent-model-capability" [title]="group.title">{{name}}</span>}
+ @if(group.overflow){<span class="agent-cap-tag agent-model-capability" [title]="group.extraTitle" [attr.aria-label]="group.extraTitle">{{group.overflow}}</span>}
+ </div>}
+ @if(p.disabledText){<span class="agent-cap-tag muted">{{p.disabledText}}</span>}</div>
+</summary>
+@if(p.expanded){
+ <div class="agent-profile-details">
+ <div class="agent-profile-tabs" role="tablist" [attr.aria-label]="p.name" (keydown)="navigate($event)">
+ @for(tab of p.tabs;track tab.key){<button #tabButton type="button" class="agent-settings-button agent-profile-tab" [attr.data-tab]="tab.key" role="tab" [attr.aria-selected]="tab.active" [tabIndex]="tab.active?0:-1" (click)="store.selectTab(p,tab.key)">{{tab.label}}</button>}
+ </div>
+ <div class="agent-profile-tab-panel" role="tabpanel" [attr.aria-label]="p.panelLabel">
+ @for(fact of p.facts;track $index){
+  @if(fact.label!==undefined){<div [class]="fact.cls" [title]="fact.title??''"><span>{{fact.label}}</span><div class="agent-setting-sourced-value"><span>{{fact.value}}</span>@if(fact.source){<small class="agent-model-source">{{fact.source}}</small>}</div></div>}
+  @else{<div [class]="fact.cls">{{fact.text}}</div>}
+ }
+ @if(p.roles.length){<div class="agent-setting-label">{{p.roleLabel}}</div><div class="agent-settings-role-grid">@for(role of p.roles;track role.label){<label class="agent-settings-check"><input type="checkbox" [attr.aria-label]="role.label" [checked]="role.checked" [disabled]="role.disabled" (click)="$event.preventDefault();store.dispatch(role.action)">{{role.label}}</label>}</div>}
+ </div>
+ @if(p.buttons.length){<div class="agent-settings-actions">@for(button of p.buttons;track button.label){<button type="button" class="agent-settings-button" [disabled]="button.disabled" (click)="store.dispatch(button.action)">{{button.label}}</button>}</div>}
+ </div>
+}

@@ -1,0 +1,14 @@
+<main id="workspace">
+  @if (owner.connected()) {
+    @for (scope of owner.scopes(); track scope.epoch) {
+      <lit-library-panel [message]="scope.message" (intent)="owner.dispatch($event, scope.epoch)" />
+    }
+    @if (owner.status() === 'loading') {
+      <footer class="angular-owner-status" role="status">正在加载文献…</footer>
+    } @else if (owner.status() === 'error') {
+      <footer class="angular-owner-status" role="status">读取文献失败，请重试。</footer>
+    }
+  } @else {
+    <div class="browser-status" role="status">尚未连接文献宿主</div>
+  }
+</main>

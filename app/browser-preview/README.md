@@ -113,3 +113,14 @@ Use a canonical temporary directory; the Rust fixture creates private test
 HOME, registry, catalog and workspace under it. Do not point it at existing
 owner storage. A real Windows or commercial ACP connection still requires
 the native owner approval/launch path, not this development fixture.
+
+## Angular migration preview (explicit local opt-in)
+
+Build `ui/webview/angular` with its own pinned npm lock and Angular AOT
+builder. Then set `LITSHOP_PREVIEW_ANGULAR=1` in the same existing
+development preview command and open `/angular/`. The server publishes
+only the bounded built Angular entry, its fixed JS/CSS names and the
+existing SVG registry; the page receives an exact read-only-owner marker.
+The old preview and all existing local origin / fixture restrictions
+remain in place. The Angular route is not a complete replacement workbench
+and does not open arbitrary files, native PDF views or model sessions.

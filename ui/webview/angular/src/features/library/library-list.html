@@ -1,0 +1,37 @@
+@let vm = list();
+@if (vm.search; as search) {
+  <form class="lib-tools" (ngSubmit)="store.search(vm.source)">
+    <label class="searchbox">
+      <img litIcon class="library-glyph" [src]="search.icon">
+      <input type="search" name="query" maxlength="1024" [(ngModel)]="store.queryDraft"
+             [attr.data-library-query]="search.committed" [placeholder]="search.label" [attr.aria-label]="search.label">
+    </label>
+  </form>
+}
+<div class="lib-col">{{ vm.title }}</div>
+<div class="shared-library-rows" role="listbox" [attr.aria-label]="vm.title">
+  @for (item of vm.rows; track item.key) {
+    <ng-template #rowTitle>
+      <span class="row-title">
+        <img litIcon class="library-glyph compound" [src]="vm.rowIcon">
+        <span class="library-title">{{ item.title }}</span>
+      </span>
+    </ng-template>
+    @if (item.select; as select) {
+      <button type="button" class="lit-row" role="option" [class.selected]="item.selected"
+              [attr.aria-selected]="item.selected" [title]="item.title"
+              [attr.data-library-item]="item.id" [attr.data-library-revision]="item.revision"
+              (click)="store.dispatch(select)"><ng-container [ngTemplateOutlet]="rowTitle" /></button>
+    } @else {
+      <div class="lit-row" role="option" [class.selected]="item.selected"
+           [attr.aria-selected]="item.selected" [title]="item.title"
+           [attr.data-library-item]="item.id" [attr.data-library-revision]="item.revision">
+        <ng-container [ngTemplateOutlet]="rowTitle" />
+      </div>
+    }
+  }
+</div>
+@if (vm.empty; as message) { <span class="library-empty">{{ message }}</span> }
+@if (vm.more; as more) {
+  <button type="button" class="ghost library-more" (click)="store.dispatch(more.intent)">{{ more.label }}</button>
+}

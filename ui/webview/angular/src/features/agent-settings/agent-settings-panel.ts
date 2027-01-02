@@ -1,0 +1,22 @@
+import { ChangeDetectionStrategy, Component, effect, inject, input, untracked } from '@angular/core';
+import { outputFromObservable } from '@angular/core/rxjs-interop';
+import { FormsModule } from '@angular/forms';
+import { AgentSettingsStore } from './settings-store';
+import { SettingsWholeRows } from './settings-whole-rows';
+import { SettingsProfile } from './settings-profile';
+import { Icon, IconButton } from '../../shared/icon/icon';
+import type { SettingsSnapshot } from '../../../../src/agent-settings-contract.js';
+
+@Component({selector:'lit-agent-settings-panel',standalone:true,changeDetection:ChangeDetectionStrategy.OnPush,
+ providers:[AgentSettingsStore],imports:[FormsModule,SettingsProfile,SettingsWholeRows,Icon,IconButton],templateUrl:'./agent-settings-panel.html',
+ styles:':host{display:block;width:100%;height:100%;min-height:0} .agent-rule-text{white-space:pre-wrap;overflow-wrap:anywhere;min-width:0}'})
+export class AgentSettingsPanel {
+ protected readonly store=inject(AgentSettingsStore);
+ readonly ownerChannel=input(false);
+ readonly message=input<SettingsSnapshot|null>(null);
+ readonly intent=outputFromObservable(this.store.requests);
+ readonly searchIcon=new URL('icons/search.svg',import.meta.url).href;
+ readonly addIcon=new URL('icons/model-add.svg',import.meta.url).href;
+ constructor(){effect(()=>{const owner=this.ownerChannel(),message=this.message();untracked(()=>{this.store.setOwner(owner);if(message)this.store.accept(message);else this.store.clear();});})}
+ reviewEnded():void{this.store.reviewEnded();}
+}

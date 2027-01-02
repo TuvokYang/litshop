@@ -445,3 +445,23 @@ test('browser DOI wrapper adapter agrees with the existing actual Rust identifie
   for(let i=0;i<inputs.length;i++){const r=result[i]!;assert.equal(metadataLookupQuery(inputs[i]!),r.startsWith('S:')?r.slice(2):inputs[i],inputs[i]);}
  }finally{await rm(fixture,{recursive:true,force:true})}
 });
+
+test('Angular library migration assets are explicitly opted in and do not widen preview authority', {skip:!(daemon&&ordinaryPagedRoot&&process.env.LITSHOP_ANGULAR_ASSETS)}, async()=>{
+ const angular=process.env.LITSHOP_ANGULAR_ASSETS!;
+ const denied=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0});
+ try { assert.equal((await request(denied.port,'/angular/')).status,404); }
+ finally { await denied.close(); }
+ const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,angularAssets:angular});
+ try {
+  const entry=await request(server.port,'/angular/');
+  assert.equal(entry.status,200);assert(entry.body.includes('content="read-only-library-preview"'));
+  assert(entry.headers['content-security-policy']?.includes("frame-ancestors 'none'"));
+  for(const name of ['main.js','styles.css','icons/lit-unit.svg'])assert.equal((await request(server.port,'/angular/'+name)).status,200);
+  for(const name of ['package.json','../main.js','main.js.map','index.html?other=1'])assert.equal((await request(server.port,'/angular/'+name)).status,404);
+  assert.equal((await request(server.port,'/angular/', 'GET', {Origin:'https://foreign.invalid'})).status,403);
+  const header={'X-Litshop-Preview':'1'};
+  const result=await request(server.port,'/api/preview/capabilities','GET',header);
+  assert.equal(result.status,200);assert.equal(JSON.parse(result.body).readOnly,true);
+  assert.equal((await request(server.port,'/api/preview/library/modify','POST',{...header,Origin:'http://127.0.0.1:'+server.port,'Content-Type':'application/json'},'{}')).status,404);
+ }finally{await server.close();}
+});

@@ -1,0 +1,67 @@
+# Litshop Angular WebView migration
+
+This is the next shared WebView implementation, developed alongside the
+existing production views until equivalent interactions and host integrations
+are verified. It does not replace GPUI or the Rust daemon. The old frontend and
+the public application RPC protocol remain unchanged during this stage.
+
+## Architecture
+
+- Angular 21.2.28, Angular CLI application builder, strict TypeScript and strict
+  template checking, AOT, standalone components, zoneless, OnPush.
+- Keep feature code by domain; small, reusable UI components receive immutable
+  presentation state and expose typed inputs and outputs. Use ordinary Angular
+  template bindings and stable @for keys. Local forms use two-way binding.
+- Scoped injectable stores and services own async work, request/revision
+  matching, draft state, validation, derived projections and statistical
+  formatting. Views must not own domain calculations or infer permissions.
+  Reuse the existing pure, validated contracts and domain functions.
+- Use dependency-injected owner ports. LibraryOwner wraps the actual VS Code
+  message API or the explicitly configured read-only local preview; the
+  reading assistant uses its own window-owner-specific port. A route or
+  component must never discover a wider RPC scope or grant itself authority.
+- Reuse the existing global theme, class names and SVG assets. Angular
+  components use native elements where possible (rather than restyling every
+  control). Shared modals use native showModal and an open/openChange two-way
+  binding, projected forms, accessible title and focus lifecycle. Explicitly
+  nonmodal tools, menus and the movable reading assistant remain nonmodal.
+- No duplicate manually maintained SVG copy. prepare-assets.mjs stages the
+  existing SVG tree beneath the Angular builder root as generated assets.
+  AOT output has local external script and CSS, no inline event handlers or
+  CDN, and works with the existing owner CSP.
+
+Read the Angular [style guide](https://angular.dev/style-guide),
+[signals](https://angular.dev/guide/signals), [zoneless](https://angular.dev/guide/zoneless),
+and [component testing](https://angular.dev/guide/testing/components-basics).
+
+## Build and test
+
+```sh
+cd ui/webview/angular
+npm ci --ignore-scripts
+npm run build
+npm test
+```
+
+The default production Angular entry mounts the library panel with an already
+available VS Code owner port; it does not synthesize a development fixture if
+the port is absent. The separate reading assistant mount requires an expressly
+owned private host. Research composer and Agent settings are Angular feature
+components ready for their existing owner contracts to be integrated; not yet
+switched into the production workbench. The legacy WebView stays usable.
+
+For the actual local read-only daemon preview, use a separate explicitly
+marked disposable library fixture and the existing preview owner. Build the
+Angular entry first, then build the existing preview server. Set
+`LITSHOP_PREVIEW_ANGULAR=1` when starting the existing preview server as
+documented in app/browser-preview/README.md and open its `/angular/` route.
+No extra port or API is exposed, and the legacy preview remains at `/`.
+Angular's previously bounded read-only API client is reused. This route
+can read real items and scoped metadata, not native PDF attachments or live
+assistant/provider operations.
+
+The optional `LITSHOP_ANGULAR_PREVIEW_URL=http://127.0.0.1:<port>` TestBed
+test verifies actual Angular-rendered rows and selection with a real local
+daemon. Without the explicit reviewed preview URL it is skipped (not reported
+as a pass). Component tests use jsdom, not real Playwright or a native reader.
+Keep genuine browser and native PDF/overlay acceptance separate.

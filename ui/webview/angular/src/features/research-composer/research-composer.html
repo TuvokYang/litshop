@@ -1,0 +1,134 @@
+@if (store.view(); as vm) {
+  <section class="research-composer-shell" aria-label="对话输入">
+    <div class="composer-authority">
+      <div class="dropdown" data-composer-disclosure>
+        <button class="meta-control" type="button" data-panel-trigger="policy" [disabled]="!vm.policy"
+          [attr.aria-label]="vm.t.permission" [attr.aria-expanded]="vm.panel==='policy'" (click)="store.toggle(vm.scope,'policy')">
+          <span class="wide">{{vm.policy?.label ?? '—'}}</span><img class="narrow" litIcon src="icons/shield.svg">
+          <img class="chevron" litIcon src="icons/chevron-down.svg" [class.expanded]="vm.panel==='policy'">
+        </button>
+        @if (vm.panel==='policy' && vm.policy; as policy) {
+          <div class="popup policy-popup" role="group" [attr.aria-label]="vm.t.permission">
+            <div class="modes">
+              @for (mode of policy.modes; track mode.mode) {
+                <button type="button" class="menu-item" [attr.aria-pressed]="policy.mode===mode.mode" (click)="store.dispatch(vm.scope,{kind:'set_mode',mode:mode.mode})">{{mode.label}}</button>
+              }
+            </div>
+            <div class="policy-grid">
+              <span></span><span>{{vm.t.inside}}</span><span>{{vm.t.outside}}</span>
+              @for (row of policy.rows;track row.operation) {
+                <span>{{row.label}}</span>
+                <input type="checkbox" [attr.aria-label]="row.label+' '+vm.t.inside" [checked]="row.inside" [disabled]="!row.editable" (click)="store.togglePolicy(vm.scope,row.operation,'inside',$event)">
+                <input type="checkbox" [attr.aria-label]="row.label+' '+vm.t.outside" [checked]="row.outside" [disabled]="!row.editable" (click)="store.togglePolicy(vm.scope,row.operation,'outside',$event)">
+              }
+            </div>
+          </div>
+        }
+      </div>
+    </div>
+    @if (vm.pendingPermission; as p) {
+      <section class="permission-card" role="group" [attr.aria-label]="p.title">
+        <div>{{p.title}}</div>@if(p.description){<p>{{p.description}}</p>}
+        <div class="permission-buttons">
+          @for(option of p.options;track option.id) {
+            <button type="button" (click)="store.dispatch(vm.scope,{kind:'answer_permission',requestId:p.id,optionId:option.id})">{{option.label}}</button>
+          }
+        </div>
+      </section>
+    }
+    @if(vm.queue.length) {
+      <div class="queue-list">
+        @for(entry of vm.queue;track entry.id) {
+          <div class="chip"><small>{{entry.label}}</small><span [title]="entry.text">{{entry.text}}</span><button litIconButton iconSrc="icons/close.svg" [label]="vm.t.remove" [disabled]="!vm.enabled" (click)="store.dispatch(vm.scope,{kind:'remove_queue',entryId:entry.id})"></button></div>
+        }
+      </div>
+    }
+    <div class="composer-body">
+      @if(vm.contexts.length||vm.attachments.length){
+        <div class="chip-list">
+          @for(context of vm.contexts;track context.id){
+            <span class="chip"><span>{{context.label}}</span><button litIconButton iconSrc="icons/close.svg" [label]="vm.t.remove" [disabled]="!vm.enabled" (click)="store.dispatch(vm.scope,{kind:'remove_context',id:context.id})"></button></span>
+          }
+          @for(file of vm.attachments;track file.workspaceId+':'+file.generation+':'+file.relativePath){
+            <span class="chip"><img litIcon src="icons/attachment.svg"><span [title]="file.relativePath">{{file.relativePath}}</span><button litIconButton iconSrc="icons/close.svg" [label]="vm.t.remove" [disabled]="!vm.enabled" (click)="store.dispatch(vm.scope,{kind:'remove_attachment',file:file})"></button></span>
+          }
+        </div>
+      }
+      <textarea rows="3" [ngModel]="vm.draft" (ngModelChange)="store.edit(vm.scope,$event)" [disabled]="vm.inputDisabled"
+        [attr.placeholder]="vm.t.placeholder" [attr.aria-label]="vm.t.placeholder"
+        (compositionstart)="store.composition(vm.scope,true)" (compositionend)="store.composition(vm.scope,false)"
+        (keydown)="store.shortcut(vm.scope,$event)"></textarea>
+      <div class="composer-actions">
+        <div class="dropdown" data-composer-disclosure>
+          <button litIconButton iconSrc="icons/at-sign.svg" [label]="vm.t.context" data-panel-trigger="context" [disabled]="!vm.canContext" [attr.aria-expanded]="vm.panel==='context'" (click)="store.toggle(vm.scope,'context')"></button>
+          @if(vm.panel==='context') {
+            <div class="popup menu" role="menu">
+              @for(choice of vm.contextChoices;track choice.id){<button class="menu-item" role="menuitem" type="button" (click)="store.dispatch(vm.scope,{kind:'add_context',id:choice.id})">{{choice.label}}</button>}
+            </div>
+          }
+        </div>
+        <button litIconButton iconSrc="icons/add.svg" [label]="vm.t.attach" [disabled]="!vm.canAttach" (click)="store.dispatch(vm.scope,{kind:'pick_attachment'})"></button>
+        <div class="dropdown" data-composer-disclosure>
+          <button litIconButton iconSrc="icons/grid.svg" [label]="vm.t.capabilities" data-panel-trigger="capabilities" [attr.aria-expanded]="vm.panel==='capabilities'" (click)="store.toggle(vm.scope,'capabilities')"></button>
+          @if(vm.panel==='capabilities'){
+            <div class="popup capability-popup" role="group" [attr.aria-label]="vm.t.capabilities">
+              <div class="capability-tabs" role="tablist">
+                @for(tab of vm.capabilityTabs;track tab;let i=$index){<button type="button" role="tab" [attr.data-capability-index]="i" [attr.aria-selected]="vm.capabilityIndex===i" (keydown)="navigateCapabilityTabs($event)" [tabIndex]="vm.capabilityIndex===i?0:-1" (click)="store.selectCapability(i)" (mouseenter)="store.selectCapability(i)" (focus)="store.selectCapability(i)">{{tab}}</button>}
+              </div>
+              <div role="tabpanel" class="muted">{{vm.t.unavailable}}</div>
+            </div>
+          }
+        </div>
+        <small class="hint" role="status">{{vm.feedback || vm.hint}}</small>
+        <span class="spacer"></span>
+        @if(vm.canQueue){
+          <div class="dropdown" data-composer-disclosure>
+            <button litIconButton iconSrc="icons/list.svg" [label]="vm.t.queue" data-panel-trigger="queue" [attr.aria-expanded]="vm.panel==='queue'" (click)="store.toggle(vm.scope,'queue')"></button>
+            @if(vm.panel==='queue') {
+              <div class="popup menu right" role="menu">
+                @for(mode of vm.queueModes;track mode.when){<button class="menu-item" role="menuitem" type="button" (click)="store.submit(vm.scope,mode.when)">{{mode.label}}</button>}
+              </div>
+            }
+          </div>
+        }
+        @if(vm.recording){<small role="status">{{vm.t.recording}}</small>}
+        <button litIconButton [iconSrc]="vm.recording?'icons/stop.svg':'icons/mic.svg'" [label]="vm.recording?vm.t.voiceStop:vm.t.voice" [disabled]="!vm.canVoice" (click)="store.dispatch(vm.scope,{kind:'voice_input'})"></button>
+        <button litIconButton [iconSrc]="'icons/'+vm.sendIcon+'.svg'" [label]="vm.sendLabel" [disabled]="!vm.sendEnabled" (click)="store.sendOrStop(vm.scope)"></button>
+      </div>
+    </div>
+    <div class="composer-toolbar">
+      <div class="toolbar-left">
+        @for(choice of vm.choices;track choice.field) {
+          <div class="dropdown" data-composer-disclosure>
+            <button class="meta-control" type="button" [attr.data-panel-trigger]="choice.field" [attr.aria-label]="choice.label" [title]="choice.text+(choice.detail?'\n'+choice.detail:'')" [disabled]="!choice.enabled"
+              [attr.aria-expanded]="vm.panel===choice.field" (click)="store.toggle(vm.scope,choice.field)">
+              <span class="wide">{{choice.text}}</span><img class="narrow" litIcon [src]="'icons/'+choice.icon+'.svg'">
+            </button>
+            @if(vm.panel===choice.field){
+              <div class="popup menu" role="menu">
+                @for(item of choice.choices;track item.id){<button class="menu-item" type="button" role="menuitem" (click)="store.dispatch(vm.scope,{kind:'choose',field:choice.field,id:item.id})">{{item.label}}</button>}
+              </div>
+            }
+          </div>
+        }
+      </div>
+      <span class="toolbar-stats" [title]="vm.usage.detail">{{vm.usage.summary}}</span>
+      <div class="toolbar-right">
+        <span [title]="vm.t.quota">{{vm.usage.quota}}</span><span [title]="vm.t.balance">{{vm.usage.balance}}</span>
+        <div class="dropdown" data-composer-disclosure>
+          <button class="ring-button" type="button" data-panel-trigger="usage" [attr.aria-label]="vm.t.usage" [attr.aria-expanded]="vm.panel==='usage'" (click)="store.toggle(vm.scope,'usage')">
+            <span class="context-ring" [class.unreported]="vm.usage.ratio===null" [style.--ratio]="vm.usage.ratio ?? 0"></span>
+          </button>
+          @if(vm.panel==='usage'){
+            <div class="popup right usage-popup" role="group" [attr.aria-label]="vm.t.usage">
+              <div>{{vm.t.usage}}</div><div class="usage-total">{{vm.usage.contextTotal}}</div>
+              <dl>
+                @for(row of vm.usage.contextRows;track row.label){<dt>{{row.label}}</dt><dd>{{row.text}}</dd>}
+              </dl>
+            </div>
+          }
+        </div>
+      </div>
+    </div>
+  </section>
+}

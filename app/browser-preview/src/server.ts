@@ -8,6 +8,7 @@ import {hostProbe} from '../../vscode/src/host';
 import {localPreviewOrigin} from './launch_options';
 import {metadataLookupQuery} from './metadata_search';
 import {LiveAssets,plainPath,type WatchSource} from './assets';
+import {angularLibraryAssets} from './angular_assets';
 import {LibraryInspectorModel} from '../../vscode/src/library_inspector_model';
 import {ResearchProgressModel} from '../../vscode/src/research_progress_model';
 import {readTaskHistorySnapshot,readCoordinatorHistorySnapshot} from '../../vscode/src/coordinator_history_model';
@@ -66,8 +67,9 @@ async function body(req:IncomingMessage,maxBody=MAX_BODY){
 }
 function exactRows<T extends {id:string}>(rows:T[]){if(rows.length>64||rows.some(r=>!isUuid(r.id))||new Set(rows.map(r=>r.id)).size!==rows.length)throw unavailable();return new Map(rows.map(r=>[r.id,r]));}
 
-export async function openPreview(options:{root:string;daemon:string;assets:string;port:number;locale?:'en-US'|'zh-CN';visibleOrigin?:string;diagnostics?:boolean;watchSource?:WatchSource;history?:boolean;independent?:IndependentPreviewMode}){
+export async function openPreview(options:{root:string;daemon:string;assets:string;port:number;locale?:'en-US'|'zh-CN';visibleOrigin?:string;diagnostics?:boolean;watchSource?:WatchSource;history?:boolean;independent?:IndependentPreviewMode;angularAssets?:string}){
   const visibleOrigin=localPreviewOrigin(options.visibleOrigin),visibleHost=visibleOrigin?.slice('http://'.length);
+  const angular=options.angularAssets?await angularLibraryAssets(options.angularAssets):undefined;
   const scope=await previewScope(options.root,options.daemon,options.history===true,options.independent),files=await LiveAssets.open(options.assets,options.watchSource);
   let client:ApplicationClient;
   try{client=await ApplicationClient.connect(scope,hostProbe([],false),undefined,15000);}catch(e){await files.close();throw e;}
@@ -264,7 +266,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       const origin=req.headers.origin,allowedOrigin=origin!==undefined&&(origin==='http://'+host||origin===visibleOrigin);
       if(origin!==undefined&&!allowedOrigin)denied('origin');
       if(!url.startsWith('/api/preview/')){
-        const file=files.get(url);if(req.method!=='GET'||!file)throw new Problem(404,'not_found');
+        const file=angular?.get(url)??files.get(url);if(req.method!=='GET'||!file)throw new Problem(404,'not_found');
         res.writeHead(200,{'Content-Type':file.type,'Content-Length':file.body.length});res.end(file.body);return;
       }
       if(req.headers['x-litshop-preview']!=='1')denied('api-header');

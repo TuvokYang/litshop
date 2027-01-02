@@ -1,0 +1,6 @@
+@for (scope of store.scopes(); track scope.epoch) {
+  <div class="shared-library-view" [class]="scope.modeClass" [attr.lang]="scope.locale">
+    @if (scope.list; as list) { <section litLibraryList [list]="list"></section> }
+    @if (scope.inspector; as inspector) { <aside litLibraryInspector [inspector]="inspector"></aside> }
+  </div>
+}

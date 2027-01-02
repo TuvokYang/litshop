@@ -1,0 +1,73 @@
+import { computed, Injectable, signal } from '@angular/core';
+import { Subject } from 'rxjs';
+import { decodeAgentSettings, matchSettingsIntent, settingsModules, type SettingsSnapshot, type SettingsIntent, type SettingsModule, type PolicyMode } from '../../../../src/agent-settings-contract.js';
+import { action, btn, fullRoleName, labels, modeNames, operationNames, projectProfile, type Action, type ProfileTab, type ProfileView } from './settings-presentation';
+
+const scopeKey=(s:SettingsSnapshot)=>JSON.stringify(s.scope??null);
+@Injectable()
+export class AgentSettingsStore {
+  private owner=false;
+  private readonly state=signal<SettingsSnapshot|null>(null);
+  private readonly expanded=signal<ReadonlySet<string>>(new Set());
+  private readonly tabs=signal<ReadonlyMap<string,ProfileTab>>(new Map());
+  private readonly module=signal<SettingsModule>('models');
+  private readonly busy=signal(false);
+  private readonly sent=new Subject<SettingsIntent>();
+  readonly requests=this.sent.asObservable();
+  readonly search=signal('');
+  readonly view=computed(()=>{
+    const s=this.state(),lang=s?.locale??'zh-CN',t=labels[lang],module=this.module(),busy=this.busy();
+    const query=this.search().trim().toLocaleLowerCase(lang);
+    const profiles=module==='models'?(s?.profiles??[]).filter(p=>[p.name,p.provider,p.model,p.thinking,...p.roles.map(r=>fullRoleName(lang,r))].some(v=>v?.toLocaleLowerCase(lang).includes(query))).map(p=>projectProfile(s!,p,this.tabs().get(p.id)??'connection',this.expanded().has(p.id),busy)):[];
+    const nav=settingsModules.map(key=>({key,label:t[key],active:key===module}));
+    const empty=!profiles.length?(s?.profiles===undefined?t.unavailable:s.profiles.length?t.noResults:t.unconfigured):undefined;
+    const add=s?.capabilities.addProfile?btn(t.add,s,{kind:'add_profile'},busy):undefined;
+    const bindings=s?.roleBindings?.map(r=>({id:r.id,role:fullRoleName(lang,r.role),name:r.name,preferred:r.preferred?t.preferred:undefined,unavailable:r.available?undefined:t.unavailable}));
+    const groups=module==='models'||!s?[]:module==='rules'&&this.owner?[]:
+     (['global','workspace','task'] as const).filter(level=>level==='global'||level==='workspace'&&s.scope?.workspaceId||level==='task'&&s.scope?.taskId)
+      .map(level=>({key:level,label:t[level],rows:(s.resources??[]).filter(r=>r.module===module&&r.level===level).map(r=>({
+        key:r.id,label:r.name,checked:r.selected,disabled:busy||!r.editable||!s.capabilities.editResource,effective:r.effective?t.available:undefined,applied:r.applied?t.applied:undefined,
+        action:action(s,{kind:'set_resource',resourceId:r.id,resourceRevision:r.revision,level,enabled:!r.selected})}))}));
+    const rules=s&&module==='rules'&&this.owner?(['global','research','task'] as const).map(level=>{
+      const layer=s.ownerRules?.find(r=>r.level===level),zh=lang==='zh-CN';
+      return {key:level,label:(level==='research'?(zh?'研究':'Research'):t[level])+ (layer?.title?' · '+layer.title:''),
+        info:layer?(zh?'已保存版本 ':'Saved revision ')+layer.savedRevision+' · '+(zh?'只读':'Read only'):(zh?'未选中或不可读':'Not selected or unavailable'),rules:layer?.rules??[]};
+    }):undefined;
+    const policy=s?.scope?.workspaceId&&s.workspacePolicy!==undefined?s.workspacePolicy.map(row=>({
+      key:row.operation,label:operationNames[lang][row.operation],
+      cells:(['inside','outside'] as const).map(scope=>({scope,label:operationNames[lang][row.operation]+' · '+t[scope],checked:row[scope],disabled:busy||!s.capabilities.editWorkspacePolicy||!(scope==='inside'?row.insideEditable:row.outsideEditable),effective:scope==='inside'?row.effectiveInside:row.effectiveOutside,action:action(s,{kind:'set_workspace_policy',operation:row.operation,scope,enabled:!row[scope]})})),
+      mode:row.mode?{value:row.mode,label:operationNames[lang][row.operation]+' · '+t.mode,disabled:busy||!s.capabilities.editWorkspacePolicy||!row.allowedModes?.length,
+       options:[...new Set([...(row.allowedModes??[]),row.mode])].map(value=>({value,label:modeNames[lang][value],disabled:value==='reviewer'&&row.reviewerAvailable!==true})),source:s,operation:row.operation}:undefined,
+    })):undefined;
+    const pending=s?.pending?{title:s.pending.title,target:s.pending.target,description:s.pending.description,category:operationNames[lang][s.pending.operation]+' · '+t[s.pending.scope],options:s.pending.options.map(o=>btn(o.label,s,{kind:'answer_permission',reviewId:s.pending!.id,reviewRevision:s.pending!.revision,optionId:o.id},busy||!s.capabilities.reviewPending))}:undefined;
+    return {lang,t,module,nav,profiles,empty,add,bindings,groups,rules,policy,showPolicy:!!s?.scope?.workspaceId,pending};
+  });
+  setOwner(trusted:boolean):void{if(trusted!==this.owner){this.owner=trusted;this.clear();}}
+  accept(raw:unknown):boolean{
+    const n=decodeAgentSettings(raw,this.owner),p=this.state();
+    if(!n){this.clear();return false;}
+    if(p?.viewId===n.viewId&&n.revision<=p.revision)return false;
+    if(p&&scopeKey(p)!==scopeKey(n))this.clear();
+    const ids=new Set(n.profiles?.map(profile=>profile.id));
+    this.expanded.update(values=>new Set([...values].filter(id=>ids.has(id))));
+    this.tabs.update(values=>new Map([...values].filter(([id])=>ids.has(id))));
+    this.busy.set(false);this.state.set(n);return true;
+  }
+  clear():void{this.state.set(null);this.expanded.set(new Set());this.tabs.set(new Map());this.search.set('');this.busy.set(false);}
+  reviewEnded():void{this.busy.set(false);}
+  selectModule(module:SettingsModule):void{this.module.set(module);}
+  toggle(profile:ProfileView,open:boolean):void{
+    if(profile.source!==this.state())return;
+    this.expanded.update(values=>{const next=new Set(values);if(open)next.add(profile.id);else next.delete(profile.id);return next;});
+  }
+  selectTab(profile:ProfileView,tab:ProfileTab):void{if(profile.source===this.state())this.tabs.update(values=>new Map(values).set(profile.id,tab));}
+  dispatch(a:Action):void{
+    const s=this.state();if(!s||!this.owner||this.busy()||a.source!==s)return;
+    const intent:SettingsIntent={version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,scope:s.scope,requestId:crypto.randomUUID(),command:a.command};
+    const command=matchSettingsIntent(s,intent,true);if(!command)return;
+    this.busy.set(true);this.sent.next({...intent,command});
+  }
+  setPolicyMode(mode:{source:SettingsSnapshot;operation:NonNullable<SettingsSnapshot['workspacePolicy']>[number]['operation']},value:string):void{
+    this.dispatch(action(mode.source,{kind:'set_policy_mode',operation:mode.operation,mode:value as PolicyMode}));
+  }
+}

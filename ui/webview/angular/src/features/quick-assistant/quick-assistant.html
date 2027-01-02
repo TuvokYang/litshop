@@ -1,0 +1,44 @@
+@if (store.snapshot(); as s) {
+  @for (entry of store.editor(); track entry.thread) {
+    <section class="quick-assistant" [attr.aria-label]="store.copy().title">
+      <header class="qa-header">
+        <div class="qa-avatar"><img litIcon class="qa-glyph" [src]="store.avatar"></div>
+        <div class="qa-title">{{ store.copy().title }}</div>
+        <span class="qa-status" role="status">{{ store.phase() }}</span>
+      </header>
+
+      <div #history class="qa-history" role="log" aria-live="polite" (scroll)="onScroll(history)">
+        @for (message of store.messages(); track $index) {
+          <article [class]="message.className" [attr.aria-label]="message.label">{{ message.text }}</article>
+        }
+        @if (s.activeText) {
+          <article class="qa-message qa-assistant" [attr.aria-label]="store.copy().live">{{ s.activeText }}</article>
+        }
+      </div>
+
+      <div class="qa-composer">
+        <div class="qa-input-box">
+          <textarea class="qa-input" rows="2" maxlength="65536" [attr.aria-label]="store.copy().input"
+                    [placeholder]="store.copy().placeholder" [readOnly]="!store.editable()"
+                    [(ngModel)]="entry.text" (keydown)="onKeydown($event, s)"
+                    (compositionstart)="store.composingText(entry.thread, true)"
+                    (compositionend)="store.composingText(entry.thread, false)"
+                    (blur)="store.composingText(entry.thread, false)"></textarea>
+          @let primary = store.primary();
+          <button litIconButton class="qa-control" iconClass="qa-glyph" [iconSrc]="primary.icon" [label]="primary.label"
+                    [disabled]="primary.disabled" (click)="store.request(primary.operation, s)"></button>
+        </div>
+        <div class="qa-actions">
+          @for (action of store.tools(); track action.operation) {
+            <button litIconButton class="qa-control" iconClass="qa-glyph" [iconSrc]="action.icon" [label]="action.label"
+                    [disabled]="action.disabled" (click)="store.request(action.operation, s)"></button>
+          }
+          <span class="qa-spacer"></span>
+          @let context = store.context();
+          <span class="qa-context" role="img" [class.qa-context-known]="context.known"
+                [title]="context.label" [attr.aria-label]="context.label" [style.--qa-usage]="context.angle"></span>
+        </div>
+      </div>
+    </section>
+  }
+}

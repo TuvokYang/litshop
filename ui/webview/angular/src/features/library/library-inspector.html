@@ -1,0 +1,46 @@
+@let vm = inspector();
+<div class="library-inspector-head">
+  <b>{{vm.heading}}</b><span class="spacer"></span>
+  @if (vm.addOptions.length) {
+    <div #menuRoot class="dropdown library-add-menu" (focusout)="leave($event)" (keydown.escape)="dismiss($event)">
+      <button #trigger type="button" class="iconbtn" [title]="vm.addLabel" [attr.aria-label]="vm.addLabel" aria-haspopup="menu" [attr.aria-expanded]="store.menuOpen()" (click)="toggle()">
+        <img litIcon class="library-glyph" [src]="vm.addIcon">
+      </button>
+      @if (store.menuOpen()) {
+        <div class="popup" role="menu" (keydown)="moveFocus($event)" [attr.aria-label]="vm.addLabel">
+          @for (option of vm.addOptions; track option.label) {
+            <button #optionButton type="button" class="ghost" role="menuitem" (click)="store.dispatch(option.intent)">{{option.label}}</button>
+          }
+        </div>
+      }
+    </div>
+  }
+</div>
+<dl>
+  @for (field of vm.fields; track field.key) {
+    <dt>{{field.label}}</dt>
+    <dd class="library-field"><span class="library-value">{{field.value}}</span>
+      @if (field.edit; as edit) {
+        <button type="button" class="iconbtn" [title]="edit.label" [attr.aria-label]="edit.label" (click)="store.dispatch(edit.intent)"><img litIcon class="library-glyph" [src]="vm.editIcon"></button>
+      }
+    </dd>
+  }
+</dl>
+@if (vm.verification; as verification) {
+  <details class="library-verification">
+    <summary [title]="verification.original">{{verification.heading}}</summary>
+    <div class="library-verification-line">{{verification.original}}</div>
+    <div class="library-verification-line muted">{{verification.receipts}}</div>
+    @if (verification.recorded) { <div class="library-verification-line muted">{{verification.recorded}}</div> }
+  </details>
+}
+@if (vm.result; as result) {
+  <section class="library-verification library-result-summary"><div>{{result.heading}}</div>
+    <dl>@for (fact of result.facts; track fact.label) { <dt>{{fact.label}}</dt><dd class="library-value">{{fact.value}}</dd> }</dl>
+  </section>
+}
+@if (vm.counts.length) {
+  <div class="library-counts">@for (item of vm.counts; track item.icon) {
+    <span class="library-count" [title]="item.label" [attr.aria-label]="item.label"><img litIcon class="library-glyph" [src]="item.icon"><span>{{item.count}}</span></span>
+  }</div>
+}

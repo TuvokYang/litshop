@@ -1,0 +1,146 @@
+:host {
+  display: contents;
+}
+
+.lit-modal {
+  --lit-modal-width: 730px;
+  --lit-modal-height: 620px;
+  --lit-modal-render-width: min(var(--lit-modal-width), calc(100vw - 24px));
+  position: fixed;
+  inset: auto;
+  top: 50%;
+  left: clamp(calc(12px + var(--lit-modal-render-width) / 2), var(--lit-modal-center-x, 50vw), calc(100vw - 12px - var(--lit-modal-render-width) / 2));
+  transform: translate(-50%, -50%);
+  margin: 0;
+  box-sizing: border-box;
+  width: var(--lit-modal-render-width);
+  max-height: min(var(--lit-modal-height), calc(100vh - 24px));
+  max-height: min(var(--lit-modal-height), calc(100dvh - 24px));
+  min-width: 0;
+  padding: 0;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+  font: inherit;
+  box-shadow: none;
+}
+
+.lit-modal[data-size='compact'] {
+  --lit-modal-width: 520px;
+  --lit-modal-height: 470px;
+}
+
+.lit-modal[data-size='wide'] {
+  --lit-modal-width: 960px;
+  --lit-modal-height: 760px;
+}
+
+.lit-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.lit-modal::backdrop {
+  background: rgba(0, 0, 0, .18);
+}
+
+.lit-modal-header {
+  height: 35px;
+  min-height: 35px;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--sidebar, var(--surface));
+}
+
+.lit-modal-title {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lit-modal-close {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.lit-modal-close svg {
+  width: 14px;
+  height: 14px;
+}
+
+.lit-modal-body {
+  min-height: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.lit-modal-footer {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 12px;
+}
+
+.lit-modal-footer[hidden] {
+  display: none;
+}
+
+.lit-modal-action {
+  appearance: none;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: inherit;
+  background: var(--sidebar, var(--surface));
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  min-height: 26px;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+
+.lit-modal-apply {
+  background: var(--selected, var(--sidebar, var(--surface)));
+}
+
+.lit-modal-close:not(:disabled):hover,
+.lit-modal-action:not(:disabled):hover {
+  background: var(--com-hover, var(--hover));
+}
+
+.lit-modal button:focus-visible {
+  outline: 1px solid var(--muted);
+  outline-offset: 2px;
+}
+
+.lit-modal button:disabled {
+  cursor: default;
+  opacity: .5;
+}

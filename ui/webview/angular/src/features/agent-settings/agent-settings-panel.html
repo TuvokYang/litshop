@@ -1,0 +1,31 @@
+@let vm=store.view();
+<section class="agent-settings-surface" [attr.lang]="vm.lang">
+ <nav class="agent-settings-nav" [attr.aria-label]="vm.t.profile">
+ @for(item of vm.nav;track item.key){<button type="button" class="agent-settings-button" [class.selected]="item.active" [attr.aria-current]="item.active?'page':'false'" (click)="store.selectModule(item.key)">{{item.label}}</button>}
+ </nav>
+ <div class="agent-settings-detail">
+ @if(vm.module==='models'){<label class="agent-settings-search"><img litIcon [src]="searchIcon" class="agent-settings-icon"><input type="search" [attr.aria-label]="vm.t.search" [placeholder]="vm.t.search" [(ngModel)]="store.search"></label>}
+ <div litSettingsWholeRows class="agent-settings-list" [attr.data-module]="vm.module" [attr.aria-label]="vm.t[vm.module]">
+ @if(vm.module==='models'){
+  @for(profile of vm.profiles;track profile.id){<details litSettingsProfile [profile]="profile"></details>}
+  @if(vm.empty){<p class="agent-settings-muted agent-settings-empty">{{vm.empty}}</p>}
+  @if(vm.add;as add){<button litIconButton [iconSrc]="addIcon" iconClass="agent-settings-icon" [label]="add.label" class="agent-settings-button agent-settings-add" [disabled]="add.disabled" (click)="store.dispatch(add.action)"></button>}
+  @if(vm.bindings;as bindings){<details class="agent-settings-section"><summary>{{vm.t.roles}}</summary><div class="agent-binding-list">@for(binding of bindings;track binding.id){<div class="agent-binding-row"><span class="agent-role-tag">{{binding.role}}</span><span>{{binding.name}}</span>@if(binding.preferred){<small>{{binding.preferred}}</small>}@if(binding.unavailable){<small class="agent-settings-muted">{{binding.unavailable}}</small>}</div>}</div></details>}
+  @if(vm.showPolicy){<details class="agent-settings-section"><summary>{{vm.t.policy}}</summary><div class="agent-policy-body">
+    @if(vm.policy;as policy){<table class="agent-policy-table"><thead><tr><th></th><th>{{vm.t.inside}}</th><th>{{vm.t.outside}}</th><th>{{vm.t.mode}}</th></tr></thead><tbody>
+    @for(row of policy;track row.key){<tr><td>{{row.label}}</td>@for(cell of row.cells;track cell.scope){<td><input type="checkbox" [attr.aria-label]="cell.label" [checked]="cell.checked" [disabled]="cell.disabled" (click)="$event.preventDefault();store.dispatch(cell.action)">@if(cell.effective!==undefined){<span [class]="cell.effective?'effective-mark':'agent-settings-muted'" [title]="vm.t.effective">{{cell.effective?'●':'○'}}</span>}</td>}
+    <td>@if(row.mode;as mode){<select class="agent-policy-mode" [attr.aria-label]="mode.label" [disabled]="mode.disabled" [ngModel]="mode.value" (ngModelChange)="store.setPolicyMode(mode,$event)" (change)="$any($event.target).value=mode.value">@for(option of mode.options;track option.value){<option [value]="option.value" [disabled]="option.disabled">{{option.label}}</option>}</select>}</td></tr>}
+    </tbody></table>}@else{<small class="agent-settings-muted">{{vm.t.unavailable}}</small>}
+  </div></details>}
+ }@else if(vm.rules;as rules){
+  <div class="agent-resource-list">@for(layer of rules;track layer.key){<section class="agent-resource-group"><h4>{{layer.label}}</h4><small class="agent-settings-muted">{{layer.info}}</small>@for(rule of layer.rules;track $index){<div class="agent-resource-row"><div class="agent-rule-text">{{rule}}</div></div>}</section>}</div>
+ }@else{
+  <div class="agent-resource-list">@for(group of vm.groups;track group.key){<section class="agent-resource-group"><h4>{{group.label}}</h4>@if(!group.rows.length){<small class="agent-settings-muted">{{vm.t.unavailable}}</small>}
+  @for(row of group.rows;track row.key){<div class="agent-resource-row"><label class="agent-settings-check"><input type="checkbox" [attr.aria-label]="row.label" [checked]="row.checked" [disabled]="row.disabled" (click)="$event.preventDefault();store.dispatch(row.action)">{{row.label}}</label>@if(row.effective){<small class="effective-mark">{{row.effective}}</small>}@if(row.applied){<small class="agent-settings-muted">{{row.applied}}</small>}</div>}
+  </section>}@empty{<small class="agent-settings-muted">{{vm.t.unavailable}}</small>}</div>
+ }
+ @if(vm.pending;as pending){<section class="agent-review-card" role="group" [attr.aria-label]="vm.t.review"><header class="agent-review-heading"><strong>{{pending.title}}</strong><span class="agent-role-tag">{{pending.category}}</span></header>
+ @if(pending.target){<div class="agent-review-target">{{pending.target}}</div>}@if(pending.description){<div class="agent-review-description">{{pending.description}}</div>}
+ <div class="agent-settings-actions">@for(option of pending.options;track $index){<button type="button" class="agent-settings-button" [disabled]="option.disabled" (click)="store.dispatch(option.action)">{{option.label}}</button>}</div></section>}
+ </div></div>
+</section>

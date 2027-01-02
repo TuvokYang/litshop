@@ -9,8 +9,10 @@ async function main(){
   const independent=process.env.LITSHOP_PREVIEW_INDEPENDENT_CHATS;
   if(independent!==undefined&&independent!=='read'&&independent!=='create')throw Error('Invalid reviewed standalone chat opt-in');
   const shared=path.resolve(__dirname,'../../../ui/webview');
+  const angular=process.env.LITSHOP_PREVIEW_ANGULAR;
+  if(angular!==undefined&&angular!=='0'&&angular!=='1')throw Error('Invalid Angular preview opt-in');
   const compiler=path.resolve(__dirname,'../../vscode/node_modules/typescript/lib/tsc.js');
-  const preview=await openPreview({daemon,root,history:history==='1',independent,assets:path.join(shared,'dist'),watchSource:{root:shared,compiler,onBuild:ok=>{if(!ok)process.stderr.write('Preview assets kept last successful version.\n');}},port,visibleOrigin,diagnostics:process.env.LITSHOP_PREVIEW_DIAGNOSTICS==='1',locale:process.env.LITSHOP_PREVIEW_LOCALE==='en-US'?'en-US':'zh-CN'});
+  const preview=await openPreview({daemon,root,history:history==='1',independent,assets:path.join(shared,'dist'),...(angular==='1'?{angularAssets:path.join(shared,'angular/dist/browser')}:{}),watchSource:{root:shared,compiler,onBuild:ok=>{if(!ok)process.stderr.write('Preview assets kept last successful version.\n');}},port,visibleOrigin,diagnostics:process.env.LITSHOP_PREVIEW_DIAGNOSTICS==='1',locale:process.env.LITSHOP_PREVIEW_LOCALE==='en-US'?'en-US':'zh-CN'});
   process.stdout.write(`Litshop development preview: http://127.0.0.1:${preview.port}\n`);
   const stop=()=>{void preview.close().then(()=>process.exit(0),()=>process.exit(1));};process.once('SIGINT',stop);process.once('SIGTERM',stop);
 }
