@@ -1,9 +1,10 @@
 import {InjectionToken,computed,signal} from '@angular/core';
+import type {CapabilityProjection} from '../../capability-popover/capability-popover';
 import {deriveUsage} from '../../research-composer/composer-store';
 import {decodeHostMessage,formatTokens,type ResearchSnapshot} from '../../../../../src/contracts.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from '../../../../../src/coordinator-presentation.js';
 import type {StandaloneHistory} from '../../../../../src/chat-history-assembly.js';
-import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,validNativeTaskInput,type NativeTaskDisplay,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskOperation,type NativeTaskActionIntent} from './native-task-port.js';
+import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,validNativeTaskInput,type NativeTaskDisplay,type NativeTaskCapabilityDirectory,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskOperation,type NativeTaskActionIntent} from './native-task-port.js';
 import {NativeTaskTransport,connectNativeTask,type NativeTaskTransportEdge,type NativeTaskSelectionHint} from './native-task-transport.js';
 
 export interface TaskReadFenceHost{bindNativeTaskReadFence(fence:()=>((offerId:string|undefined)=>void)|undefined):()=>void}
@@ -76,6 +77,8 @@ export class NativeTaskOwnerService{
  private readonly locale=signal<Locale>('zh-CN');
  private readonly retainedResearch=signal<ResearchSnapshot|undefined>(undefined);
  private readonly usageOpen=signal(false);
+ private readonly capabilityPresentation=signal<CapabilityProjection|undefined>(undefined);
+ private capabilitySource?:NativeTaskCapabilityDirectory;
  private localEpoch=0;private highest=0;private consumed=0;private observed?:NativeTaskSnapshot;private destroyed=false;private composing=false;
  private poll?:ReturnType<typeof setTimeout>;private readonly releaseFence:()=>void;
  readonly view=computed(()=>{
@@ -89,7 +92,8 @@ export class NativeTaskOwnerService{
   // Retained historical counts are explicitly not live totals.
   const display=nativeDisplay(current?snapshot?.display:undefined,current?verified:undefined,loc);
   const labels={permission:l(loc,'自动授权','Auto authorize'),context:l(loc,'添加上下文','Add context'),attach:l(loc,'添加附件','Add attachment'),voice:l(loc,'语音输入','Voice input'),usage:l(loc,'上下文与统计','Context and statistics'),model:l(loc,'模型','Model'),thinking:l(loc,'思考','Thinking'),unavailable:l(loc,'当前会话未提供该能力','Not reported for this session'),quota:l(loc,'额度','Quota'),balance:l(loc,'余额','Balance')};
-  return {locale:loc,...display,usageOpen:this.usageOpen(),labels,local,scope:state&&p?{...state.local,selection:state.selection,revision:p.revision}:null,
+  const capabilityProjection=current&&snapshot?.capabilityDirectory?this.capabilityPresentation():undefined;
+  return {locale:loc,...display,capabilityProjection,capabilityScope:capabilityProjection?{owner:capabilityProjection.owner,revision:capabilityProjection.revision}:null,usageOpen:this.usageOpen(),labels,local,scope:state&&p?{...state.local,selection:state.selection,revision:p.revision}:null,
    visible:!!state,readOnly:!state?.inputSeen||!this.enabled()||state.physicalEpoch!==this.transport.epoch(),draft:d.text,busy,canConnect:permitted&&p!.canConnect,canClose:permitted&&p!.canClose,
    canSend:permitted&&p!.canSend&&validNativeTaskInput(d.text,state!.selection.kind),canStop:permitted&&p!.canStop,
    hint:state&&this.uncertain().has(state.local.actor)?l(loc,'操作结果未确认，请核对记录','Outcome unconfirmed; check history'):busy?l(loc,'等待状态更新','Waiting for status'):!p?l(loc,'当前未连接','Not connected'):p.canSend?l(loc,'Ctrl+Enter 发送','Ctrl+Enter Send'):'',
@@ -130,10 +134,20 @@ export class NativeTaskOwnerService{
   const old=this.selection(),key=actor(selection),sameActor=old?.local.actor===key&&old.physicalEpoch===physicalEpoch;
   if(!sameActor)this.newEpoch();
   const state:SelectionState={selection,binding:{},local:{epoch:this.localEpoch,actor:key},inputSeen:sameActor?old!.inputSeen:false,physicalEpoch,current};
-  if(!same(old?.selection,selection)||!sameActor)this.snapshot.set(null);
+  if(!same(old?.selection,selection)||!sameActor)this.invalidateProjection();
   this.selection.set(state);return state;
  }
- private invalidateProjection():void{this.snapshot.set(null);}
+ private clearCapabilityPresentation():void{this.capabilitySource=undefined;this.capabilityPresentation.set(undefined);}
+ private updateCapabilityPresentation(directory:NativeTaskCapabilityDirectory|undefined):void{
+  if(!directory){this.clearCapabilityPresentation();return;}
+  const prior=this.capabilityPresentation();
+  if(prior&&this.capabilitySource?.revision===directory.revision&&this.capabilitySource?.observation===directory.observation)return;
+  this.capabilitySource=directory;
+  // Local presentation revision, not an executable token. The physical
+  // owner/selection/action and directory observation were already checked.
+  this.capabilityPresentation.set({owner:prior?.owner??{},revision:(prior?.revision??0)+1,rows:directory.rows});
+ }
+ private invalidateProjection():void{this.snapshot.set(null);this.clearCapabilityPresentation();}
  /** The caller may retire the entire selected lane before changing mode. No
   * physical request in flight is discarded or retried by this operation. */
  unbind():boolean{
@@ -177,7 +191,7 @@ export class NativeTaskOwnerService{
   const sameActionRevision=next.projection.revision===this.highest;
   if((sameActionRevision&&!this.snapshot())||!nativeTaskSnapshotAdvances(this.observed,next))return false;
   if(sameActionRevision&&JSON.stringify(this.snapshot())===JSON.stringify(next))return true;
-  this.highest=next.projection.revision;this.observed=nativeTaskSnapshotWitness(this.observed,next);this.snapshot.set(next);
+  this.highest=next.projection.revision;this.observed=nativeTaskSnapshotWitness(this.observed,next);this.snapshot.set(next);this.updateCapabilityPresentation(next.capabilityDirectory);
   // The same logical input remains mounted through its later read revisions.
   // Do not replace SelectionState while the transport awaits select receipt.
   if(!state.inputSeen)this.selection.set({...state,inputSeen:true});
@@ -226,7 +240,7 @@ export class NativeTaskOwnerService{
  private schedulePoll(){this.stopPoll();this.poll=setTimeout(()=>{this.poll=undefined;if(!this.destroyed&&this.transport.running())this.refresh('poll');},2000);}
  dispose():void{
   if(this.destroyed)return;this.destroyed=true;this.stopPoll();this.releaseFence();this.transport.dispose();this.newEpoch();this.enabled.set(false);
-  this.selection.set(null);this.snapshot.set(null);this.observed=undefined;this.drafts.set(new Map());this.uncertain.set(new Set());this.pendingAction.set(null);this.selecting.set(false);
+  this.selection.set(null);this.invalidateProjection();this.observed=undefined;this.drafts.set(new Map());this.uncertain.set(new Set());this.pendingAction.set(null);this.selecting.set(false);
  }
 }
 export interface PreparedNativeTaskOwner{

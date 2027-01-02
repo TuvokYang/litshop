@@ -9,7 +9,7 @@ use anyhow::{ensure,Context as _,Result};
 use litshop_core::reader_assistant::ReaderAssistantKind;
 use serde::Deserialize;
 use serde_json::{Value,json};
-use std::{path::{Path,PathBuf},sync::{Arc,Weak}};
+use std::{path::{Path,PathBuf},sync::{Arc,Weak,atomic::{AtomicBool,Ordering}}};
 use uuid::Uuid;
 
 const MAX_INTENT_BYTES:usize=1024;
@@ -41,6 +41,45 @@ fn current_selection(owner:&Workbench)->Option<NativeReaderSelection>{
         else if owner.reader.is_none(){owner.publication.as_ref()?.native_translation_selection()}
         else{None}?;
     (owner.reader_assistant_current_source().as_ref()==Some(&current.selection.source)).then_some(current)
+}
+
+/// The actual native PDF/publication selection controls hold this same exact
+/// owner/view witness. It is never serialized and does not launch a worker
+/// until the existing native dialog is opened by that control's click.
+/// A clone shares its one-use flag, so a retained old rendered action cannot
+/// open a second dialog even after the first modal has closed.
+#[derive(Clone)]
+pub(super) struct NativeReaderAssistantHandoff{
+    root:PathBuf,owner:Weak<()>,selection:NativeReaderSelection,purpose:ReaderAssistantKind,live:Arc<AtomicBool>,
+}
+impl NativeReaderAssistantHandoff{
+    fn bound(root:&Path,owner:&Arc<()>,selection:NativeReaderSelection,purpose:ReaderAssistantKind)->Self{
+        Self{root:root.to_owned(),owner:Arc::downgrade(owner),selection,purpose,live:Arc::new(AtomicBool::new(true))}
+    }
+    /// Read the currently active exact native reader, without a filesystem
+    /// or provider operation in the render path. Expected selection is the
+    /// same typed selection from the PDF/publication button's render.
+    pub(super) fn capture(owner:&Workbench,expected:&Selection,purpose:ReaderAssistantKind)->Option<Self>{
+        let selection=current_selection(owner).filter(|actual|&actual.selection==expected)?;
+        Some(Self::bound(&owner.root,&owner.library_open_epoch,selection,purpose))
+    }
+    fn take(&self,root:&Path,owner:&Arc<()>,current:Option<NativeReaderSelection>)->Option<Selection>{
+        if !self.live.swap(false,Ordering::AcqRel)||root!=self.root||
+            self.owner.upgrade().is_none_or(|value|!Arc::ptr_eq(&value,owner))||
+            current.as_ref()!=Some(&self.selection){return None;}
+        Some(self.selection.selection.clone())
+    }
+    /// Real GPUI owner click. Stale actions are ignored, not retried;
+    /// an actual native dialog creation failure still reaches its Notify.
+    pub(super) fn open(&self,owner:&mut Workbench,window:&mut gpui::Window,cx:&mut gpui::Context<Workbench>)->Result<bool>{
+        if !window.is_window_active()||crate::owned_dialog::active(window,cx){
+            self.live.store(false,Ordering::Release);return Ok(false);
+        }
+        let current=current_selection(owner);
+        let Some(selection)=self.take(&owner.root,&owner.library_open_epoch,current)else{return Ok(false);};
+        owner.open_reader_assistant(selection,self.purpose,window,cx)?;
+        Ok(true)
+    }
 }
 
 #[derive(Deserialize)]
@@ -123,8 +162,13 @@ impl NativeReaderTranslationBridge{
         self.check_owner(&owner.root,&owner.library_open_epoch)?;
         ensure!(window.is_window_active()&&!crate::owned_dialog::active(window,cx),"Reader translation owner surface unavailable");
         let current=current_selection(owner);
-        let selection=self.consume(&owner.root,&owner.library_open_epoch,current,raw)?;
-        owner.open_reader_assistant(selection,ReaderAssistantKind::Translation,window,cx)
+        let selection=self.consume(&owner.root,&owner.library_open_epoch,current.clone(),raw)?;
+        // Same actual document owner and typed handoff as the native PDF
+        // and publication selection controls. No second provider path.
+        let current=current.filter(|actual|actual.selection==selection).context("Reader translation selection expired")?;
+        let handoff=NativeReaderAssistantHandoff::bound(&owner.root,&owner.library_open_epoch,current,ReaderAssistantKind::Translation);
+        ensure!(handoff.open(owner,window,cx)?,"Reader translation selection expired");
+        Ok(())
     }
 }
 
@@ -140,6 +184,28 @@ mod tests{
         Ok(NativeReaderSelection{view,selection:Selection::new(source,anchor,"Owner selected text".into())?})
     }
     fn intent(s:&Value)->Result<Vec<u8>>{Ok(serde_json::to_vec(&json!({"version":s["version"],"scope":s["scope"],"epoch":s["epoch"],"selection":s["selection"],"command":{"kind":"open-translation"}}))?)}
+    #[test]fn native_reading_handoff_consumes_exact_root_owner_view_and_purpose_once()->Result<()>{
+        let tmp=tempfile::tempdir()?;let root=tmp.path().canonicalize()?;let other=tmp.path().join("other");
+        let owner=Arc::new(());let replacement=Arc::new(());
+        let selection=fixture_selection(NativeReaderSelectionView::Pdf{open_serial:4,selection_token:1,page:1})?;
+        let same_text_new_view=NativeReaderSelection{view:NativeReaderSelectionView::Pdf{open_serial:4,selection_token:2,page:1},selection:selection.selection.clone()};
+        for purpose in [ReaderAssistantKind::Translation,ReaderAssistantKind::Conversation,ReaderAssistantKind::Summary]{
+            let offer=NativeReaderAssistantHandoff::bound(&root,&owner,selection.clone(),purpose);
+            assert!(offer.purpose==purpose);
+            let retained=offer.clone();
+            assert!(offer.take(&root,&owner,Some(selection.clone()))==Some(selection.selection.clone()));
+            assert!(retained.take(&root,&owner,Some(selection.clone())).is_none());
+            let wrong_root=NativeReaderAssistantHandoff::bound(&root,&owner,selection.clone(),purpose);
+            assert!(wrong_root.take(&other,&owner,Some(selection.clone())).is_none());
+            assert!(wrong_root.take(&root,&owner,Some(selection.clone())).is_none());
+            let wrong_owner=NativeReaderAssistantHandoff::bound(&root,&owner,selection.clone(),purpose);
+            assert!(wrong_owner.take(&root,&replacement,Some(selection.clone())).is_none());
+            assert!(wrong_owner.take(&root,&owner,Some(selection.clone())).is_none());
+            let stale=NativeReaderAssistantHandoff::bound(&root,&owner,selection.clone(),purpose);
+            assert!(stale.take(&root,&owner,Some(same_text_new_view.clone())).is_none());
+            assert!(stale.take(&root,&owner,Some(selection.clone())).is_none());
+        }Ok(())
+    }
     #[test]fn translation_intent_is_closed_and_contains_no_selection_or_provider_authority()->Result<()>{
         let tmp=tempfile::tempdir()?;let root=tmp.path().canonicalize()?;let owner=Arc::new(());
         let mut bridge=NativeReaderTranslationBridge::bound(&root,&owner,"a".repeat(64),7)?;

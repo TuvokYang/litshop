@@ -1,6 +1,6 @@
 //! Closed JSON projection for display-only telemetry supplied by the trusted
 //! STA task owner. This module has no WebView/permission or mutation access.
-use crate::protocol::{TaskDisplay,TaskDisplayContext,TaskDisplayCapabilities};
+use crate::protocol::{TaskDisplay,TaskDisplayContext,TaskDisplayCapabilities,TaskCapabilityDirectory,TaskCapabilityRow};
 use serde_json::{Map,Value};
 fn only(object:&Map<String,Value>,allowed:&[&str])->bool{object.keys().all(|key|allowed.contains(&key.as_str()))}
 fn optional<T>(object:&Map<String,Value>,key:&str,decode:impl FnOnce(&Value)->Option<T>)->Option<Option<T>>{
@@ -28,11 +28,31 @@ pub(super) fn decode(value:&Value)->Option<TaskDisplay>{
   rounds:optional(p,"rounds",Value::as_u64)?,tool_calls:optional(p,"toolCalls",Value::as_u64)?,
   average_wall_tps:optional(p,"averageWallTps",Value::as_f64)?,capabilities:optional(p,"capabilities",capabilities)?,cache_warning:optional(p,"cacheWarning",Value::as_bool)?})
 }
+pub(super) fn decode_directory(value:&Value)->Option<TaskCapabilityDirectory>{
+ let p=value.as_object()?;
+ if p.len()!=3||!only(p,&["revision","observation","rows"]){return None}
+ let raw=p.get("rows")?.as_array()?;if raw.len()>1152{return None}
+ let mut rows=Vec::with_capacity(raw.len());
+ for v in raw{
+  let r=v.as_object()?;
+  if r.len()!=4||!only(r,&["kind","title","description","loaded"]){return None}
+  rows.push(TaskCapabilityRow{kind:text(r.get("kind")?)?,title:text(r.get("title")?)?,description:text(r.get("description")?)?,loaded:r.get("loaded")?.as_bool()?});
+ }
+ Some(TaskCapabilityDirectory{revision:p.get("revision")?.as_u64()?,observation:p.get("observation")?.as_u64()?,rows})
+}
 #[cfg(test)]mod tests{
  use super::*;use crate::protocol::{TaskProjection,NativeTaskSelection};
  use serde_json::json;
  fn projection()->TaskProjection{
   TaskProjection::checked(7,NativeTaskSelection::Independent{chat_id:"12345678-aaaa-bbbb-cccc-123456789abc".into(),catalog_revision:"1".into()},"independent".into(),false,true,false,true).unwrap()
+ }
+ #[test]fn exact_directory_json_is_not_an_action_capability(){
+  let directory=json!({"revision":7,"observation":1,"rows":[{"kind":"workflow","title":"Review","description":"Frozen process","loaded":false}]});
+  assert!(projection().with_capability_directory(decode_directory(&directory).unwrap()).is_some());
+  for key in ["profileId","permission","toolSchema","path"]{let mut bad=directory.clone();bad["rows"][0][key]=json!("private");assert!(decode_directory(&bad).is_none());}
+  let mut bad=directory.clone();bad["rows"][0]["loaded"]=Value::Null;assert!(decode_directory(&bad).is_none());
+  let mut bad=directory.clone();bad["canSend"]=json!(true);assert!(decode_directory(&bad).is_none());
+  let mut bad=directory;bad["rows"][0]["description"]=json!("/home/private");assert!(projection().with_capability_directory(decode_directory(&bad).unwrap()).is_none());
  }
  #[test]fn exact_json_shape_omits_unknown_and_preserves_zero(){
   let wire=json!({"revision":7,"runtimeRevision":"42","model":"GPT 6.3","rounds":0,

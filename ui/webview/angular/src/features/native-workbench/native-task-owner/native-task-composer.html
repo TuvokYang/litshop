@@ -15,7 +15,7 @@
      <div class="composer-actions">
       <button litIconButton iconSrc="icons/at-sign.svg" [label]="vm.labels.context" [title]="vm.labels.unavailable" disabled></button>
       <button litIconButton iconSrc="icons/add.svg" [label]="vm.labels.attach" [title]="vm.labels.unavailable" disabled></button>
-      @for(mount of [local];track mount.epoch){<lit-capability-popover [scope]="null" [locale]="vm.locale" />}
+      @for(mount of [local];track mount.epoch){<lit-capability-popover [scope]="vm.capabilityScope" [projection]="vm.capabilityProjection" [locale]="vm.locale" />}
       <small class="hint" role="status">{{vm.hint}}</small><span class="spacer"></span>
       <button litIconButton iconSrc="icons/mic.svg" [label]="vm.labels.voice" [title]="vm.labels.unavailable" disabled></button>
       <button litIconButton [iconSrc]="vm.sendIcon" [label]="vm.sendLabel" [disabled]="!vm.sendEnabled" (click)="service.dispatch(vm.scope,vm.sendOperation)"></button>

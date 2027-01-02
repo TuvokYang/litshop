@@ -14,6 +14,10 @@ export interface ReaderSelectionTicket {
 }
 type Presented={readonly ticket:ReaderSelectionTicket;readonly reader:NativeReaderProjection};
 export type ReaderAdmission='admitted'|'rejected'|'unavailable';
+// Native admission expires after 10s. Leave a small transport grace period,
+// then retire exactly that one request; no replay or restored choices.
+const OPEN_RECEIPT_MS=12_000;
+const OPEN_NOTICE_MS=8_000;
 
 @Injectable()
 export class NativeReaderStore {
@@ -24,6 +28,9 @@ export class NativeReaderStore {
  private readonly ownerEpoch=signal(0);
  private readonly lastAdmission=signal<ReaderAdmission|null>(null);
  private readonly openingState=signal(false);
+ private readonly noticeState=signal<Exclude<ReaderAdmission,'admitted'>|null>(null);
+ private receiptTimer?:ReturnType<typeof setTimeout>;
+ private noticeTimer?:ReturnType<typeof setTimeout>;
  private serial=0;
  private requests=0;
  private read?:ReaderSelectionTicket;
@@ -34,6 +41,7 @@ export class NativeReaderStore {
  readonly readinessEpoch=this.ownerEpoch.asReadonly();
  readonly admission=this.lastAdmission.asReadonly();
  readonly opening=this.openingState.asReadonly();
+ readonly notice=this.noticeState.asReadonly();
  /** Presentation-only. Do not show or persist opaque ticket coordinates,
   * manifest paths, actual attachment IDs or an inferred Open success. */
  readonly view=computed(()=>{
@@ -49,12 +57,9 @@ export class NativeReaderStore {
   const edge=decodeNativeReaderEdge(raw);if(!edge)return;
   if(edge.type==='workbench.reader.result'){
    if(this.pending!==edge.requestId)return;
-   this.pending=undefined;this.openingState.set(false);
-   // "admitted" only means the owner consumed the native open request. It is
-   // not a verified loaded PDF/HTML page, nor permission to reopen.
-   this.lastAdmission.set(edge.outcome);return;
+   this.settle(edge.requestId,edge.outcome);return;
   }
-  this.state.set(null);this.pending=undefined;this.openingState.set(false);this.lastAdmission.set(null);
+  this.state.set(null);this.clearPending();this.lastAdmission.set(null);this.clearNotice();
   if(this.ownerEpoch()===Number.MAX_SAFE_INTEGER){this.ready.set(false);this.read=undefined;return;}
   this.ownerEpoch.update(n=>n+1);this.ready.set(edge.type==='workbench.reader.ready');
  }
@@ -62,7 +67,7 @@ export class NativeReaderStore {
   * read (including navigation, pagination and failed selection), as the
   * native physical read route retires the prior reader admission. */
  invalidateBeforeRead():void{
-  this.read=undefined;this.state.set(null);this.pending=undefined;this.openingState.set(false);this.lastAdmission.set(null);
+  this.read=undefined;this.state.set(null);this.clearPending();this.lastAdmission.set(null);this.clearNotice();
  }
  /** Bind the real list select intent before the embedding owner starts I/O.
   * Even when reader is unavailable the ordinary metadata selection can
@@ -111,12 +116,32 @@ export class NativeReaderStore {
   if(!event.isTrusted||!p||serial!==p.ticket.serial||p.reader.defaultHandle===undefined)return false;
   return this.issue(p,p.reader.defaultHandle);
  }
+ private clearPending():void{
+  if(this.receiptTimer!==undefined)clearTimeout(this.receiptTimer);
+  this.receiptTimer=undefined;this.pending=undefined;this.openingState.set(false);
+ }
+ private clearNotice():void{
+  if(this.noticeTimer!==undefined)clearTimeout(this.noticeTimer);
+  this.noticeTimer=undefined;this.noticeState.set(null);
+ }
+ private settle(requestId:number,outcome:ReaderAdmission):void{
+  if(this.disposed||this.pending!==requestId)return;
+  this.clearPending();this.clearNotice();
+  // Admission is not a verified loaded page. On transport uncertainty the
+  // user may make a fresh selection, never replay the retired wire.
+  this.lastAdmission.set(outcome);
+  if(outcome!=='admitted'){
+   this.noticeState.set(outcome);
+   this.noticeTimer=setTimeout(()=>{this.noticeTimer=undefined;this.noticeState.set(null);},OPEN_NOTICE_MS);
+  }
+ }
  private issue(p:Presented,handle:string):boolean{
   if(this.disposed||!this.port||this.state()!==p||!this.ready()||p.ticket.ownerEpoch!==this.ownerEpoch()||
    this.pending!==undefined||this.requests>=Number.MAX_SAFE_INTEGER)return false;
   const wire=nativeReaderOpen(p.reader,handle,this.requests+1);if(!wire)return false;
-  this.requests++;this.state.set(null);this.pending=wire.requestId;this.openingState.set(true);this.lastAdmission.set(null);
-  try{this.port.postMessage(wire);}catch{/* uncertain admission, never retry */}
+  this.requests++;this.state.set(null);this.clearNotice();this.pending=wire.requestId;this.openingState.set(true);this.lastAdmission.set(null);
+  this.receiptTimer=setTimeout(()=>this.settle(wire.requestId,'unavailable'),OPEN_RECEIPT_MS);
+  try{this.port.postMessage(wire);}catch{this.settle(wire.requestId,'unavailable');}
   return true;
  }
 }

@@ -157,18 +157,55 @@ impl TaskDisplay{
   true
  }
 }
+// Directory is independent of the action projection and runtime modalities.
+const MAX_DIRECTORY_ROWS:usize=1152;
+const MAX_DIRECTORY_TEXT:usize=128*1024;
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct TaskCapabilityRow{pub(crate) kind:String,pub(crate) title:String,pub(crate) description:String,pub(crate) loaded:bool}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct TaskCapabilityDirectory{pub(crate) revision:u64,pub(crate) observation:u64,pub(crate) rows:Vec<TaskCapabilityRow>}
+fn public_capability_text(s:&str)->bool{
+    if s.is_empty()||s!=s.trim()||s.len()>1024||s.chars().any(|c|c.is_control()||matches!(c,
+        '\u{00ad}'|'\u{034f}'|'\u{061c}'|'\u{180e}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'|'\u{e0000}'..='\u{e007f}')){return false}
+    // The actual catalog already applies portable-path and ResultGuard checks.
+    // Also deny obvious raw credentials/local locators at this closed wire.
+    let lower=s.to_ascii_lowercase();
+    if ["file:","~/","~\\","$home","${home}","$userprofile","${userprofile}","%userprofile%","%appdata%","%localappdata%","http://localhost","https://localhost","http://127.0.0.1","https://127.0.0.1","http://[::1]","https://[::1]"].iter().any(|p|lower.contains(p)){return false}
+    if s.split(|c:char|c.is_whitespace()||matches!(c,'"'|'\''|'`'|'('|')'|'['|']'|'{'|'}'|'='|','|';'|'：'|'，'|'（'|'）')).any(|t|{
+        let b=t.as_bytes();
+        (t.starts_with('/')&&b.len()>1)||(t.starts_with("\\")&&b.len()>1)||
+        b.len()>2&&b[0].is_ascii_alphabetic()&&b[1]==b':'&&matches!(b[2],b'/'|b'\\')
+    }){return false}
+    !lower.split(|c:char|!c.is_ascii_alphanumeric()&&!matches!(c,'_'|'-')).any(|token|
+        [("sk-proj-",24),("sk-",20),("sk_",20),("aiza",20),("ghp_",30),("gho_",30),("github_pat_",30),("xoxb-",20),("akia",16)].iter().any(|(prefix,n)|token.strip_prefix(prefix).is_some_and(|tail|tail.len()>=*n)))
+}
+impl TaskCapabilityDirectory{
+ fn valid(&self,revision:u64)->bool{
+  if self.revision!=revision||!safe(revision)||!safe(self.observation)||self.rows.len()>MAX_DIRECTORY_ROWS{return false}
+  let mut bytes=0usize;
+  for row in &self.rows{
+   if !matches!(row.kind.as_str(),"mcp"|"subagent"|"skill"|"workflow")||!public_capability_text(&row.title)||!public_capability_text(&row.description){return false}
+   bytes=match bytes.checked_add(row.title.len()).and_then(|n|n.checked_add(row.description.len())){Some(n) if n<=MAX_DIRECTORY_TEXT=>n,_=>return false};
+  }
+  true
+ }
+}
 #[derive(Clone,Debug,PartialEq)]
-pub(crate) struct TaskProjection{pub(crate) revision:u64,pub(crate) selection:NativeTaskSelection,pub(crate) kind:String,pub(crate) connect:bool,pub(crate) send:bool,pub(crate) stop:bool,pub(crate) close:bool,pub(crate) display:Option<TaskDisplay>}
+pub(crate) struct TaskProjection{pub(crate) revision:u64,pub(crate) selection:NativeTaskSelection,pub(crate) kind:String,pub(crate) connect:bool,pub(crate) send:bool,pub(crate) stop:bool,pub(crate) close:bool,pub(crate) display:Option<TaskDisplay>,pub(crate) capability_directory:Option<TaskCapabilityDirectory>}
 impl TaskProjection{
  pub(crate) fn checked(revision:u64,selection:NativeTaskSelection,kind:String,connect:bool,send:bool,stop:bool,close:bool)->Option<Self>{
   let kind_ok=match &selection{NativeTaskSelection::Coordinator{..}=>kind=="coordinator",NativeTaskSelection::Independent{..}=>kind=="independent",
     NativeTaskSelection::Task{..}=>matches!(kind.as_str(),"manual"|"pending_task"|"running_task")};
   if !safe(revision)||!kind_ok||matches!(kind.as_str(),"pending_task"|"running_task")&&(connect||send||stop||close)
-   ||connect&&(!matches!(kind.as_str(),"coordinator"|"manual"|"independent")||send||stop||close){return None}Some(Self{revision,selection,kind,connect,send,stop,close,display:None})
+   ||connect&&(!matches!(kind.as_str(),"coordinator"|"manual"|"independent")||send||stop||close){return None}Some(Self{revision,selection,kind,connect,send,stop,close,display:None,capability_directory:None})
  }
  pub(crate) fn with_display(mut self,display:TaskDisplay)->Option<Self>{
   if self.connect||matches!(self.kind.as_str(),"pending_task"|"running_task")||!display.valid(self.revision){return None}
   self.display=Some(display);Some(self)
+ }
+ pub(crate) fn with_capability_directory(mut self,directory:TaskCapabilityDirectory)->Option<Self>{
+  if self.connect||self.kind=="pending_task"||!directory.valid(self.revision){return None}
+  self.capability_directory=Some(directory);Some(self)
  }
  fn same_authority(&self,other:&Self)->bool{
   self.revision==other.revision&&self.selection==other.selection&&self.kind==other.kind&&self.connect==other.connect&&self.send==other.send&&self.stop==other.stop&&self.close==other.close
@@ -177,7 +214,7 @@ impl TaskProjection{
 }
 #[derive(Default)]
 pub(crate) struct TaskProjectionGate{
- offered:Option<(u64,NativeTaskSelection,String)>,confirmed:bool,last_offered:Option<(u64,NativeTaskSelection,String)>,selected_serial:u64,publication:Option<TaskProjection>,last:Option<TaskProjection>,last_display:Option<TaskDisplay>,consumed_revision:u64,last_request:u64,
+ offered:Option<(u64,NativeTaskSelection,String)>,confirmed:bool,last_offered:Option<(u64,NativeTaskSelection,String)>,selected_serial:u64,publication:Option<TaskProjection>,last:Option<TaskProjection>,last_display:Option<TaskDisplay>,last_directory:Option<TaskCapabilityDirectory>,consumed_revision:u64,last_request:u64,
 }
 impl TaskProjectionGate{
  pub(crate) fn clear(&mut self){self.offered=None;self.confirmed=false;self.publication=None;}
@@ -203,12 +240,15 @@ impl TaskProjectionGate{
   self.confirmed&&self.offered.as_ref().is_some_and(|(s,sel,_)|*s==serial&&*sel==p.selection)&&p.revision>self.consumed_revision&&
   self.last.as_ref().is_none_or(|last|p.revision>last.revision||p.same_authority(last))&&
   p.display.as_ref().is_none_or(|next|next.valid(p.revision)&&!p.connect&&!matches!(p.kind.as_str(),"pending_task"|"running_task")&&
-   self.last_display.as_ref().filter(|old|old.revision==p.revision).is_none_or(|old|next.runtime()>old.runtime()||next==old))
+   self.last_display.as_ref().filter(|old|old.revision==p.revision).is_none_or(|old|next.runtime()>old.runtime()||next==old))&&
+  p.capability_directory.as_ref().is_none_or(|next|next.valid(p.revision)&&!p.connect&&p.kind!="pending_task"&&
+   self.last_directory.as_ref().filter(|old|old.revision==p.revision).is_none_or(|old|next.observation>old.observation||next==old))
  }
  pub(crate) fn publish(&mut self,p:TaskProjection,serial:u64)->bool{
   if !self.can_publish(&p,serial){return false}
-  if self.last.as_ref().is_none_or(|old|old.revision!=p.revision){self.last_display=None;}
+  if self.last.as_ref().is_none_or(|old|old.revision!=p.revision){self.last_display=None;self.last_directory=None;}
   if let Some(display)=p.display.as_ref(){self.last_display=Some(display.clone());}
+  if let Some(directory)=p.capability_directory.as_ref(){self.last_directory=Some(directory.clone());}
   self.last=Some(p.clone());self.publication=Some(p);true
  }
  pub(crate) fn matches(&self,request:&NativeTaskRequest,serial:u64)->bool{
@@ -239,6 +279,39 @@ impl TaskProjectionGate{
     context:Some(TaskDisplayContext{used:100,size:200,tools:Some(20),conversation:None,system_prompt:Some(10),mcp:None,unclassified:Some(70)}),
     rounds:Some(0),tool_calls:Some(3),average_wall_tps:Some(23.5),
     capabilities:Some(TaskDisplayCapabilities{text:true,image:false,embedded_resource:true,audio:false}),cache_warning:Some(false)}
+ }
+ fn directory(revision:u64,observation:u64)->TaskCapabilityDirectory{
+  TaskCapabilityDirectory{revision,observation,rows:vec![
+   TaskCapabilityRow{kind:"mcp".into(),title:"Search papers".into(),description:"Frozen search tool".into(),loaded:true},
+   TaskCapabilityRow{kind:"skill".into(),title:"Read paper".into(),description:"Workspace review skill".into(),loaded:false}]}
+ }
+ #[test]fn directory_observation_is_read_only_and_retraction_retains_fence(){
+  let selection=parse_task_selection(selection().as_bytes()).unwrap();let mut gate=TaskProjectionGate::default();
+  assert!(gate.offer_selection(selection.clone(),2,OFFER));assert!(gate.confirm_offer(&selection,2,OFFER));
+  let base=TaskProjection::checked(4,selection.clone(),"independent".into(),false,true,false,true).unwrap();
+  let initial=base.clone().with_capability_directory(directory(4,1)).unwrap();
+  assert!(gate.publish(initial.clone(),2));let higher=base.clone().with_capability_directory(directory(4,3)).unwrap();assert!(gate.publish(higher,2));
+  assert!(!gate.publish(initial,2));assert!(gate.publish(base.clone(),2)); // unavailable, not a fabricated empty list
+  assert!(!gate.publish(base.clone().with_capability_directory(directory(4,2)).unwrap(),2));
+  let empty=TaskCapabilityDirectory{revision:4,observation:4,rows:vec![]};assert!(gate.publish(base.clone().with_capability_directory(empty).unwrap(),2));
+  let request=NativeTaskRequest::Intent{request_id:1,revision:4,operation:NativeTaskOperation::Send};
+  assert!(gate.offer_request(&request,2));assert!(gate.admit(&request,2));
+  assert!(!gate.publish(base.with_capability_directory(directory(4,5)).unwrap(),2));
+ }
+ #[test]fn directory_shape_bounds_and_never_adds_running_task_rights(){
+  let selection=NativeTaskSelection::Task{project_id:"12345678-aaaa-bbbb-cccc-123456789abc".into(),generation:"1".into(),view_revision:1,task_id:"12345678-aaaa-bbbb-cccc-123456789abd".into(),task_revision:"1".into()};
+  let running=TaskProjection::checked(1,selection.clone(),"running_task".into(),false,false,false,false).unwrap();
+  let shown=running.clone().with_capability_directory(directory(1,1)).unwrap();
+  for op in [NativeTaskOperation::Connect,NativeTaskOperation::Send,NativeTaskOperation::Stop,NativeTaskOperation::Close]{assert!(!shown.permits(1,op))}
+  assert!(TaskProjection::checked(1,selection.clone(),"pending_task".into(),false,false,false,false).unwrap().with_capability_directory(directory(1,1)).is_none());
+  let valid=directory(1,1);for bad in ["", "/home/private", "C:\\Users\\secret", "file:///private", "sk-proj-SyntheticToken0123456789Secret"]{
+   let mut d=valid.clone();d.rows[0].description=bad.into();assert!(running.clone().with_capability_directory(d).is_none());
+  }
+  let mut bad=valid.clone();bad.rows[0].kind="tool".into();assert!(running.clone().with_capability_directory(bad).is_none());
+  let mut bad=valid.clone();bad.rows=vec![bad.rows[0].clone();MAX_DIRECTORY_ROWS+1];assert!(running.clone().with_capability_directory(bad).is_none());
+  let mut bad=valid.clone();bad.rows=vec![TaskCapabilityRow{kind:"skill".into(),title:"a".repeat(1024),description:"b".repeat(1024),loaded:false};65];assert!(running.clone().with_capability_directory(bad).is_none());
+  let mut bad=valid.clone();bad.observation=0;assert!(running.clone().with_capability_directory(bad).is_none());
+  let mut bad=valid;bad.revision=2;assert!(running.with_capability_directory(bad).is_none());
  }
  #[test]fn display_is_bounded_separate_and_cannot_rearm_consumed_authority(){
   let sel=parse_task_selection(selection().as_bytes()).unwrap();let mut g=TaskProjectionGate::default();

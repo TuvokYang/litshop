@@ -73,4 +73,21 @@ describe('Native reference activation through actual Angular owner and adapter',
   expect(f.requests.filter(r=>r.route==='library/select')).toHaveLength(2);
   expect(f.workbench.libraryReference({intent:current.intent,event:trust},current.epoch)).toBe(false);
  });
+ it('lost native open receipt releases the actual workbench and shows only a short unconfirmed status',async()=>{
+  const f=mount();await f.workbench.start();const current=shown(f.workbench);
+  vi.useFakeTimers();
+  try{
+   expect(f.workbench.libraryReference({intent:current.intent,event:trust},current.epoch)).toBe(true);
+   await vi.waitFor(()=>expect(f.sent).toHaveLength(1));
+   expect(f.workbench.busy()).toBe(true);
+   await vi.advanceTimersByTimeAsync(12000);
+   expect(f.workbench.busy()).toBe(false);
+   expect(f.workbench.readerNotice()).toContain('未确认');
+   expect(f.reader.view()).toBeNull();
+   f.result(1);expect(f.workbench.readerNotice()).toContain('未确认');
+   await vi.advanceTimersByTimeAsync(8000);
+   expect(f.workbench.readerNotice()).toBeNull();expect(f.sent).toHaveLength(1);
+  }finally{vi.useRealTimers();}
+ });
+
 });

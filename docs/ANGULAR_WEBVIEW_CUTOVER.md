@@ -17,10 +17,10 @@ Angular 是唯一目标 WebView 前端，不永久维护两套 renderer。保留
 | 研究进度、交接、引用证据 | research-owner | VS Code SharedResearchBridge；精确回执与项目范围 |
 | 研究 Agent | native-research-owner | VS Code NativeResearchBridge，运行/暂停/图与核验 owner |
 | 独立对话 | independent-owner | NativeIndependentBridge，实际独立会话 |
-| Agent 配置 | settings-owner | NativeAgentSettingsBridge，角色更改审查 |
+| Agent 配置（VS Code / 独立原生窗口） | settings-owner / native-settings-window-owner | NativeAgentSettingsBridge，严格窗口绑定；新增、编辑、删除及角色调整交由原有原生确认表单；配置页现有表单仍待完整 Angular 迁移 |
 | 助手归档历史 | quick-history-owner | QuickAssistantHistoryBridge，只读归档 |
-| 私有原生工作台 | native-workbench-owner | WebView2 私有 owner，实际读取、任务操作、菜单和通知；与原生宿主分支的正常合并仍待验收 |
-| 私有原生阅读器 | native-reader-owner | WebView2 private canonical browser.html/精确一次性附件凭据，不是普通 HTTP 预览 |
+| 私有原生工作台 | native-workbench-owner | WebView2 私有 owner，实际读取、任务操作、菜单和通知；与原生宿主分支已正常合并；真实原生运行验收仍待完成 |
+| 私有原生阅读器 | native-reader-owner | WebView2 private canonical browser.html/精确一次性附件/笔记凭据；真实点击恢复上次阅读视图，不是普通 HTTP 预览 |
 | 浮动阅读助手 | QuickAssistant mount | 原生阅读器 owner，翻译与助手命令分离 |
 | 成果预览 | ArtifactPanel | 实际 owner 凭据、SHA-256、静态受限 HTML 或 SVG；交互 HTML/JS 需明确隔离执行边界 |
 

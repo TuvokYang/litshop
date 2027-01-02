@@ -84,6 +84,10 @@ export class BrowserWorkbenchStore {
  readonly mode=this.liveMode.asReadonly();
  readonly caps=this.capabilities.asReadonly();
  readonly busy=computed(()=>!!this.settingsLease()||this.requestBusy()||!!this.nativeTask?.pending()||this.mode()==='library'&&(this.library.status()==='loading'||!!this.nativeReader?.opening()));
+ readonly readerNotice=computed(()=>{
+  const n=this.nativeReader?.notice();if(!n)return null;
+  return this.locale()==='en-US'?(n==='rejected'?'Document could not be opened. Select again.':'Document open was not confirmed. Select again.'):(n==='rejected'?'未能打开文献，请重新选择。':'未确认文献已打开，请重新选择。');
+ });
  readonly canOpenReference=computed(()=>this.mode()==='library'&&this.caps()?.libraryTree===true&&
   this.nativeReader?.connected()===true&&typeof (this.backend as {selectItemFromUser?:unknown}).selectItemFromUser==='function');
  readonly locale=this.currentLocale.asReadonly();

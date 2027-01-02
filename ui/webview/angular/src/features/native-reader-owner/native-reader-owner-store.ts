@@ -37,6 +37,11 @@ export class NativeReaderOwnerStore{
  readonly referenceAvailable=computed(()=>this.reader.connected());
  readonly status=computed(()=>({busy:this.loading()||this.reader.opening(),error:this.failure(),loaded:!!this.heldPage(),locale:this.currentLocale()}));
  readonly notifications=this.errorOutput.asObservable();
+ readonly readerNotice=computed(()=>{
+  const n=this.reader.notice();if(!n)return null;
+  return this.currentLocale()==='en-US'?(n==='rejected'?'Document could not be opened. Select again.':'Document open was not confirmed. Select again.'):(n==='rejected'?'未能打开文献，请重新选择。':'未确认文献已打开，请重新选择。');
+ });
+
  readonly navigation=computed(()=>({root:this.root(),resultsAvailable:this.cap()?.sealedResults===true,busy:this.loading()||this.reader.opening(),locale:this.currentLocale(),moreUnavailable:!!this.heldPage()?.hasMore&&!this.heldPage()?.nextToken,unverified:this.heldPage()?.unverified}));
  readonly attachments=computed(()=>{
   const view=this.reader.view(),en=this.currentLocale()==='en-US';

@@ -9,6 +9,7 @@
  }
  @if(!status.loaded&&status.busy){<div role="status" class="muted native-reader-owner-status">{{status.locale==='en-US'?'Loading literature…':'正在加载文献…'}}</div>}
  @if(status.error&&!status.busy){<div role="status" class="muted native-reader-owner-status">{{status.locale==='en-US'?'Literature unavailable':'文献暂不可用'}} <button type="button" class="ghost" (click)="store.retry()">{{status.locale==='en-US'?'Retry':'重新加载'}}</button></div>}
+ @if(store.readerNotice();as message){<div role="status" class="muted native-reader-owner-status">{{message}}</div>}
  <div class="native-reader-owner-content">
   @for(scope of store.scopes();track scope.epoch){
    <lit-library-panel [message]="scope.message" [busy]="status.busy" [nativeReference]="store.referenceAvailable()" (reference)="store.dispatch($event.intent,scope.epoch,$event.event)" (intent)="store.dispatch($event,scope.epoch)">

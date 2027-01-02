@@ -1,5 +1,5 @@
 import {TestBed} from '@angular/core/testing';
-import {describe,expect,it} from 'vitest';
+import {describe,expect,it,vi} from 'vitest';
 import {decodeLibraryHostMessage,type LibraryIntent,type LibrarySnapshot} from '../../../../src/library-contracts.js';
 import {NativeReaderStore,NATIVE_READER_OWNER_PORT,type NativeReaderOwnerPort} from './native-reader-store';
 import {decodeNativeReaderReply,type NativeReaderOpen} from './native-reader-contract';
@@ -89,7 +89,7 @@ describe('scoped private native reader presentation adapter (not physical reader
   edge('clear');expect(store.opening()).toBe(false);expect(store.view()).toBeNull();
  });
  it('emits one exact flat native intent per live choice and never claims opening after transport admission',()=>{
-  const {store,edge,sent,receive}=setup(true);edge('ready');
+  const {store,edge,sent,receive}=setup();edge('ready');
   const ticket=store.beginSelection(listing,intent)!;store.completeSelection(ticket,response);
   // An actual DOM-generated synthetic event is untrusted; verify it cannot post.
   expect(store.openDocument(ticket.serial,pdf,new Event('click'))).toBe(false);
@@ -105,4 +105,31 @@ describe('scoped private native reader presentation adapter (not physical reader
   receive({version:1,type:'workbench.reader.result',requestId:1,outcome:'admitted'});expect(store.admission()).toBe('admitted');
   expect(store.view()).toBeNull();expect(sent).toHaveLength(1);
  });
+ it('a throwing native send retires only the consumed request, unlocks navigation and never retries',()=>{
+  const {store,edge,sent,receive}=setup(true);edge('ready');
+  const ticket=store.beginSelection(listing,intent)!;store.completeSelection(ticket,response);
+  expect(store.openDocument(ticket.serial,pdf,{isTrusted:true})).toBe(true);
+  expect(store.opening()).toBe(false);expect(store.view()).toBeNull();expect(store.admission()).toBe('unavailable');expect(store.notice()).toBe('unavailable');
+  receive({version:1,type:'workbench.reader.result',requestId:1,outcome:'admitted'});
+  expect(store.admission()).toBe('unavailable');expect(sent).toHaveLength(1);
+  expect(store.beginSelection(listing,intent)).toBeDefined();
+ });
+ it('bounds a vanished receipt, clears the short notice, ignores late receipts and cancels stale timers on lifecycle changes',()=>{
+  vi.useFakeTimers();
+  try{
+   const {store,edge,sent,receive}=setup();edge('ready');
+   const ticket=store.beginSelection(listing,intent)!;store.completeSelection(ticket,response);
+   expect(store.openDocument(ticket.serial,pdf,{isTrusted:true})).toBe(true);
+   vi.advanceTimersByTime(11999);expect(store.opening()).toBe(true);
+   vi.advanceTimersByTime(1);expect(store.opening()).toBe(false);expect(store.notice()).toBe('unavailable');expect(store.view()).toBeNull();
+   receive({version:1,type:'workbench.reader.result',requestId:1,outcome:'admitted'});
+   expect(store.admission()).toBe('unavailable');expect(sent).toHaveLength(1);
+   vi.advanceTimersByTime(8000);expect(store.notice()).toBeNull();
+   const fresh=store.beginSelection(listing,intent)!;store.completeSelection(fresh,response);
+   expect(store.openDocument(fresh.serial,html,{isTrusted:true})).toBe(true);
+   edge('clear');vi.advanceTimersByTime(20000);
+   expect(store.opening()).toBe(false);expect(store.admission()).toBeNull();expect(store.notice()).toBeNull();expect(sent.map(x=>x.requestId)).toEqual([1,2]);
+  }finally{vi.useRealTimers();}
+ });
+
 });

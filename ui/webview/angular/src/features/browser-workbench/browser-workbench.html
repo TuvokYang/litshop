@@ -57,6 +57,7 @@
     @if(workbench.busy()){
       <span class="angular-owner-loading" role="status">{{workbench.mode()==='library'?'正在加载文献…':'正在加载研究…'}}</span>
     }
+    @if(workbench.readerNotice();as message){<span class="angular-owner-loading" role="status">{{message}}</span>}
     <lit-workbench-notifications #notify [locale]="workbench.locale()" />
   </div>
 </lit-workbench-layout>

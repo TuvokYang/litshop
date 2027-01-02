@@ -13,6 +13,7 @@ use windows::core::{HSTRING,PWSTR};
 use wry::{WebView,WebViewExtWindows};
 const TASK_TTL:Duration=Duration::from_secs(10);
 const MAX_TASK_SNAPSHOT:usize=4096;
+const MAX_TASK_DIRECTORY_SNAPSHOT:usize=512*1024;
 
 pub struct TaskJob{request:NativeTaskRequest,body:Vec<u8>,ticket:Arc<()>,live:Arc<AtomicBool>,surface:SurfacePermit,read_fence:Rc<Cell<u64>>,serial:u64,document:u64,deadline:Instant,admitted:bool}
 impl TaskJob{
@@ -118,9 +119,9 @@ pub(super) fn install(view:&WebView,task:Rc<RefCell<TaskLane>>,router:Rc<RefCell
  })),&mut token)?;}Ok(())
 }
 pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,TaskProjection)>{
- if bytes.is_empty()||bytes.len()>MAX_TASK_SNAPSHOT{return None}
+ if bytes.is_empty()||bytes.len()>MAX_TASK_DIRECTORY_SNAPSHOT{return None}
  let value:Value=serde_json::from_slice(bytes).ok()?;let object=value.as_object()?;
- if !(4..=5).contains(&object.len())||object.keys().any(|key|!["version","type","selection","projection","display"].contains(&key.as_str()))||
+ if !(4..=6).contains(&object.len())||(!object.contains_key("capabilityDirectory")&&bytes.len()>MAX_TASK_SNAPSHOT)||object.keys().any(|key|!["version","type","selection","projection","display","capabilityDirectory"].contains(&key.as_str()))||
    object.get("version")?.as_u64()!=Some(1)||object.get("type")?.as_str()!=Some("nativeOwner.snapshot"){return None}
  let selection=parse_task_selection(&serde_json::to_vec(object.get("selection")?).ok()?)?;
  let p=object.get("projection")?.as_object()?;if p.len()!=8||p.get("canReviewTask")?.as_bool()?||p.get("canCancelTask")?.as_bool()?{return None}
@@ -129,6 +130,7 @@ pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,TaskProjection)>{
  let projection=match object.get("display"){
   Some(raw)=>projection.with_display(super::native_task_display::decode(raw)?)?,None=>projection,
  };
+ let projection=match object.get("capabilityDirectory"){Some(raw)=>projection.with_capability_directory(super::native_task_display::decode_directory(raw)?)?,None=>projection};
  Some((value,projection))
 }
 pub(super) fn checked_receipt(job:&TaskJob,bytes:&[u8])->Option<Value>{
@@ -143,7 +145,8 @@ pub(super) fn checked_receipt(job:&TaskJob,bytes:&[u8])->Option<Value>{
 }
 pub(super) fn post(view:&WebView,value:Value)->Result<bool>{
  let web=view.webview();if !sender_source(&web){return Ok(false)}
- let wire=serde_json::to_string(&value)?;if wire.len()>MAX_TASK_SNAPSHOT{return Err(denied("native task response too large").into())}
+ let limit=if value.get("type").and_then(Value::as_str)==Some("workbench.task.snapshot")&&value.get("snapshot").and_then(|s|s.get("capabilityDirectory")).is_some(){MAX_TASK_DIRECTORY_SNAPSHOT}else{MAX_TASK_SNAPSHOT};
+ let wire=serde_json::to_string(&value)?;if wire.len()>limit{return Err(denied("native task response too large").into())}
  unsafe{web.PostWebMessageAsJson(&HSTRING::from(wire))?;}Ok(true)
 }
 pub(super) fn offered_wire(selection:Value,offer_id:&str)->Value{json!({"version":1,"type":"workbench.task.offered","selection":selection,"offerId":offer_id})}

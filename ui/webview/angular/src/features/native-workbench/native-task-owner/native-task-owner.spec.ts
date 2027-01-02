@@ -2,7 +2,7 @@ import {TestBed} from '@angular/core/testing';
 import {inject} from '@angular/core';
 import {COMPOSITION_BUFFER_MODE} from '@angular/forms';
 import {afterEach,describe,expect,it,vi} from 'vitest';
-import {decodeNativeTaskSnapshot,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskProjection,type NativeTaskDisplay} from './native-task-port';
+import {decodeNativeTaskSnapshot,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskProjection,type NativeTaskDisplay,type NativeTaskCapabilityDirectory} from './native-task-port';
 import {NativeTaskTransport} from './native-task-transport';
 import {NativeTaskComposer} from './native-task-composer';
 import {NativeTaskOwnerService,NATIVE_TASK_OWNER,nativeTaskSelectionFromResearch,preparePrivateNativeTaskOwner,type NativeTaskRefreshReason,type TaskReadFenceHost} from './native-task-owner-service';
@@ -25,6 +25,13 @@ function display(revision=1,runtimeRevision='10',extra:Partial<NativeTaskDisplay
  rounds:3,toolCalls:4,averageWallTps:42.125,capabilities:{text:true,image:true,embeddedResource:false,audio:true},cacheWarning:true,...extra
 };}
 function shown(selection:NativeTaskSelection=task,revision=1,telemetry=display(revision),rights:Partial<NativeTaskProjection>={}):NativeTaskSnapshot{return {...snap(selection,revision,rights),display:telemetry};}
+function directory(revision=1,observation=1):NativeTaskCapabilityDirectory{return {revision,observation,rows:[
+ {kind:'mcp',title:'Paper search',description:'Reviewed search tool',loaded:true},
+ {kind:'subagent',title:'Literature reviewer',description:'Read and verify citations',loaded:false},
+ {kind:'skill',title:'Citation check',description:'Frozen citation checking skill',loaded:false},
+ {kind:'workflow',title:'Research review',description:'Workspace research review',loaded:true}
+]};}
+function withDirectory(base:NativeTaskSnapshot=snap(),data:NativeTaskCapabilityDirectory=directory(base.projection.revision)):NativeTaskSnapshot{return {...base,capabilityDirectory:data};}
 const tick=async()=>{await Promise.resolve();await Promise.resolve();await Promise.resolve();};
 function harness(actualHost?:TaskReadFenceHost){
  const sent:unknown[]=[],refresh:NativeTaskRefreshReason[]=[],listeners=new Set<(e:{data:unknown})=>void>();
@@ -81,6 +88,32 @@ describe('Exact native display sibling wire schema',()=>{
   expect(nativeTaskSnapshotAdvances(witness,shown(task,1,display(1,'11')))).toBe(true);
   expect(nativeTaskSnapshotAdvances(first,snap(task,2))).toBe(true);
   expect(nativeTaskSnapshotAdvances(first,shown(chat,2,display(2,'0')))).toBe(true);
+ });
+});
+describe('Exact frozen capability directory wire',()=>{
+ it('allows the real read-only running attempt directory, bounded rows, no profile/schema/permission/path or global defaults',()=>{
+  const running=snap(task,1,{kind:'running_task',canSend:false,canStop:false,canClose:false}),valid=withDirectory(running);
+  expect(decodeNativeTaskSnapshot(valid)).toEqual(valid);expect(Object.keys(valid.projection)).toHaveLength(8);
+  expect(decodeNativeTaskSnapshot(withDirectory(running,{revision:1,observation:1,rows:[]}))?.capabilityDirectory?.rows).toEqual([]);
+  expect(decodeNativeTaskSnapshot(withDirectory(snap(task,1,{kind:'pending_task',canSend:false,canStop:false,canClose:false})))).toBeUndefined();
+  expect(decodeNativeTaskSnapshot(withDirectory(snap(chat,1,{canConnect:true,canSend:false,canClose:false})))).toBeUndefined();
+  for(const patch of [{revision:2},{observation:0},{observation:Number.MAX_SAFE_INTEGER+1},{profile:'private'},{rows:Array(1153).fill(directory().rows[0])},{rows:Array(65).fill({kind:'skill',title:'a'.repeat(1024),description:'b'.repeat(1024),loaded:false})}]){
+   expect(decodeNativeTaskSnapshot({...valid,capabilityDirectory:{...valid.capabilityDirectory,...patch}})).toBeUndefined();
+  }
+  for(const patch of [{title:''},{description:'x'.repeat(1025)},{description:'/home/private'},{description:'C:\\Users\\private'},{description:'sk-proj-Synthetic0123456789TokenSecret'},{description:'abc\u202edef'},{kind:'tool'},{loaded:1},{permission:true},{profileId:'private'},{schema:{}},{path:'private'}]){
+   expect(decodeNativeTaskSnapshot({...valid,capabilityDirectory:{...valid.capabilityDirectory,rows:[{...directory().rows[0],...patch}]}})).toBeUndefined();
+  }
+ });
+ it('withdraws visible rows while retaining observation floor and unchanged action authority',()=>{
+  const first=withDirectory(snap(),directory(1,4)),later=withDirectory(snap(),directory(1,5));
+  expect(nativeTaskSnapshotAdvances(first,later)).toBe(true);
+  expect(nativeTaskSnapshotAdvances(later,first)).toBe(false);
+  expect(nativeTaskSnapshotAdvances(later,snap())).toBe(true);
+  const witness=nativeTaskSnapshotWitness(later,snap());
+  expect(nativeTaskSnapshotAdvances(witness,first)).toBe(false);
+  expect(nativeTaskSnapshotAdvances(witness,withDirectory(snap(task,1,{canSend:false,canStop:true}),directory(1,6)))).toBe(false);
+  expect(nativeTaskSnapshotAdvances(witness,withDirectory(snap(),{...directory(1,5),rows:[]}))).toBe(false);
+  expect(nativeTaskSnapshotAdvances(witness,withDirectory(snap(),{...directory(1,6),rows:[]}))).toBe(true);
  });
 });
 describe('Private native task owner exact physical protocol',()=>{
@@ -255,6 +288,54 @@ describe('Private native task owner exact physical protocol',()=>{
    expect(nativeTaskSelectionFromResearch(row)).toEqual(task);
    expect(nativeTaskSelectionFromResearch({...row,canSend:true})).toBeUndefined();
    expect(nativeTaskSelectionFromResearch({...row,taskId:projectId,progress:{...row.progress!,selection:'project',taskRevision:undefined}})).toBeUndefined();
+ });
+});
+describe('Actual private owner capability observation',()=>{
+ it('preserves directory floor through withdrawal while no directory modifies an action or crosses actors',async()=>{
+  const h=testOwner();h.emit('ready');await h.passive(task,withDirectory(snap(),directory(1,4)));
+  const scope=h.service.view().scope,owner=h.service.view().capabilityScope!.owner;
+  expect(h.service.view().capabilityProjection?.rows.length).toBe(4);
+  const next={...directory(1,5),rows:[{...directory().rows[0]!,title:'Current tool'}]};
+  h.emit('snapshot',{requestId:null,snapshot:withDirectory(snap(),next)});
+  expect(h.service.view().capabilityScope?.owner).toBe(owner);expect(h.service.view().capabilityProjection?.rows[0]?.title).toBe('Current tool');
+  expect(h.service.view().scope).toEqual(scope);expect(h.sent).toHaveLength(0);
+  h.emit('snapshot',{requestId:null,snapshot:snap()});expect(h.service.view().capabilityProjection).toBeUndefined();
+  h.emit('snapshot',{requestId:null,snapshot:withDirectory(snap(),directory(1,4))});expect(h.service.view().capabilityProjection).toBeUndefined();
+  h.emit('snapshot',{requestId:null,snapshot:withDirectory(snap(),{...directory(1,6),rows:[]})});
+  expect(h.service.view().capabilityProjection?.rows).toEqual([]);expect(h.service.view().capabilityScope?.owner).not.toBe(owner);
+  h.service.edit(h.service.view().local,'send exactly once');const pending=h.trusted(()=>h.service.dispatch(scope,'send'));
+  h.emit('snapshot',{requestId:null,snapshot:withDirectory(snap(),directory(1,7))});
+  expect(h.sent).toHaveLength(1);expect(h.service.view().sendEnabled).toBe(false);
+  h.emit('result',{requestId:1,receipt:{revision:1,outcome:'prompt_admitted'}});expect(await pending).toBe(true);await tick();
+  h.emit('snapshot',{requestId:null,snapshot:withDirectory(snap(),directory(1,8))});expect(h.service.view().capabilityProjection).toBeUndefined();
+  await h.passive(chat,shown(chat,2,display(2,'1')));
+  expect(h.service.view().capabilityProjection).toBeUndefined(); // modalities are not a directory
+  expect(h.sent).toHaveLength(1);
+ });
+ it('renders real four-tab running-task directory with honest empty/unavailable and no grant, no live Send or Pause',async()=>{
+  const h=testOwner();h.emit('ready');const running=snap(task,1,{kind:'running_task',canSend:false,canStop:false,canClose:false});
+  await h.passive(task,withDirectory(running));
+  TestBed.configureTestingModule({imports:[NativeTaskComposer],providers:[{provide:NATIVE_TASK_OWNER,useValue:h.service}]});
+  const fixture=TestBed.createComponent(NativeTaskComposer),root:HTMLElement=fixture.nativeElement;
+  fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  root.querySelector<HTMLButtonElement>('[data-capability-trigger]')!.click();fixture.detectChanges();
+  const body=()=>root.querySelector('[role="tabpanel"]')?.textContent??'';
+  const tabs=()=>Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+  expect(tabs().map(x=>x.textContent?.trim())).toEqual(['MCP','Subagent','Skills','Workflow']);
+  expect(body()).toContain('Paper search');expect(body()).toContain('Loaded');
+  tabs()[1]!.dispatchEvent(new MouseEvent('mouseenter'));fixture.detectChanges();expect(body()).toContain('Literature reviewer');expect(body()).toContain('Enabled');
+  tabs()[2]!.click();fixture.detectChanges();expect(body()).toContain('Citation check');
+  tabs()[3]!.click();fixture.detectChanges();expect(body()).toContain('Research review');expect(body()).toContain('Loaded');
+  expect(root.querySelector<HTMLButtonElement>('button[aria-label="Send"]')?.disabled).toBe(true);
+  expect(root.querySelector<HTMLButtonElement>('button[aria-label="Add attachment"]')?.disabled).toBe(true);
+  expect(h.sent).toHaveLength(0);
+  h.emit('snapshot',{requestId:null,snapshot:withDirectory(running,{...directory(1,2),rows:[]})});fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  expect(body()).toContain('No enabled entries');
+  h.emit('snapshot',{requestId:null,snapshot:running});fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  expect(root.querySelector('[role="tabpanel"]')).toBeNull();
+  root.querySelector<HTMLButtonElement>('[data-capability-trigger]')!.click();fixture.detectChanges();
+  expect(body()).toContain('Capability list unavailable');
+  expect(h.sent).toHaveLength(0);
  });
 });
 describe('Actual Angular native task composer',()=>{

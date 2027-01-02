@@ -1369,14 +1369,13 @@ impl Workbench {
             }
         }else if let Some(selection)=p.assistant_selection(index){
             row=row.child(div().flex().justify_end().gap_1().children(
-                crate::reader_assistant_ui::reader_selection_actions().into_iter().map(|(purpose,id,icon,label)|{
-                    let selection=selection.clone();
-                    ds::action((id,index),icon,crate::i18n::action(label),false)
+                crate::reader_assistant_ui::reader_selection_actions().into_iter().filter_map(|(purpose,id,icon,label)|{
+                    let handoff=crate::native_reader_translation_bridge::NativeReaderAssistantHandoff::capture(self,&selection,purpose)?;
+                    Some(ds::action((id,index),icon,crate::i18n::action(label),false)
                         .on_click(cx.listener(move|this,_,window,cx|{
-                            if this.publication.as_ref().and_then(|p|p.assistant_selection(index)).as_ref()==Some(&selection){
-                                if let Err(e)=this.open_reader_assistant(selection.clone(),purpose,window,cx){this.report(Err(e),"");}
-                            }cx.notify();
-                        }))
+                            if let Err(e)=handoff.open(this,window,cx){this.report(Err(e),"");}
+                            cx.notify();
+                        })))
                 })));
         }else if p.markdown&&p.assistant_selection.as_ref().is_some_and(|s|s.block==index&&!s.dragging&&!s.range().is_empty()){
             row=row.child(muted(crate::i18n::text("reader.assistant.selection-unavailable")));

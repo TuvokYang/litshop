@@ -5,7 +5,7 @@
 //! read workers and model-controlled text never receive this gate.
 use super::*;
 use litshop_plugins::acp_sessions::SessionBinding;
-use litshop_research::{agent_chat_catalog::{ChatCatalog,ChatPresence},native_research_owner::NativeMainTelemetry};
+use litshop_research::{agent_chat_catalog::{ChatCatalog,ChatPresence},native_research_owner::NativeMainTelemetry,lazy_capabilities::{ComposerCapability,ComposerCapabilityKind,composer_subagents}};
 use serde::{Deserialize,Serialize};
 use std::{marker::PhantomData,rc::Rc,cell::Cell,sync::{Weak as ArcWeak,Arc,atomic::Ordering}};
 use uuid::Uuid;
@@ -138,6 +138,53 @@ impl NativeTaskDisplay{
             cache_warning:(!t.config_pending).then_some(t.cache_warning)}
     }
 }
+/// Directory rows come only from the exact existing actor's reviewed frozen
+/// catalog, never from provider modalities/global profile settings. No route,
+/// alias ID, dispatch schema, grant, or raw scope crosses this read-only wire.
+const MAX_DIRECTORY_ROWS:usize=1152;
+const MAX_DIRECTORY_TEXT:usize=128*1024;
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub(crate) struct NativeCapabilityRow{kind:&'static str,title:String,description:String,loaded:bool}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub(crate) struct NativeCapabilityDirectory{revision:u64,observation:u64,rows:Vec<NativeCapabilityRow>}
+#[derive(Default)]
+struct CapabilityDirectoryWitness{revision:u64,observation:u64,rows:Option<Vec<NativeCapabilityRow>>}
+impl CapabilityDirectoryWitness{
+    fn issue(&mut self,revision:u64,rows:Option<Vec<NativeCapabilityRow>>)->Option<NativeCapabilityDirectory>{
+        if self.revision!=revision||self.rows!=rows{
+            self.observation=self.observation.checked_add(1).filter(|n|*n<=MAX_REVISION)?;
+            self.revision=revision;self.rows=rows;
+        }
+        Some(NativeCapabilityDirectory{revision,observation:self.observation,rows:self.rows.clone()?})
+    }
+}
+fn public_capability_text(s:&str)->bool{
+    if s.is_empty()||s!=s.trim()||s.len()>1024||s.chars().any(|c|c.is_control()||matches!(c,
+        '\u{00ad}'|'\u{034f}'|'\u{061c}'|'\u{180e}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'|'\u{e0000}'..='\u{e007f}')){return false}
+    // The actual catalog already applies portable-path and ResultGuard checks.
+    // Also deny obvious raw credentials/local locators at this closed wire.
+    let lower=s.to_ascii_lowercase();
+    if ["file:","~/","~\\","$home","${home}","$userprofile","${userprofile}","%userprofile%","%appdata%","%localappdata%","http://localhost","https://localhost","http://127.0.0.1","https://127.0.0.1","http://[::1]","https://[::1]"].iter().any(|p|lower.contains(p)){return false}
+    if s.split(|c:char|c.is_whitespace()||matches!(c,'"'|'\''|'`'|'('|')'|'['|']'|'{'|'}'|'='|','|';'|'：'|'，'|'（'|'）')).any(|t|{
+        let b=t.as_bytes();
+        (t.starts_with('/')&&b.len()>1)||(t.starts_with("\\")&&b.len()>1)||
+        b.len()>2&&b[0].is_ascii_alphabetic()&&b[1]==b':'&&matches!(b[2],b'/'|b'\\')
+    }){return false}
+    !lower.split(|c:char|!c.is_ascii_alphanumeric()&&!matches!(c,'_'|'-')).any(|token|
+        [("sk-proj-",24),("sk-",20),("sk_",20),("aiza",20),("ghp_",30),("gho_",30),("github_pat_",30),("xoxb-",20),("akia",16)].iter().any(|(prefix,n)|token.strip_prefix(prefix).is_some_and(|tail|tail.len()>=*n)))
+}
+fn checked_capability_rows(rows:Vec<ComposerCapability>,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Option<Vec<NativeCapabilityRow>>{
+    if rows.len()>MAX_DIRECTORY_ROWS{return None}
+    let mut bytes=0usize;let mut checked=Vec::with_capacity(rows.len());
+    for row in rows{
+        if !public_capability_text(&row.title)||!public_capability_text(&row.description){return None}
+        bytes=bytes.checked_add(row.title.len())?.checked_add(row.description.len())?;
+        if bytes>MAX_DIRECTORY_TEXT||guard.check_bytes(row.title.as_bytes()).is_err()||guard.check_bytes(row.description.as_bytes()).is_err(){return None}
+        let kind=match row.kind{ComposerCapabilityKind::Mcp=>"mcp",ComposerCapabilityKind::Subagent=>"subagent",ComposerCapabilityKind::Skill=>"skill",ComposerCapabilityKind::Workflow=>"workflow"};
+        checked.push(NativeCapabilityRow{kind,title:row.title,description:row.description,loaded:row.loaded});
+    }
+    Some(checked)
+}
 #[derive(Clone,Debug,PartialEq,Serialize)]
 #[serde(rename_all="camelCase")]
 pub(crate) struct NativeWebviewOwnerProjection{
@@ -145,6 +192,7 @@ pub(crate) struct NativeWebviewOwnerProjection{
     #[serde(flatten)] rights:Rights,
     // Snapshot publishes this as a separate optional sibling of projection.
     #[serde(skip)] pub(crate) display:Option<NativeTaskDisplay>,
+    #[serde(skip)] pub(crate) capability_directory:Option<NativeCapabilityDirectory>,
 }
 impl NativeWebviewOwnerProjection{
     pub(crate) fn live_prompt_only(mut self)->Self{
@@ -260,11 +308,11 @@ fn take_closed_connect_review(slot:&mut Option<ConnectReviewSettlement>,selected
 /// Owner identity and the exact GPUI window are native-held; the Rc marker
 /// prevents moving this admission gate onto the background read/RPC worker.
 pub(crate) struct NativeWebviewOwnerActions{
-    owner:Uuid,window_id:u64,views:OnceView<Observed>,navigation:Option<Rc<Cell<bool>>>,connect_review:Option<ConnectReviewSettlement>,_sta:PhantomData<Rc<()>>,
+    owner:Uuid,window_id:u64,views:OnceView<Observed>,capability_witness:CapabilityDirectoryWitness,navigation:Option<Rc<Cell<bool>>>,connect_review:Option<ConnectReviewSettlement>,_sta:PhantomData<Rc<()>>,
 }
 impl NativeWebviewOwnerActions{
     pub(crate) fn new(owner:Uuid,window:&Window)->Self{
-        Self{owner,window_id:window.window_handle().window_id().as_u64(),views:Default::default(),navigation:None,connect_review:None,_sta:PhantomData}
+        Self{owner,window_id:window.window_handle().window_id().as_u64(),views:Default::default(),capability_witness:Default::default(),navigation:None,connect_review:None,_sta:PhantomData}
     }
     fn current_owner(&self,owner:Uuid,window:&Window)->bool{
         !self.views.retired&&!owner.is_nil()&&owner==self.owner&&window.window_handle().window_id().as_u64()==self.window_id
@@ -309,7 +357,12 @@ impl NativeWebviewOwnerActions{
         if take_closed_connect_review(&mut self.connect_review,selected){self.views.rearm();}
         let revision=self.views.issue(observed.clone())?;
         let display=observed.telemetry.as_ref().map(|t|NativeTaskDisplay::from_telemetry(revision,t));
-        Some(NativeWebviewOwnerProjection{revision,kind:observed.kind,rights:observed.rights,display})
+        // Read-only directory can disappear when a frozen lease is revoked.
+        // The independent witness advances without altering the action latch.
+        let rows=observe_capabilities(agent,&observed).and_then(|rows|checked_capability_rows(rows,&agent.manager.result_guard()));
+        let capability_directory=self.capability_witness.issue(revision,rows);
+        if !current(){self.views.hide();return None}
+        Some(NativeWebviewOwnerProjection{revision,kind:observed.kind,rights:observed.rights,display,capability_directory})
     }
     pub(crate) fn dispatch(&mut self,owner:Uuid,current:&dyn Fn()->bool,review_lifetime:Rc<dyn Fn()->bool>,selected:&NativeWebviewOwnerSelection,agent:&mut AgentWindow,intent:NativeWebviewOwnerIntent,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionReceipt>{
         anyhow::ensure!(self.current_owner(owner,window)&&current()&&intent.valid(),"Native WebView action unavailable");
@@ -466,6 +519,41 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
         }
     };
     Some(Observed{selected:selected.clone(),library:agent.library_root.clone(),kind,actor,rights,telemetry})
+}
+/// Exactly the same live frozen-directory sources as the GPUI composer.
+/// A pending, disconnected, archived, revoked or contended actor returns None,
+/// not an invented empty directory. Manual live historical dialogue is
+/// explicitly tool-free, and a running scheduler task can show capabilities
+/// without acquiring any live Send/Stop rights.
+fn observe_capabilities(agent:&AgentWindow,observed:&Observed)->Option<Vec<ComposerCapability>>{
+    if observed.rights.can_connect{return None}
+    let state=&agent.scheduler_ui;
+    match (&observed.selected,&observed.actor,observed.kind){
+        (NativeWebviewOwnerSelection::Coordinator{project_id,generation,conversation_id:Some(id),..},Actor::Research{stamp,control:Some(control)},NativeWebviewOwnerKind::Coordinator)=>{
+            stamp.check(state).ok()?;control.check(state).ok()?;
+            if !matches!(control.phase,SessionPhase::Ready|SessionPhase::Running){return None}
+            state.runner.as_ref()?.composer_main_capabilities(project_id,*generation,id,&control.epoch)
+        }
+        (NativeWebviewOwnerSelection::Task{..},Actor::Research{stamp,control:Some(control)},NativeWebviewOwnerKind::Manual)=>{
+            stamp.check(state).ok()?;control.check(state).ok()?;
+            matches!(control.phase,SessionPhase::Ready|SessionPhase::Running).then(Vec::new)
+        }
+        (NativeWebviewOwnerSelection::Task{project_id,generation,task_id,task_revision,..},Actor::Task(binding),NativeWebviewOwnerKind::RunningTask)=>{
+            if state.input_binding().as_ref()!=Some(binding)||binding.project_id!=*project_id||binding.project_generation!=*generation||binding.task_id!=*task_id||binding.task_revision!=*task_revision{return None}
+            state.runner.as_ref()?.composer_task_capabilities(project_id,*generation,task_id,binding.run.as_deref()?)
+        }
+        (NativeWebviewOwnerSelection::Independent{chat_id,catalog_revision,..},Actor::Independent(stamp),NativeWebviewOwnerKind::Independent)=>{
+            if agent.active!=*chat_id||stamp.id!=*chat_id||stamp.catalog_revision!=*catalog_revision||!matches!(stamp.phase,SessionPhase::Ready|SessionPhase::Running){return None}
+            let c=agent.conversations.get(chat_id).filter(|c|c.independent&&c.owner_project.is_none()&&!c.test_only&&!c.catalog_readonly&&c.local_history.is_none()&&c.connected
+                &&c.chat_scope_current(agent.project_ui.current_binding().as_ref())&&c.independent_lease.as_ref().is_some_and(|l|l.is_locally_live()))?;
+            let status=agent.manager.try_observed_status(chat_id)?;
+            if status.local_id!=*chat_id||status.session_epoch!=stamp.epoch||status.binding!=stamp.binding||!matches!(status.phase,SessionPhase::Ready|SessionPhase::Running)||agent.manager.owned_worker_returned(chat_id){return None}
+            let Some(children)=c.subagents.as_ref()else{return Some(vec![])};
+            if !children.is_locally_live()||children.chat_id().to_string()!=*chat_id{return None}
+            Some(composer_subagents(&children.directory()))
+        }
+        _=>None,
+    }
 }
 impl AgentWindow{
     /// Headless presentation of the same existing native actor: one UI-STA
@@ -692,7 +780,7 @@ mod tests{
         let display=NativeTaskDisplay::from_telemetry(revision,&telemetry);
         let wire=serde_json::to_value(&display).unwrap();assert_eq!(wire["runtimeRevision"],"3");assert_eq!(wire["rounds"],0);
         assert!(wire.get("context").is_none()&&wire.get("profileId").is_none()&&wire.get("averageWallTps").is_none());
-        let wrapper=NativeWebviewOwnerProjection{revision,kind:NativeWebviewOwnerKind::Coordinator,rights:observed.rights,display:Some(display)};
+        let wrapper=NativeWebviewOwnerProjection{revision,kind:NativeWebviewOwnerKind::Coordinator,rights:observed.rights,display:Some(display),capability_directory:None};
         assert_eq!(serde_json::to_value(wrapper).unwrap().as_object().unwrap().len(),8);
         assert!(gate.claim(revision,&observed).is_some());
         telemetry.runtime_revision=4;telemetry.rounds=Some(1);telemetry.model=Some("private sk-secret".into());observed.telemetry=Some(telemetry.clone());
@@ -725,11 +813,27 @@ mod tests{
         let pending=Rights{can_review_task:true,..Default::default()};let running=Rights{can_cancel_task:true,..Default::default()};
         assert!(!decode(r#"{"version":1,"type":"nativeOwner.intent","revision":7,"operation":"review_task"}"#).unwrap().live_prompt_control());
         assert!(decode(r#"{"version":1,"type":"nativeOwner.intent","revision":7,"operation":"stop"}"#).unwrap().live_prompt_control());
-        let projected=NativeWebviewOwnerProjection{revision:7,kind:NativeWebviewOwnerKind::Coordinator,display:None,
+        let projected=NativeWebviewOwnerProjection{revision:7,kind:NativeWebviewOwnerKind::Coordinator,display:None,capability_directory:None,
             rights:Rights{can_connect:true,can_send:true,can_stop:true,can_close:true,can_review_task:true,can_cancel_task:true}}.live_prompt_only();
         assert_eq!(projected.rights,Rights{can_send:true,can_stop:true,can_close:true,..Default::default()});
         assert!(pending.permits(NativeWebviewOwnerOperation::ReviewTask)&&!pending.permits(NativeWebviewOwnerOperation::Send));
         assert!(running.permits(NativeWebviewOwnerOperation::CancelTask)&&!running.permits(NativeWebviewOwnerOperation::Send)&&!running.permits(NativeWebviewOwnerOperation::Stop));
+    }
+    #[test]
+    fn capability_observations_do_not_rearm_action_and_distinguish_empty_from_unavailable(){
+        let mut directory=CapabilityDirectoryWitness::default();let mut actions=OnceView::default();
+        let revision=actions.issue("same action").unwrap();
+        assert!(directory.issue(revision,None).is_none());
+        let empty=directory.issue(revision,Some(vec![])).unwrap();
+        assert_eq!(directory.issue(revision,Some(vec![])),Some(empty.clone()));
+        let row=NativeCapabilityRow{kind:"skill",title:"Review".into(),description:"Frozen reviewed skill".into(),loaded:false};
+        let next=directory.issue(revision,Some(vec![row.clone()])).unwrap();assert!(next.observation>empty.observation);
+        assert!(directory.issue(revision,None).is_none());
+        let restored=directory.issue(revision,Some(vec![row])).unwrap();assert!(restored.observation>next.observation);
+        assert!(actions.claim(revision,&"same action").is_some());
+        assert!(actions.issue("same action").is_none());
+        let wire=serde_json::to_value(restored).unwrap();
+        assert_eq!(wire.as_object().unwrap().len(),3);assert_eq!(wire["rows"][0].as_object().unwrap().len(),4);
     }
     #[test]
     fn connection_review_entry_and_actual_close_rearm_only_same_selection(){
@@ -739,10 +843,10 @@ mod tests{
         let cancel=NativeWebviewOwnerIntent::decode(br#"{"version":1,"type":"nativeOwner.intent","revision":2,"operation":"cancel_task"}"#).unwrap();
         assert!(!cancel.live_or_connect_review());
         let rights=Rights{can_connect:true,can_review_task:true,can_cancel_task:true,..Default::default()};
-        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Coordinator,rights,display:None}.live_with_connect_review().rights.can_connect);
-        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Independent,rights,display:None}.live_with_connect_review().rights.can_connect);
+        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Coordinator,rights,display:None,capability_directory:None}.live_with_connect_review().rights.can_connect);
+        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Independent,rights,display:None,capability_directory:None}.live_with_connect_review().rights.can_connect);
         let invalid=Rights{can_connect:true,can_send:true,..Default::default()};
-        assert!(!NativeWebviewOwnerProjection{revision:3,kind:NativeWebviewOwnerKind::Independent,rights:invalid,display:None}.live_with_connect_review().rights.can_connect);
+        assert!(!NativeWebviewOwnerProjection{revision:3,kind:NativeWebviewOwnerKind::Independent,rights:invalid,display:None,capability_directory:None}.live_with_connect_review().rights.can_connect);
         let first=NativeWebviewOwnerSelection::Coordinator{root:"p".into(),project_id:"p".into(),generation:1,conversation_id:Some("one".into()),main_revision:Some(1)};
         let other=NativeWebviewOwnerSelection::Coordinator{root:"p".into(),project_id:"p".into(),generation:1,conversation_id:Some("two".into()),main_revision:Some(1)};
         let closed=Rc::new(Cell::new(false));let mut slot=Some(ConnectReviewSettlement{selected:first.clone(),closed:closed.clone()});

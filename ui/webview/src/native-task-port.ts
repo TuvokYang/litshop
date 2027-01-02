@@ -25,7 +25,10 @@ export interface NativeTaskDisplay {
  revision:number;runtimeRevision:string;model?:string;thinking?:string;context?:NativeTaskDisplayContext;
  rounds?:number;toolCalls?:number;averageWallTps?:number;capabilities?:NativeTaskDisplayCapabilities;cacheWarning?:boolean;
 }
-export interface NativeTaskSnapshot{version:1;type:'nativeOwner.snapshot';selection:NativeTaskSelection;projection:NativeTaskProjection;display?:NativeTaskDisplay}
+export type NativeTaskCapabilityKind='mcp'|'subagent'|'skill'|'workflow';
+export interface NativeTaskCapabilityRow {kind:NativeTaskCapabilityKind;title:string;description:string;loaded:boolean}
+export interface NativeTaskCapabilityDirectory {revision:number;observation:number;rows:readonly NativeTaskCapabilityRow[]}
+export interface NativeTaskSnapshot{version:1;type:'nativeOwner.snapshot';selection:NativeTaskSelection;projection:NativeTaskProjection;display?:NativeTaskDisplay;capabilityDirectory?:NativeTaskCapabilityDirectory}
 export interface NativeTaskReceipt{revision:number;outcome:'prompt_admitted'|'requested'|'review_opened'|'unknown'}
 /** No transport implementation/default fetch/global message listener here.
  * Only a real physical owner can inject this specific closed port. */
@@ -87,6 +90,25 @@ export function decodeNativeTaskDisplay(raw:unknown,actionRevision:number):Nativ
  if(Object.hasOwn(raw,'cacheWarning')){if(typeof raw.cacheWarning!=='boolean')return;display.cacheWarning=raw.cacheWarning;}
  return display;
 }
+// Independent display directory. All strings are rendered as literal text;
+// no profile ID, raw alias, path, permission, schema or executable action.
+const capabilityText=(s:unknown):s is string=>{
+ if(typeof s!=='string'||!s||s!==s.trim()||new TextEncoder().encode(s).length>1024||/[\p{Cc}\uD800-\uDFFF\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}]/u.test(s))return false;
+ const lower=s.toLowerCase();
+ if(['file:','~/','~\\','$home','${home}','$userprofile','${userprofile}','%userprofile%','%appdata%','%localappdata%','http://localhost','https://localhost','http://127.0.0.1','https://127.0.0.1','http://[::1]','https://[::1]'].some(p=>lower.includes(p)))return false;
+ if(s.split(/[\s"'`()[\]{}=,;：，（ ）]/u).some(t=>t.length>1&&(t.startsWith('/')||t.startsWith('\\')||/^[a-z]:[\\/]/i.test(t))))return false;
+ return !lower.split(/[^a-z0-9_-]/).some(t=>[['sk-proj-',24],['sk-',20],['sk_',20],['aiza',20],['ghp_',30],['gho_',30],['github_pat_',30],['xoxb-',20],['akia',16]].some(([p,n])=>t.startsWith(p as string)&&t.length-(p as string).length>=(n as number)));
+};
+export function decodeNativeTaskCapabilityDirectory(raw:unknown,actionRevision:number):NativeTaskCapabilityDirectory|undefined{
+ if(!obj(raw)||!keys(raw,['revision','observation','rows'])||!revision(raw.revision)||raw.revision!==actionRevision||!revision(raw.observation)||!Array.isArray(raw.rows)||raw.rows.length>1152)return;
+ const rows:NativeTaskCapabilityRow[]=[];let bytes=0;const utf8=new TextEncoder();
+ for(const row of raw.rows){
+  if(!obj(row)||!keys(row,['kind','title','description','loaded'])||row.kind!=='mcp'&&row.kind!=='subagent'&&row.kind!=='skill'&&row.kind!=='workflow'||!capabilityText(row.title)||!capabilityText(row.description)||typeof row.loaded!=='boolean')return;
+  bytes+=utf8.encode(row.title).length+utf8.encode(row.description).length;if(bytes>128*1024)return;
+  rows.push({kind:row.kind,title:row.title,description:row.description,loaded:row.loaded});
+ }
+ return {revision:raw.revision,observation:raw.observation,rows};
+}
 /** Within the same admitted action revision only display telemetry may
  * advance, and only for unchanged selection/action rights. The runtime
  * revision is monotonic *within that observation*, exactly as Rust's host
@@ -98,19 +120,24 @@ export function nativeTaskSnapshotAdvances(previous:NativeTaskSnapshot|undefined
  if(rev!==old)return rev>old;
  if(!same(previous.selection,next.selection)||JSON.stringify(previous.projection)!==JSON.stringify(next.projection))return false;
  const before=previous.display,after=next.display;
- if(!before||!after)return true;
- const priorRuntime=BigInt(before.runtimeRevision),runtime=BigInt(after.runtimeRevision);
- return runtime>priorRuntime||runtime===priorRuntime&&JSON.stringify(before)===JSON.stringify(after);
+ if(before&&after){
+  const priorRuntime=BigInt(before.runtimeRevision),runtime=BigInt(after.runtimeRevision);
+  if(runtime<priorRuntime||runtime===priorRuntime&&JSON.stringify(before)!==JSON.stringify(after))return false;
+ }
+ const priorDirectory=previous.capabilityDirectory,directory=next.capabilityDirectory;
+ return !priorDirectory||!directory||directory.observation>priorDirectory.observation||
+  directory.observation===priorDirectory.observation&&JSON.stringify(priorDirectory)===JSON.stringify(directory);
 }
 /** Internal monotonic witness only, never rendered or supplied as authority.
  * An absent display retracts the visible values but cannot forget the last
  * reported runtime revision within the same action observation. */
 export function nativeTaskSnapshotWitness(previous:NativeTaskSnapshot|undefined,next:NativeTaskSnapshot):NativeTaskSnapshot {
- return !next.display&&previous?.projection.revision===next.projection.revision&&previous.display?
-  {...next,display:previous.display}:next;
+ if(previous?.projection.revision!==next.projection.revision)return next;
+ return {...next,...(!next.display&&previous.display?{display:previous.display}:{}),
+  ...(!next.capabilityDirectory&&previous.capabilityDirectory?{capabilityDirectory:previous.capabilityDirectory}:{})};
 }
 export function decodeNativeTaskSnapshot(raw:unknown):NativeTaskSnapshot|undefined{
- if(!obj(raw)||!fields(raw,['version','type','selection','projection'],['display'])||raw.version!==1||raw.type!=='nativeOwner.snapshot')return;
+ if(!obj(raw)||!fields(raw,['version','type','selection','projection'],['display','capabilityDirectory'])||raw.version!==1||raw.type!=='nativeOwner.snapshot')return;
  const selection=decodeNativeTaskSelection(raw.selection),p=raw.projection;
  if(!selection||!obj(p)||!keys(p,['revision','kind','canConnect','canSend','canStop','canClose','canReviewTask','canCancelTask'])||!revision(p.revision)||
   typeof p.canConnect!=='boolean'||p.canReviewTask!==false||p.canCancelTask!==false||typeof p.canSend!=='boolean'||typeof p.canStop!=='boolean'||typeof p.canClose!=='boolean'||p.canSend&&p.canStop)return;
@@ -122,7 +149,9 @@ export function decodeNativeTaskSnapshot(raw:unknown):NativeTaskSnapshot|undefin
  if(kind!=='coordinator'&&kind!=='independent'&&kind!=='manual'&&kind!=='pending_task'&&kind!=='running_task')return;
  const display=Object.hasOwn(raw,'display')?decodeNativeTaskDisplay(raw.display,p.revision):undefined;
  if(Object.hasOwn(raw,'display')&&(!display||p.canConnect||kind==='pending_task'||kind==='running_task'))return;
- return {version:1,type:'nativeOwner.snapshot',selection,projection:{revision:p.revision,kind,canConnect:p.canConnect,canSend:p.canSend,canStop:p.canStop,canClose:p.canClose,canReviewTask:false,canCancelTask:false},...(display?{display}:{})};
+ const capabilityDirectory=Object.hasOwn(raw,'capabilityDirectory')?decodeNativeTaskCapabilityDirectory(raw.capabilityDirectory,p.revision):undefined;
+ if(Object.hasOwn(raw,'capabilityDirectory')&&(!capabilityDirectory||p.canConnect||kind==='pending_task'))return;
+ return {version:1,type:'nativeOwner.snapshot',selection,projection:{revision:p.revision,kind,canConnect:p.canConnect,canSend:p.canSend,canStop:p.canStop,canClose:p.canClose,canReviewTask:false,canCancelTask:false},...(display?{display}:{}),...(capabilityDirectory?{capabilityDirectory}:{})};
 }
 export function decodeNativeTaskReceipt(raw:unknown):NativeTaskReceipt|undefined{
  if(!obj(raw)||!keys(raw,['revision','outcome'])||!revision(raw.revision)||raw.outcome!=='prompt_admitted'&&raw.outcome!=='requested'&&raw.outcome!=='review_opened'&&raw.outcome!=='unknown')return;

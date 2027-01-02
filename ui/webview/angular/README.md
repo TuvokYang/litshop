@@ -2,8 +2,7 @@
 
 This is the sole target WebView implementation. Legacy rendering remains
 only during migration; it is removed after equivalent interactions and actual
-owner integrations are verified. See [cutover plan](../../../docs/ANGULAR_WEBVIEW_CUTOVER.md). It does not replace GPUI or the Rust daemon. The old frontend and
-the public application RPC protocol remain unchanged during this stage.
+owner integrations are verified. See [cutover plan](../../../docs/ANGULAR_WEBVIEW_CUTOVER.md). It does not replace GPUI or the Rust daemon. The public application RPC protocol and native owner boundaries remain stable; legacy renderer code is not shipped by the default preview or VS Code build.
 
 ## Architecture
 
@@ -54,9 +53,9 @@ are verified.
 For the assembled local read-only workbench, use a separately marked disposable
 library/research fixture and the existing preview owner. Run
 `npm run build:preview` (outputs to `dist-preview/browser`), then build the
-preview server, set `LITSHOP_PREVIEW_ANGULAR=1`, and open its `/angular/`
+preview server and open its `/angular/`
 route as documented in app/browser-preview/README.md. The root redirects to /angular/ and legacy UI scripts are unavailable in
-this opted-in preview. The actual daemon-backed shell includes the three-column layout,
+this Angular-only preview. The actual daemon-backed shell includes the three-column layout,
 literature paging/search/detail, research groups and tasks, board projections,
 event track, scoped historical dialogue, and notifications. Lazy graph and
 message components do not load as part of the first screen. There is no live
@@ -73,20 +72,20 @@ separate.
 ### Dedicated owner entries
 
 `npm run build:owners` compiles separate AOT research, settings,
-independent-chat, native research, quick-history and private native reader entrypoints using the same Angular components and owner
+independent-chat, native research, quick-history, private native reader/workbench and dedicated private Agent settings entrypoints using the same Angular components and owner
 services. Each requires its expressly owned native or VS Code host port and does
 not discover an external API. They remain migration bundles until complete
 feature and host parity are verified. All owner mounts share one lifecycle
 helper, creating and removing only their own child node.
 
-To package the currently verified Angular library inspector with the existing
-VS Code extension, install the locked Angular dependencies and run
-`npm --prefix app/vscode run build -- --angular-library` from the repository
-root. The explicit build flag emits an owner-only asset manifest. The existing
-inspector chooses that exact package; a missing or broken opted-in asset
-fails closed. Its CSP still denies network/form/frame/worker access and uses
-the existing owner-reviewed library intent protocol. Without the flag, the
-legacy package is unchanged.
+To package all six Angular VS Code owners, install their locked dependencies
+and run `npm --prefix app/vscode run build` from the repository root. The
+default package emits an exact owner-only asset manifest for each owner. A
+missing or broken manifest fails closed without a legacy fallback. The CSP
+still denies network/form/frame/worker access; existing owner-reviewed
+intents remain authoritative. The private native workbench and independent
+settings resource receipts use the separate native host packager described
+in [the native host documentation](../../../prototypes/native-webview-host/README.md).
 
 ### Shared presentation and remaining integration
 

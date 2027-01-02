@@ -1145,6 +1145,14 @@ impl Workbench {
     fn render_continuous_page(&mut self,ix:usize,cx:&mut Context<Self>)->AnyElement{
         use crate::design_system as ds;
         let page=ix as u32+1;
+        // Capture exact selection/owner before borrowing page layout mutably.
+        // A retained action still has to consume its current native receipt.
+        let reading_actions=self.reader.as_ref().filter(|r|r.page==page&&!r.claim_region_mode)
+            .and_then(crate::reader_assistant_selection::pdf_selection).map(|selection|
+                crate::reader_assistant_ui::reader_selection_actions().into_iter().filter_map(|(purpose,id,icon,label)|{
+                    let handoff=crate::native_reader_translation_bridge::NativeReaderAssistantHandoff::capture(self,&selection,purpose)?;
+                    Some((id,icon,label,handoff))
+                }).collect::<Vec<_>>()).unwrap_or_default();
         let Some(r)=self.reader.as_mut()else{return div().into_any_element();};
         let available=crate::reader_assistant_selection::pdf_claim_identity(r).is_some_and(|(id,revision)|self.embedded_agent.as_ref().is_some_and(|a|a.read(cx).resident_claim_selection_available(id,Some(revision))));
         let (w,h)=r.page_size(page);
@@ -1178,8 +1186,8 @@ impl Workbench {
             // The palette remains attached after commit; swatches never append a second annotation.
             if r.page==page && !r.region_loading && r.drag_start.is_none() && !r.markup_pending {
                 if let Some(rect)=r.selection.filter(|_|r.saved_markup.is_some() || !r.selected_text.trim().is_empty()){
-                    let reading_selection=(!r.claim_region_mode).then(||crate::reader_assistant_selection::pdf_selection(r)).flatten();
-                    let palette_height=64.+(if reading_selection.is_some(){32.}else{0.})+(if r.claim_region_mode||available{32.}else{0.});
+                    let show_reading=!reading_actions.is_empty();
+                    let palette_height=64.+(if show_reading{32.}else{0.})+(if r.claim_region_mode||available{32.}else{0.});
                     let x=(rect[0]*w).min((w-188.).max(0.));let y=(rect[3]*h+8.).min((h-palette_height).max(0.));
                     let palette_source=(r.open_serial,r.selection_token,page);
                     paper=paper.child(div().id(("selection-palette",page as usize)).block_mouse_except_scroll().absolute().left(px(x)).top(px(y)).w(px(188.)).bg(rgb(0xffffff)).border_1().border_color(rgb(0xBBBBBB)).rounded_md().shadow_md().p_1().flex().flex_col().gap_1()
@@ -1195,15 +1203,13 @@ impl Workbench {
                             .children(reader::AnnotationStyle::TEXT.into_iter().filter(|_|r.saved_markup.is_none()).enumerate().map(|(i,style)|ds::action(("palette-style",i),style.icon(),crate::i18n::action(style.label()),false).bg(rgb(if r.annotation_kind==style.kind(){ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_kind=style.kind().into();}cx.notify();}))))
                             .children((!r.selected_text.is_empty()).then(||ds::action("palette-excerpt","quote",crate::i18n::action("palette-excerpt"),false).on_click(cx.listener(|this,_,window,cx|{let res=this.note_from_selection(window,cx);this.report(res,crate::i18n::text("status.excerpt-and-source-added-to-note-draft"));cx.notify();}))))
                         ))
-                        .children(reading_selection.map(|selection|div().flex().gap_1().items_center().justify_center()
-                            .children(crate::reader_assistant_ui::reader_selection_actions().into_iter().map(|(purpose,id,icon,label)|{
-                                let selection=selection.clone();
+                        .children(show_reading.then(||div().flex().gap_1().items_center().justify_center()
+                            .children(reading_actions.into_iter().map(|(id,icon,label,handoff)|
                                 ds::action(id,icon,crate::i18n::action(label),false).on_click(cx.listener(move|this,_,window,cx|{
-                                    let current=this.reader.as_ref().filter(|r|(r.open_serial,r.selection_token,r.page)==palette_source).and_then(crate::reader_assistant_selection::pdf_selection);
-                                    if current.as_ref()==Some(&selection){if let Err(e)=this.open_reader_assistant(selection.clone(),purpose,window,cx){this.report(Err(e),"");}}
+                                    if let Err(e)=handoff.open(this,window,cx){this.report(Err(e),"");}
                                     cx.notify();
                                 }))
-                            }))))
+                            ))))
                         .children((r.claim_region_mode||available).then(||ds::action("reader-resident-claim-send","agent-verifier",crate::i18n::action(if available{"study.resident.claim-send"}else{"study.resident.claim-no-verifier"}),available)
                             .when(!available,|d|d.opacity(0.4)).when(available,|d|d.on_click(cx.listener(move|this,_,window,cx|{
                                 let result:anyhow::Result<()>=(||{let r=this.reader.as_ref().filter(|r|(r.open_serial,r.selection_token,r.page)==palette_source).context(crate::i18n::text("study.resident.claim-region-failed"))?;

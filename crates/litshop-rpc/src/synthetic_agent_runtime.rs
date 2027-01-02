@@ -181,11 +181,12 @@ impl SyntheticAgentRuntime{
     }
     fn connect(&mut self)->Result<()>{
         ensure!(self.actor.is_none(),"Synthetic actor already created");self.fixture.verify()?;
-        let expected=self.fixture.profile.review()?;
-        ensure!(expected.sha256()==self.fixture.program_sha,"Fixed peer executable changed");
         let review=MainSessionReview::prepare(&self.fixture.store,&self.fixture.project,&self.fixture.project_snapshot,&self.fixture.registry,&self.fixture.binding.id,MainWorkflowSelection::none())?;
         ensure!(review.profile()==&self.fixture.profile&&review.binding()==&self.fixture.binding&&review.tools().is_empty(),"Unexpected synthetic profile/tool selection");
-        ensure!(self.fixture.profile.review()?.sha256()==self.fixture.program_sha,"Fixed peer executable changed");
+        // Check the digest of the actual launch being reserved, not separate
+        // full-file hashes of the same executable before and after review.
+        // The worker still reverifies the reviewed launch before spawning.
+        ensure!(review.launch().sha256()==self.fixture.program_sha,"Fixed peer executable changed");
         let actor=MainCoordinatorSession::start(&mut self.fixture.store,&mut self.sessions,review,true)?;
         self.actor=Some(actor);Ok(())
     }
