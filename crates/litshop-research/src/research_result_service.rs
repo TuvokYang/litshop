@@ -246,7 +246,13 @@ impl ArchivedAttemptIdentity{
 /// present these as the research's archived evidence, never as files produced
 /// by this individual task or as a replacement for actual task artifacts.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ArchivedEvidenceScope{ResearchGroup}
+pub enum ArchivedEvidenceScope{
+    ResearchGroup,
+    /// Exact same original path+digest is proven by this completed
+    /// attempt's immutable local receipt. This does not assert exclusive
+    /// authorship, or recover unsealed/earlier bytes.
+    TaskAttempt,
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct ArchivedAttemptEvidenceChoice{
     pub choice_id:String,pub display_path:String,pub role:ResultFileRole,pub size:u64,
@@ -309,6 +315,132 @@ impl ArchivedAttemptEvidenceOwner{
         ensure!(!self.retired,"Archived evidence owner retired");
         Ok(ArchivedAttemptEvidenceRead{attempt:self.attempt.clone(),offer:held.offer,bytes})
     }
+}
+use crate::study_project::StudySnapshot as ProjectSnapshot;
+use crate::study_scheduler::CompletedAttemptArtifactProvenance;
+
+/// Exact local journal receipt and the immutable archive must agree on the
+/// actual completion, not merely the task's UUID or a matching filename.
+fn verify_sealed_task_provenance(attempt:&ArchivedAttemptIdentity,proof:&CompletedAttemptArtifactProvenance)->Result<()>{
+    ensure!(proof.project_id==attempt.project_id&&proof.project_generation>0&&proof.project_generation<=attempt.project_generation
+        &&proof.task_id==attempt.task_id&&proof.attempt_id==attempt.attempt_id
+        &&proof.claim_revision>0&&proof.claim_revision<proof.finish_revision&&proof.finish_revision==attempt.task_revision
+        &&proof.committed_ms==attempt.ended_ms&&proof.result_sha256==attempt.result_sha256,
+        "Sealed archive and actual completed attempt differ");
+    Ok(())
+}
+fn sealed_file_has_task_receipt(file:&ArchivedFile,proof:&CompletedAttemptArtifactProvenance)->bool{
+    // Deliberately case-exact and no basename/normalized path/hash-only
+    // matching. Multiple genuine receipts for the same path and bytes
+    // still select the single actual sealed attachment; no exclusive
+    // authorship or restoration of intermediate versions is asserted.
+    proof.receipts.iter().any(|receipt|receipt.project_id==proof.project_id
+        &&receipt.generation==proof.project_generation&&receipt.path==file.path&&receipt.sha256==file.sha256)
+}
+/// Selected result read-only owner, restricted to files for which this exact
+/// successful attempt has a durable committed mutation receipt. Local
+/// provenance is not portable in a legacy .lit: no corresponding verified
+/// local journal means unavailable, never group evidence fallback.
+/// This wraps the existing exact sealed-file read admission, not a second
+/// byte reader or an old workspace lease.
+pub struct SealedTaskArtifactOwner{
+    inner:ArchivedAttemptEvidenceOwner,project:StudyProject,expected_project:ProjectSnapshot,
+    proof:CompletedAttemptArtifactProvenance,
+}
+/// Called only after an explicit current application owner selected the
+/// already-published archive and actual task/attempt. Returns None for
+/// missing receipts or no exact matching archived files. No write/export,
+/// provider access, original workspace read, or permission grant.
+pub fn prepare_sealed_task_artifacts(library:&Library,project:&StudyProject,expected_project:&ProjectSnapshot,
+    expected:&ResultSummary,attempt:&ArchivedAttemptIdentity,owner_approved:bool,current:&dyn Fn()->bool)
+    ->Result<Option<SealedTaskArtifactOwner>>{
+    ensure!(owner_approved&&current()&&project.bound_library()==library.root()
+        &&expected_project.id==attempt.project_id&&attempt.project_generation<=expected_project.generation,
+        "Explicit current task artifact selection required");
+    let (_,_,selected)=verify_current_sealed_selection(library,expected,true,current)?;
+    ensure!(ArchivedAttemptIdentity::from_selection(&selected,&attempt.task_id,&attempt.attempt_id)?==*attempt,
+        "Archived attempt identity changed");
+    let Some(proof)=crate::study_scheduler::resolve_archived_attempt_artifact_provenance(project,expected_project,
+        attempt.project_generation,&attempt.task_id,&attempt.attempt_id,attempt.task_revision,true,current)? else{return Ok(None)};
+    verify_sealed_task_provenance(attempt,&proof)?;
+    let choices=selected.manifest.contents.files.into_iter().filter(|file|sealed_file_has_task_receipt(file,&proof))
+        .map(|file|HeldArchivedEvidenceChoice{
+            offer:ArchivedAttemptEvidenceChoice{choice_id:uuid::Uuid::new_v4().to_string(),display_path:file.path.clone(),
+                role:file.role,size:file.size,scope:ArchivedEvidenceScope::TaskAttempt},file
+        }).collect::<Vec<_>>();
+    if choices.is_empty(){return Ok(None)}
+    ensure!(current()&&choices.len()<=crate::research_result::MAX_RESULT_FILES,"Task artifact selection unavailable");
+    let distinct=choices.iter().map(|c|c.offer.choice_id.as_str()).collect::<std::collections::BTreeSet<_>>();
+    ensure!(distinct.len()==choices.len(),"Duplicate task artifact choice");
+    let inner=ArchivedAttemptEvidenceOwner{library_root:library.root().to_path_buf(),expected:expected.clone(),
+        attempt:attempt.clone(),choices,retired:false};
+    Ok(Some(SealedTaskArtifactOwner{inner,project:project.clone(),expected_project:expected_project.clone(),proof}))
+}
+impl SealedTaskArtifactOwner{
+    pub fn attempt(&self)->&ArchivedAttemptIdentity{self.inner.attempt()}
+    pub fn choices(&self)->impl Iterator<Item=&ArchivedAttemptEvidenceChoice>{self.inner.choices()}
+    /// Whether the bounded original capture omitted receipts. Even true
+    /// does not claim that all produced files were selected for publication.
+    pub fn capture_complete(&self)->bool{self.proof.capture_complete}
+    pub fn retire(&mut self){self.inner.retire();}
+    fn revalidate(&self,library:&Library,current:&dyn Fn()->bool)->Result<()>{
+        ensure!(!self.inner.retired&&current()&&self.project.bound_library()==library.root()
+            &&library.root()==self.inner.library_root,"Task artifact owner unavailable");
+        let attempt=self.inner.attempt();
+        let actual=crate::study_scheduler::resolve_archived_attempt_artifact_provenance(&self.project,&self.expected_project,
+            attempt.project_generation,&attempt.task_id,&attempt.attempt_id,attempt.task_revision,true,current)?
+            .context("Actual completed artifact provenance unavailable")?;
+        verify_sealed_task_provenance(attempt,&actual)?;
+        ensure!(actual==self.proof&&current(),"Task artifact provenance changed");
+        Ok(())
+    }
+    pub fn read_choice(&mut self,library:&Library,choice_id:&str,max_bytes:u64,owner_approved:bool,current:&dyn Fn()->bool)
+        ->Result<ArchivedAttemptEvidenceRead>{
+        let result=(||{
+            ensure!(owner_approved&&current(),"Explicit current task artifact read required");
+            ensure!(self.inner.choices.iter().any(|c|c.offer.choice_id==choice_id
+                &&c.offer.scope==ArchivedEvidenceScope::TaskAttempt&&sealed_file_has_task_receipt(&c.file,&self.proof)),
+                "Unknown or consumed task artifact choice");
+            self.revalidate(library,current)?;
+            // Byte proof remains on the existing immutable .lit service.
+            // Consume exact owner alias; no filesystem or content fallback.
+            let read=self.inner.read_choice(library,choice_id,max_bytes,true,current)?;
+            self.revalidate(library,current)?;
+            ensure!(read.offer.scope==ArchivedEvidenceScope::TaskAttempt,"Task artifact scope changed");
+            Ok(read)
+        })();
+        if result.is_err(){self.retire();}
+        result
+    }
+}
+#[cfg(test)]
+#[test]
+fn task_artifact_matcher_requires_exact_completion_path_and_digest()->Result<()>{
+    use litshop_plugins::acp::{WorkspaceArtifactReceipt,WorkspaceArtifactKind};
+    let id=||uuid::Uuid::new_v4().to_string();
+    let attempt=ArchivedAttemptIdentity{project_id:id(),project_generation:3,task_id:id(),task_revision:7,
+        attempt_id:id(),ended_ms:123,result_sha256:"a".repeat(64)};
+    let correct=WorkspaceArtifactReceipt{project_id:attempt.project_id.clone(),generation:2,receipt_id:id(),
+        path:"report/result.md".into(),sha256:"b".repeat(64),before_sha256:None,kind:WorkspaceArtifactKind::Create};
+    let proof=CompletedAttemptArtifactProvenance{project_id:attempt.project_id.clone(),project_generation:2,task_id:attempt.task_id.clone(),
+        attempt_id:attempt.attempt_id.clone(),claim_revision:4,finish_revision:7,committed_ms:123,actor_sha256:"c".repeat(64),
+        result_sha256:attempt.result_sha256.clone(),capture_complete:true,receipts:vec![correct.clone()]};
+    verify_sealed_task_provenance(&attempt,&proof)?;
+    let file=ArchivedFile{path:correct.path,sha256:correct.sha256,attachment_id:id(),role:ResultFileRole::FinalReport,size:1};
+    assert!(sealed_file_has_task_receipt(&file,&proof));
+    assert!(!sealed_file_has_task_receipt(&ArchivedFile{path:"other/result.md".into(),..file.clone()},&proof));
+    assert!(!sealed_file_has_task_receipt(&ArchivedFile{path:"Report/result.md".into(),..file.clone()},&proof));
+    assert!(!sealed_file_has_task_receipt(&ArchivedFile{sha256:"d".repeat(64),..file},&proof));
+    for changed in [CompletedAttemptArtifactProvenance{task_id:id(),..proof.clone()},
+        CompletedAttemptArtifactProvenance{attempt_id:id(),..proof.clone()},
+        CompletedAttemptArtifactProvenance{project_id:id(),..proof.clone()},
+        CompletedAttemptArtifactProvenance{project_generation:4,..proof.clone()},
+        CompletedAttemptArtifactProvenance{finish_revision:8,..proof.clone()},
+        CompletedAttemptArtifactProvenance{committed_ms:124,..proof.clone()},
+        CompletedAttemptArtifactProvenance{result_sha256:"d".repeat(64),..proof.clone()}]{
+        assert!(verify_sealed_task_provenance(&attempt,&changed).is_err());
+    }
+    Ok(())
 }
 /// Legacy compatibility query. This older offset/total API performs a
 /// complete native-library scan and rejects incomplete claimed results.
@@ -469,6 +601,85 @@ mod application_tests{
         ArchiveFileRequest{path:"report.md".into(),role:ResultFileRole::FinalReport},
         ArchiveFileRequest{path:"reproduce.py".into(),role:ResultFileRole::Script}],remote_snapshot:None}}
     fn confirm(p:&PendingArchive,approved:bool)->ArchiveConfirmation{ArchiveConfirmation{candidate_unit_id:p.view().preview.unit_id.clone(),review_sha256:p.view().review_sha256.clone(),approved}}
+
+    #[test]
+    #[ignore="Requires explicitly selected verified local workspace test filesystem"]
+    fn actual_sealed_task_artifact_mapper_matches_only_exact_completed_receipts()->Result<()>{
+        use crate::{research_session::ResearchSessionLease,study_tools::StudyToolReview,study_workspace_tools::StudyWorkspaceToolReview};
+        use crate::study_scheduler::{AttemptAgentReceipt,AttemptRoleReceipt};
+        use litshop_plugins::acp::WorkspaceArtifactReceipt;
+        use sha2::{Digest,Sha256};
+        let (_dir,mut library,project,mut store)=setup()?;
+        let ps=project.declare_agent(project.snapshot()?.generation,crate::study_project::StudyAgentRole::Executor,
+            "Fixture executor","fixture-worker","Fixture worker")?;
+        let role=ps.agent_bindings[0].clone();
+        let task=store.add_task(TaskSpec{prompt_config:None,title:"Artifact producer".into(),prompt:"Fixture".into(),dependencies:vec![],parent_id:None})?;
+        let initial=store.snapshot()?.tasks.into_iter().find(|t|t.id==task).unwrap();
+        let claim=store.claim_ready(1,&BTreeMap::from([(task.clone(),initial.revision)]))?.remove(0);
+        store.mark_running_with_agent(&task,&claim.run_id,Some(AttemptAgentReceipt{profile_id:"fixture-worker".into(),profile_revision:1,
+            profile_name:"Fixture worker".into(),executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),prompt_graph:None,
+            role:Some(AttemptRoleReceipt{project_id:ps.id.clone(),project_generation:ps.generation,binding_id:role.id.clone(),
+                binding_revision:role.revision,role:role.role,name:role.name.clone()})}))?;
+        // Actual reviewed workspace mutations and committed tool responses.
+        // This backend fixture supplies the trusted receipts to the private
+        // scheduler seam; the scheduled provider capture is tested separately.
+        let names=std::collections::BTreeSet::from(["read_workspace_file".to_string(),"write_workspace_file".to_string()]);
+        let scope=StudyToolReview::prepare_scope_only(&project,"sealed fixture")?.approve(true)?;
+        let workspace=StudyWorkspaceToolReview::prepare(&project,"sealed fixture",&names)?.approve(true,|_|Ok(true))?;
+        let lease=ResearchSessionLease::with_workspace(None,Some(scope),Some(workspace))?;
+        let actual_text="# Owner-reviewed artifact bytes";
+        let previous=format!("{:x}",Sha256::digest(b"# Final report\nOwner evidence"));
+        let write=|path:&str,expected:&str,data:&str|->Result<WorkspaceArtifactReceipt>{
+            WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",
+                &serde_json::json!({"path":path,"expected_sha256":expected,"encoding":"utf8","data":data}))?)
+                .context("Actual committed tool receipt missing")
+        };
+        let correct=write("report.md",&previous,actual_text)?;
+        let wrong_path=write("unselected-producer.md","missing",actual_text)?;
+        let old=write("changed.md","missing","old bytes")?;
+        let batch=store.prepare_completed_attempt_artifacts(&task,&claim.run_id,claim.task.revision,vec![correct.clone(),wrong_path,old],true)?;
+        lease.revoke()?;drop(lease);
+        assert!(store.finish_success_guarded_with_artifacts(&task,&claim.run_id,"Actual fixture success",Some(batch),&||true)?);
+        complete(&mut store)?; // genuine success but no receipt: group-only
+        fs::write(project.workspace().join("duplicate.md"),actual_text)?;
+        fs::write(project.workspace().join("changed.md"),b"later owner bytes")?;
+        let mut request=request();
+        for path in ["duplicate.md","changed.md"]{request.selected.push(ArchiveFileRequest{path:path.into(),role:ResultFileRole::Evidence});}
+        let pending=prepare_archive(&library,&project,&store,request,true,&||true)?;
+        let confirmation=confirm(&pending,true);
+        let ArchiveCommitOutcome::Published{selection}=pending.confirm(&mut library,&project,&store,confirmation,&||true)? else{
+            anyhow::bail!("Fixture archive not published")
+        };
+        let attempt=ArchivedAttemptIdentity::from_selection(&selection,&task,&claim.run_id)?;
+        let other=selection.manifest.contents.tasks.iter().find(|t|t.id!=task).unwrap();
+        let legacy=ArchivedAttemptIdentity::from_selection(&selection,&other.id,other.run_id.as_deref().unwrap())?;
+        let current=project.snapshot()?;
+        assert!(prepare_sealed_task_artifacts(&library,&project,&current,&selection.summary,&legacy,true,&||true)?.is_none());
+        assert_eq!(prepare_archived_attempt_evidence(&library,&selection.summary,&attempt,true,&||true)?.choices().count(),4);
+        assert!(prepare_sealed_task_artifacts(&library,&project,&current,&selection.summary,&attempt,false,&||true).is_err());
+        let mut corrupt=attempt.clone();corrupt.result_sha256="d".repeat(64);
+        assert!(prepare_sealed_task_artifacts(&library,&project,&current,&selection.summary,&corrupt,true,&||true).is_err());
+        let open=||prepare_sealed_task_artifacts(&library,&project,&current,&selection.summary,&attempt,true,&||true);
+        let mut owner=open()?.context("Verified task artifacts unavailable")?;
+        assert!(owner.capture_complete());assert_eq!(owner.choices().count(),1);
+        let offer=owner.choices().next().unwrap().clone();
+        assert_eq!(offer.scope,ArchivedEvidenceScope::TaskAttempt);assert_eq!(offer.display_path,"report.md");
+        // Original workspace can change after publication; only immutable
+        // .lit attachment is read, never those later workspace bytes.
+        fs::write(project.workspace().join("report.md"),b"later unrelated workspace version")?;
+        let read=owner.read_choice(&library,&offer.choice_id,4096,true,&||true)?;
+        assert_eq!(read.bytes,actual_text.as_bytes());assert_eq!(read.attempt,attempt);
+        assert!(owner.read_choice(&library,&offer.choice_id,4096,true,&||true).is_err());
+        let mut stale=open()?.unwrap();let choice=stale.choices().next().unwrap().choice_id.clone();
+        assert!(stale.read_choice(&library,&choice,4096,true,&||false).is_err());
+        assert!(stale.read_choice(&library,&choice,4096,true,&||true).is_err());
+        let mut owner=open()?.unwrap();let choice=owner.choices().next().unwrap().choice_id.clone();
+        let f=selection.manifest.contents.files.iter().find(|f|f.path=="report.md").unwrap();
+        assert_eq!(f.sha256,correct.sha256);
+        fs::write(library.verified_attachment_path(&selection.summary.unit_id,&f.attachment_id)?,b"tampered fixture archive")?;
+        assert!(owner.read_choice(&library,&choice,4096,true,&||true).is_err());assert_eq!(owner.choices().count(),0);
+        Ok(())
+    }
 
     #[test]
     #[ignore="Requires explicitly selected verified local workspace test filesystem"]

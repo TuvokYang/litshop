@@ -454,6 +454,59 @@ impl AttemptAgentReceipt{
         Ok(())
     }
 }
+// Persist metadata only, not tool rights, file bytes, an active lease, or
+// a new artifact store. This optional field is in the existing immutable
+// successful Finish transaction. Legacy events keep their exact wire shape.
+const MAX_FINISH_ARTIFACT_RECEIPTS:usize=64;
+const MAX_DURABLE_ARTIFACT_RECEIPTS:usize=16_384;
+const MAX_FINISH_ARTIFACT_BYTES:usize=96*1024;
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompletedAttemptArtifacts{
+    claim_revision:u64,project_id:String,project_generation:u64,actor_sha256:String,
+    /// False if the active bounded capture had to omit entries or retained
+    /// an archive-ineligible path. Never claim to cover all mutations.
+    capture_complete:bool,
+    receipts:Vec<litshop_plugins::acp::WorkspaceArtifactReceipt>,
+}
+/// Owner-local metadata from one actually committed successful attempt.
+/// It identifies provenance only, not an authorization to open the original
+/// workspace or any sealed attachment. No new external route is enabled.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct CompletedAttemptArtifactProvenance{
+    pub project_id:String,pub project_generation:u64,pub task_id:String,pub attempt_id:String,
+    pub claim_revision:u64,pub finish_revision:u64,pub committed_ms:u64,pub actor_sha256:String,pub result_sha256:String,
+    pub capture_complete:bool,pub receipts:Vec<litshop_plugins::acp::WorkspaceArtifactReceipt>,
+}
+fn artifact_actor_digest(agent:&AttemptAgentReceipt)->Result<String>{
+    agent.validate()?;Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(agent)?)))
+}
+fn checked_artifact_ids(batch:&CompletedAttemptArtifacts,record:&TaskRecord)->Result<BTreeSet<Uuid>>{
+    use litshop_plugins::acp::WorkspaceArtifactKind;
+    let agent=record.timeline.last_agent.as_ref().context("Missing actual attempt actor")?;
+    let role=agent.role.as_ref().context("Missing exact reviewed project actor")?;
+    ensure!(record.task.status==TaskStatus::Running&&record.attempt_claim_revision==Some(batch.claim_revision)
+        &&role.project_id==batch.project_id&&role.project_generation==batch.project_generation
+        &&artifact_actor_digest(agent)?==batch.actor_sha256,
+        "Artifact provenance differs from actual claim or actor");
+    ensure!(!batch.receipts.is_empty()&&batch.receipts.len()<=MAX_FINISH_ARTIFACT_RECEIPTS
+        &&serde_json::to_vec(batch)?.len()<=MAX_FINISH_ARTIFACT_BYTES,"Artifact provenance budget");
+    let digest=|h:&str|h.len()==64&&h.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+    let mut ids=BTreeSet::new();
+    for r in &batch.receipts{
+        let id=Uuid::parse_str(&r.receipt_id)?;
+        ensure!(!id.is_nil()&&id.to_string()==r.receipt_id&&ids.insert(id)
+            &&r.project_id==batch.project_id&&r.generation==batch.project_generation&&digest(&r.sha256)
+            &&r.before_sha256.as_deref().is_none_or(digest)
+            &&(r.kind==WorkspaceArtifactKind::Replace)==r.before_sha256.is_some(),
+            "Invalid or duplicate committed artifact identity");
+        // Archive-compatible relative paths only; no credential/temp path
+        // or original bytes are persisted as archive provenance.
+        litshop_plugins::validate_workspace_relative_path(&r.path)?;
+        crate::research_result::reviewed_path(&r.path)?;
+    }
+    Ok(ids)
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DependencyFence {
@@ -507,6 +560,8 @@ enum Action {
         run: String,
         status: TaskStatus,
         output: String,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        artifacts:Option<CompletedAttemptArtifacts>,
     },
     Cancel {
         id: String,
@@ -602,6 +657,8 @@ struct TaskRecord {
     legacy_board_delegation:Option<board_snapshot::LegacyBoardDelegation>,
     /// Pending revision consumed by the current attempt; replay-derived.
     claim_from_revision:Option<u64>,
+    /// Actual Claim sequence (not the pre-claim pending revision).
+    attempt_claim_revision:Option<u64>,
     graph_pin:Option<SavedTaskGraphPin>,
     /// Replay-derived revision of the last task change other than an exact
     /// reviewed graph pin. A graph-only revision chain may retain original
@@ -633,6 +690,8 @@ struct Projection {
     revision: u64,
     tasks: BTreeMap<String, TaskRecord>,
     runs: BTreeSet<String>,
+    /// Compact global receipt identity fence; bounded by journal policy.
+    completed_artifact_ids:BTreeSet<Uuid>,
     todos:BTreeMap<String,StudyTodo>,
     owner_task_inputs:BTreeMap<String,OwnerTaskInput>,
     coordinator: coordinator::CoordinatorProjection,
@@ -1021,6 +1080,7 @@ impl Projection {
                         },
                         legacy_board_delegation,
                         claim_from_revision:None,
+                        attempt_claim_revision:None,
                         graph_pin:None,
                         last_non_graph_pin_revision:seq,
                         consumed: vec![],
@@ -1119,6 +1179,7 @@ impl Projection {
                     r.task.status = TaskStatus::Claimed;
                     r.task.active_run = Some(run.clone());
                     r.claim_from_revision=Some(*expected);
+                    r.attempt_claim_revision=Some(seq);
                     r.consumed = dependencies.clone();
                     r.lifecycle_next=0;r.descriptor_reviewed=false;r.attempt_descriptor=None;
                 });
@@ -1146,7 +1207,7 @@ impl Projection {
                 id,
                 run,
                 status,
-                output,
+                output,artifacts,
             } => {
                 let record = self.attempt(id, run)?;
                 ensure!(!self.resident_task(id,current)||*status!=TaskStatus::Succeeded,"Persistent verifier cannot complete as one-shot success");
@@ -1176,6 +1237,13 @@ impl Projection {
                     })
                 }else{None};
                 if let Some(s)=&descriptor{s.validate()?;}
+                if let Some(batch)=artifacts{
+                    ensure!(*status==TaskStatus::Succeeded,"Artifact provenance cannot be attached to an uncompleted result");
+                    let ids=checked_artifact_ids(batch,record)?;
+                    ensure!(self.completed_artifact_ids.len()+ids.len()<=MAX_DURABLE_ARTIFACT_RECEIPTS
+                        &&ids.is_disjoint(&self.completed_artifact_ids),"Repeated or over-budget committed artifact identity");
+                    self.completed_artifact_ids.extend(ids);
+                }
                 self.update(id, seq, |r| {
                     r.task.status = *status;
                     r.task.last_output = Some(output.clone());
@@ -1238,6 +1306,7 @@ impl Projection {
                     r.task.last_output = None;
                     r.task.active_run = None;
                     r.claim_from_revision=None;
+                    r.attempt_claim_revision=None;
                     r.consumed.clear();
                     r.checklist_changed_after_success=false;
                 });
@@ -2128,7 +2197,7 @@ impl StudyStore {
             id: id.into(),
             run: run_id.into(),
             status,
-            output: output.into(),
+            output: output.into(),artifacts:None,
         }])
     }
     /// A candidate successful result must still have the reviewed authority
@@ -2138,6 +2207,26 @@ impl StudyStore {
     pub fn finish_success_guarded(
         &mut self, id: &str, run_id: &str, output: &str, guard: &dyn Fn() -> bool,
     ) -> Result<bool> {
+        self.finish_success_guarded_with_artifacts(id,run_id,output,None,guard)
+    }
+    /// Prepare metadata only from the actual already-captured dispatch
+    /// journal. No write yet, so invalid/over-budget capture can be omitted
+    /// without retrying an uncertain terminal transaction.
+    pub(crate) fn prepare_completed_attempt_artifacts(&self,id:&str,run:&str,claim_revision:u64,
+        receipts:Vec<litshop_plugins::acp::WorkspaceArtifactReceipt>,capture_complete:bool)->Result<CompletedAttemptArtifacts>{
+        self.healthy()?;let r=self.state.attempt(id,run)?;
+        let agent=r.timeline.last_agent.as_ref().context("Missing exact actor")?;
+        let role=agent.role.as_ref().context("No registered project actor")?;
+        let batch=CompletedAttemptArtifacts{claim_revision,project_id:role.project_id.clone(),project_generation:role.project_generation,
+            actor_sha256:artifact_actor_digest(agent)?,capture_complete,receipts};
+        let ids=checked_artifact_ids(&batch,r)?;
+        ensure!(ids.is_disjoint(&self.state.completed_artifact_ids)
+            &&self.state.completed_artifact_ids.len()+ids.len()<=MAX_DURABLE_ARTIFACT_RECEIPTS,"Repeated or over-budget committed artifact identity");
+        Ok(batch)
+    }
+    pub(crate) fn finish_success_guarded_with_artifacts(
+        &mut self,id:&str,run_id:&str,output:&str,artifacts:Option<CompletedAttemptArtifacts>,guard:&dyn Fn()->bool,
+    )->Result<bool>{
         let denied = std::cell::Cell::new(false);
         let checked = || {
             let allowed = guard();
@@ -2145,7 +2234,7 @@ impl StudyStore {
             allowed
         };
         match self.append_guarded(vec![Action::Finish {
-            id:id.into(), run:run_id.into(), status:TaskStatus::Succeeded, output:output.into(),
+            id:id.into(), run:run_id.into(), status:TaskStatus::Succeeded, output:output.into(),artifacts,
         }], &checked) {
             Ok(()) => Ok(true),
             Err(_) if denied.get() => { self.healthy()?; Ok(false) },
@@ -2350,12 +2439,14 @@ fn read_history(
         );
         let action: Action = serde_json::from_str(&body)?;
         let (task_id, kind) = action.parts();
+        let mut payload=serde_json::to_value(&action)?;
+        if matches!(&action,Action::Finish{..}){if let Some(object)=payload.as_object_mut(){object.remove("artifacts");}}
         result.push(StudyEvent {
             seq,
             time,
             task_id: task_id.map(str::to_owned),
             kind: kind.into(),
-            payload: serde_json::to_value(&action)?,
+            payload,
         });
         current = seq;
         previous = digest;
@@ -2409,6 +2500,79 @@ pub(crate) struct StudyScheduleEdit {
     action: Action,
     owner: Value,
     live_endpoint: Option<LiveEndpoint>,
+}
+/// Explicit owner-selected project and historic exact completion identity.
+/// The dispatch generation is part of the original actor, and may predate
+/// the current project generation. This returns only the immutable private
+/// journal receipt, never permission to open a path or attachment.
+pub fn read_completed_attempt_artifact_provenance(project:&StudyProject,expected:&ProjectSnapshot,
+    dispatch_generation:u64,task:&str,run:&str,claim_revision:u64,finish_revision:u64,
+    owner_approved:bool,current:&dyn Fn()->bool)->Result<Option<CompletedAttemptArtifactProvenance>>{
+    ensure!(owner_approved&&current()&&dispatch_generation>0&&dispatch_generation<=expected.generation,
+        "Explicit archived attempt selection required");
+    let result=project.try_with_reviewed_snapshot(expected,||{
+        StudyScheduleBinding::open(&project.root().join("schedule"))?.completed_artifact_provenance(
+            &expected.id,dispatch_generation,task,run,claim_revision,finish_revision,current)
+    })?;
+    ensure!(current(),"Archived attempt read canceled");Ok(result)
+}
+/// Resolve an archive's exact successful finish row. Older sealed files
+/// never contained their actual claim sequence or dispatch generation, so
+/// derive them from the unique replay-verified run instead of guessing or
+/// turning renderer input into authority. Missing historical metadata is
+/// reported as None; do not infer a task file from group evidence.
+pub(crate) fn resolve_archived_attempt_artifact_provenance(project:&StudyProject,expected:&ProjectSnapshot,
+    archived_generation:u64,task:&str,run:&str,finish_revision:u64,
+    owner_approved:bool,current:&dyn Fn()->bool)->Result<Option<CompletedAttemptArtifactProvenance>>{
+    ensure!(owner_approved&&current()&&archived_generation>0&&archived_generation<=expected.generation,
+        "Explicit archived attempt selection required");
+    let result=project.try_with_reviewed_snapshot(expected,||{
+        StudyScheduleBinding::open(&project.root().join("schedule"))?.completed_artifact_provenance_lookup(
+            &expected.id,archived_generation,None,task,run,None,finish_revision,current)
+    })?;
+    ensure!(current(),"Archived attempt read canceled");Ok(result)
+}
+impl StudyScheduleBinding{
+    fn completed_artifact_provenance(&self,project_id:&str,generation:u64,task:&str,run:&str,claim_revision:u64,
+        finish_revision:u64,current:&dyn Fn()->bool)->Result<Option<CompletedAttemptArtifactProvenance>>{
+        self.completed_artifact_provenance_lookup(project_id,generation,Some(generation),task,run,Some(claim_revision),finish_revision,current)
+    }
+    fn completed_artifact_provenance_lookup(&self,project_id:&str,max_generation:u64,dispatch_generation:Option<u64>,
+        task:&str,run:&str,expected_claim:Option<u64>,finish_revision:u64,current:&dyn Fn()->bool)
+        ->Result<Option<CompletedAttemptArtifactProvenance>>{
+        ensure!(current()&&valid_id(project_id)&&valid_id(task)&&valid_id(run)&&max_generation>0&&finish_revision>1
+            &&expected_claim.is_none_or(|claim|claim>0&&claim<finish_revision),"Invalid completed artifact scope");
+        let mut connection=self.read_only_connection()?;
+        let tx=connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut found=None;let mut matched=false;let mut actual_claim=None;
+        let (_,head)=load_projection_observing(&tx,|action,seq,time|{
+            ensure!(current(),"Archived attempt read canceled");
+            if let Action::Claim{id,run:actual,..}=action{
+                if actual==run{
+                    ensure!(id==task&&seq<finish_revision&&actual_claim.is_none()&&expected_claim.is_none_or(|claim|claim==seq),
+                        "Completed claim identity differs");
+                    actual_claim=Some(seq);
+                }
+            }
+            if seq!=finish_revision{return Ok(())}
+            let Action::Finish{id,run:actual,status:TaskStatus::Succeeded,output,artifacts,..}=action else{
+                anyhow::bail!("Selected revision is not a successful completion")
+            };
+            ensure!(id==task&&actual==run&&time>0&&actual_claim.is_some(),"Completed attempt identity differs");
+            matched=true;
+            if let Some(batch)=artifacts{
+                ensure!(batch.project_id==project_id&&batch.project_generation<=max_generation
+                    &&dispatch_generation.is_none_or(|g|g==batch.project_generation)&&actual_claim==Some(batch.claim_revision),
+                    "Completed artifact scope differs");
+                found=Some(CompletedAttemptArtifactProvenance{project_id:project_id.into(),project_generation:batch.project_generation,task_id:task.into(),
+                    attempt_id:run.into(),claim_revision:batch.claim_revision,finish_revision,committed_ms:time,actor_sha256:batch.actor_sha256.clone(),
+                    result_sha256:format!("{:x}",Sha256::digest(output.as_bytes())),capture_complete:batch.capture_complete,receipts:batch.receipts.clone()});
+            }
+            Ok(())
+        })?;
+        ensure!(actual_claim.is_some()&&matched&&head.seq>=finish_revision&&current(),"Completed attempt revision unavailable");
+        tx.commit()?;self.current()?;ensure!(current(),"Archived attempt read canceled");Ok(found)
+    }
 }
 impl StudyScheduleBinding {
     pub(crate) fn open(control: &Path) -> Result<Self> {
@@ -3211,6 +3375,71 @@ mod tests {
     }
 
     #[test]
+    fn completed_artifact_provenance_atomic_exact_replay_and_legacy_no_claims()->Result<()>{
+        use litshop_plugins::acp::{WorkspaceArtifactReceipt,WorkspaceArtifactKind};
+        let (dir,mut store)=setup();
+        let id=store.add_task(spec("Artifact result",&[]))?;
+        let claim=store.claim_ready(1,&approve(&store))?.pop().unwrap();
+        let project=new_id();let generation=7;
+        let agent=AttemptAgentReceipt{profile_id:"worker".into(),profile_revision:1,profile_name:"Fixture worker".into(),
+            executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),prompt_graph:None,role:Some(AttemptRoleReceipt{
+                project_id:project.clone(),project_generation:generation,binding_id:new_id(),binding_revision:1,
+                role:crate::study_project::StudyAgentRole::Executor,name:"Fixture role".into()})};
+        store.mark_running_with_agent(&id,&claim.run_id,Some(agent.clone()))?;
+        // Synthetic typed receipt tests the private scheduler admission
+        // and journal. It does not stand in for the real dispatcher test.
+        let receipt=WorkspaceArtifactReceipt{project_id:project.clone(),generation,receipt_id:new_id(),
+            path:"result.txt".into(),sha256:"c".repeat(64),before_sha256:None,kind:WorkspaceArtifactKind::Create};
+        let prepare=|s:&StudyStore,rows|s.prepare_completed_attempt_artifacts(&id,&claim.run_id,claim.task.revision,rows,true);
+        assert!(prepare(&store,vec![receipt.clone(),receipt.clone()]).is_err());
+        assert!(prepare(&store,vec![WorkspaceArtifactReceipt{generation:generation+1,..receipt.clone()}]).is_err());
+        assert!(prepare(&store,vec![WorkspaceArtifactReceipt{path:"../outside".into(),..receipt.clone()}]).is_err());
+        assert!(prepare(&store,vec![WorkspaceArtifactReceipt{path:"tmp/cache.txt".into(),..receipt.clone()}]).is_err());
+        assert!(prepare(&store,vec![WorkspaceArtifactReceipt{kind:WorkspaceArtifactKind::Replace,..receipt.clone()}]).is_err());
+        assert!(store.prepare_completed_attempt_artifacts(&id,&claim.run_id,claim.task.revision+1,vec![receipt.clone()],true).is_err());
+        let batch=prepare(&store,vec![receipt.clone()])?;
+        let mut corrupt=batch.clone();corrupt.actor_sha256="d".repeat(64);
+        assert!(store.state.clone().apply(store.head.seq+1,&Action::Finish{id:id.clone(),run:claim.run_id.clone(),
+            status:TaskStatus::Succeeded,output:"forged evidence".into(),artifacts:Some(corrupt)},false).is_err());
+        let before=store.snapshot()?;
+        let checks=std::cell::Cell::new(0);
+        assert!(!store.finish_success_guarded_with_artifacts(&id,&claim.run_id,"denied",Some(batch.clone()),&||{
+            let c=checks.get()+1;checks.set(c);c==1
+        })?);
+        assert_eq!(store.snapshot()?,before);assert!(!store.state.completed_artifact_ids.contains(&Uuid::parse_str(&receipt.receipt_id)?));
+        assert!(store.finish_success_guarded_with_artifacts(&id,&claim.run_id,"actual success",Some(batch),&||true)?);
+        let finish=task(&store,&id).revision;
+        assert!(store.history(0,100)?.iter().all(|e|e.payload.get("artifacts").is_none()));
+        let reader=StudyScheduleBinding::open(dir.path())?;
+        let read=|current:&dyn Fn()->bool|reader.completed_artifact_provenance(&project,generation,&id,&claim.run_id,claim.task.revision,finish,current);
+        let selected=read(&||true)?.context("Expected exact retained receipt")?;
+        assert_eq!(selected.receipts,vec![receipt.clone()]);assert_eq!(selected.actor_sha256,artifact_actor_digest(&agent)?);
+        assert!(selected.capture_complete&&selected.committed_ms>0);
+        assert_eq!(selected.result_sha256,format!("{:x}",Sha256::digest(b"actual success")));
+        assert_eq!(reader.completed_artifact_provenance_lookup(&project,generation+1,None,&id,&claim.run_id,None,finish,&||true)?,Some(selected.clone()));
+        assert!(reader.completed_artifact_provenance_lookup(&project,generation-1,None,&id,&claim.run_id,None,finish,&||true).is_err());
+        assert!(read(&||false).is_err());
+        assert!(reader.completed_artifact_provenance(&project,generation+1,&id,&claim.run_id,claim.task.revision,finish,&||true).is_err());
+        assert!(reader.completed_artifact_provenance(&project,generation,&id,&new_id(),claim.task.revision,finish,&||true).is_err());
+        assert!(reader.completed_artifact_provenance(&project,generation,&id,&claim.run_id,claim.task.revision+1,finish,&||true).is_err());
+        // Explicit retry produces a different attempt. A replay of even
+        // identical prior receipt identity is rejected before journal write.
+        store.retry(&id,finish,"Owner-selected new attempt")?;
+        let again=store.claim_ready(1,&approve(&store))?.pop().unwrap();
+        store.mark_running_with_agent(&id,&again.run_id,Some(agent))?;
+        assert!(store.prepare_completed_attempt_artifacts(&id,&again.run_id,again.task.revision,vec![receipt],true).is_err());
+        store.finish(&id,&again.run_id,TaskStatus::Succeeded,"ordinary legacy-style completion")?;
+        let again_finish=task(&store,&id).revision;
+        let legacy=serde_json::to_value(Action::Finish{id:id.clone(),run:again.run_id.clone(),
+            status:TaskStatus::Succeeded,output:String::new(),artifacts:None})?;
+        assert!(legacy.get("artifacts").is_none());
+        drop(store);let reopened=StudyStore::open(dir.path())?;
+        assert_eq!(read(&||true)?,Some(selected));
+        assert!(reader.completed_artifact_provenance(&project,generation,&id,&again.run_id,again.task.revision,again_finish,&||true)?.is_none());
+        assert_eq!(task(&reopened,&id).status,TaskStatus::Succeeded);Ok(())
+    }
+
+    #[test]
     fn parallel_and_serial_shared_todo_exact_revision_claims() {
         let (_dir, mut study) = setup();
         let a = study.add_task(spec("A", &[])).unwrap();
@@ -3493,7 +3722,7 @@ mod tests {
             // A's post-success TODO pending, or amended criteria later Done.
             Action::Claim{id:b.clone(),expected:b_rev,run:old_b_run.clone(),dependencies:vec![DependencyFence{id:a.clone(),revision:a_rev}],resident_binding:None},
             Action::Running{id:b.clone(),run:old_b_run.clone(),agent:None,descriptor_reviewed:false},
-            Action::Finish{id:b.clone(),run:old_b_run.clone(),status:TaskStatus::Succeeded,output:"historical B".into()},
+            Action::Finish{id:b.clone(),run:old_b_run.clone(),status:TaskStatus::Succeeded,output:"historical B".into(),artifacts:None},
             Action::TodoStatus{id:item.clone(),task:a.clone(),expected_task:a_rev,run:None,expected:item_rev,status:TodoStatus::Done,reason:"Legacy finished amended checklist".into()},
         ]);
         let history=study.history(0,100).unwrap();
