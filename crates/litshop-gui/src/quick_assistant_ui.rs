@@ -75,7 +75,7 @@ impl OverlayAnchor{
     fn panel(self,v:OwnerViewport)->Self{self.clamp(v,v.panel_size())}
     fn avatar(self,v:OwnerViewport)->Self{
         let side=v.avatar_size();
-        self.panel(v).clamp(v,PanelSize{width:side,height:side})
+        self.clamp(v,PanelSize{width:side,height:side})
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -85,15 +85,20 @@ impl TitleHit{fn contains(self,p:[f32;2])->bool{self.bounds.contains(p)&&self.cl
 struct OverlayHit{panel:Option<Uuid>,expanded:bool,bounds:OwnerRect,clip:OwnerRect}
 impl OverlayHit{fn contains(self,p:[f32;2])->bool{self.bounds.contains(p)&&self.clip.contains(p)}}
 #[derive(Clone,Copy,Debug,PartialEq)]
-struct OverlayDrag{panel:Uuid,viewport:OwnerViewport,origin:[f32;2],anchor:OverlayAnchor}
+struct OverlayDrag{panel:Uuid,viewport:OwnerViewport,origin:[f32;2],anchor:OverlayAnchor,avatar:bool,moved_far:bool}
 impl OverlayDrag{
     fn begin(panel:Uuid,viewport:OwnerViewport,hit:TitleHit,point:[f32;2],anchor:OverlayAnchor)->Option<Self>{
-        (hit.panel==panel&&hit.contains(point)&&viewport.contains(point)).then_some(Self{panel,viewport,origin:point,anchor:anchor.panel(viewport)})
+        (hit.panel==panel&&hit.contains(point)&&viewport.contains(point)).then_some(Self{panel,viewport,origin:point,anchor:anchor.panel(viewport),avatar:false,moved_far:false})
     }
+    fn begin_avatar(panel:Uuid,viewport:OwnerViewport,hit:OverlayHit,point:[f32;2],anchor:OverlayAnchor)->Option<Self>{
+        (!hit.expanded&&hit.panel.unwrap_or(Uuid::nil())==panel&&hit.contains(point)&&viewport.contains(point))
+            .then_some(Self{panel,viewport,origin:point,anchor:anchor.avatar(viewport),avatar:true,moved_far:false})
+    }
+    fn crosses_threshold(self,p:[f32;2])->bool{p.iter().all(|v|v.is_finite())&&((p[0]-self.origin[0]).powi(2)+(p[1]-self.origin[1]).powi(2))>=16.}
     fn moved(self,panel:Uuid,viewport:OwnerViewport,p:[f32;2])->Option<OverlayAnchor>{
         if self.panel!=panel||self.viewport!=viewport||!p.iter().all(|v|v.is_finite()){return None;}
-        Some(OverlayAnchor{right:self.anchor.right-(p[0]-self.origin[0]),
-            bottom:self.anchor.bottom-(p[1]-self.origin[1])}.panel(viewport))
+        let anchor=OverlayAnchor{right:self.anchor.right-(p[0]-self.origin[0]),bottom:self.anchor.bottom-(p[1]-self.origin[1])};
+        Some(if self.avatar{anchor.avatar(viewport)}else{anchor.panel(viewport)})
     }
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -284,6 +289,10 @@ impl QuickAssistantUi{
     }
     pub(super) fn cancel_drag(&mut self){self.drag=None;}
     fn move_drag(&mut self,panel:Uuid,point:[f32;2])->bool{
+        if let Some(drag)=self.drag.as_mut(){
+            if drag.avatar&&!drag.moved_far&&!drag.crosses_threshold(point){return true;}
+            drag.moved_far=true;
+        }
         let next=self.drag.and_then(|drag|self.viewport.get().and_then(|v|drag.moved(panel,v,point)));
         match next{Some(anchor)=>{self.anchor=anchor;true},None=>{self.drag=None;false}}
     }
@@ -293,7 +302,7 @@ impl QuickAssistantUi{
     /// never members of the gesture hitbox.
     pub(super) fn capture(&self,root:&std::path::Path,epoch:&Arc<()>,cx:&mut Context<Workbench>)->impl IntoElement{
         let weak=cx.weak_entity();let root=root.to_owned();let epoch=Arc::downgrade(epoch);
-        let viewport=self.viewport.clone();let title_hit=self.title_hit.clone();let dragging=self.drag.is_some();
+        let viewport=self.viewport.clone();let title_hit=self.title_hit.clone();let overlay_hit=self.overlay_hit.clone();let dragging=self.drag.is_some();
         gpui::canvas(|_,_,_|(),move|bounds,(),window,app|{
             let (Some(bounds),Some(clip))=(OwnerRect::actual(bounds),OwnerRect::actual(window.content_mask().bounds))else{return;};
             let measured=OwnerViewport{bounds,clip};
@@ -314,17 +323,24 @@ impl QuickAssistantUi{
                 if !phase.capture()||e.button!=gpui::MouseButton::Left{return;}
                 let point=[f32::from(e.position.x),f32::from(e.position.y)];
                 let hit=down_hit.get().filter(|hit|hit.contains(point)&&measured.contains(point));
-                if hit.is_none()&&!down.read_with(app,|this,_|this.quick_assistant.drag.is_some()).unwrap_or(false){return;}
+                let avatar_hit=overlay_hit.get().filter(|hit|!hit.expanded&&hit.contains(point)&&measured.contains(point));
+                if hit.is_none()&&avatar_hit.is_none()&&!down.read_with(app,|this,_|this.quick_assistant.drag.is_some()).unwrap_or(false){return;}
                 let blocked=!window.is_window_active()||app.has_active_drag()||crate::owned_dialog::active(window,app);
                 let _=down.update(app,|this,cx|{
                     let retired=this.quick_assistant.drag.take().is_some();
                     let valid=!blocked&&!this.notifications.open&&this.profiles.superseded_target().is_none()
                         &&this.root==down_root&&down_epoch.upgrade().is_some_and(|e|Arc::ptr_eq(&e,&this.library_open_epoch))
-                        &&this.quick_assistant.expanded&&this.quick_assistant.current(&this.root,&this.library_open_epoch)
                         &&this.quick_assistant.viewport.get()==Some(measured);
                     if valid{
-                        if let (Some(hit),Some(owner))=(hit,this.quick_assistant.owner.as_ref()){
-                            this.quick_assistant.drag=OverlayDrag::begin(owner.panel,measured,hit,point,this.quick_assistant.anchor);
+                        if this.quick_assistant.expanded&&this.quick_assistant.current(&this.root,&this.library_open_epoch){
+                            if let (Some(hit),Some(owner))=(hit,this.quick_assistant.owner.as_ref()){
+                                this.quick_assistant.drag=OverlayDrag::begin(owner.panel,measured,hit,point,this.quick_assistant.anchor);
+                            }
+                        }else if !this.quick_assistant.expanded{
+                            if let Some(hit)=avatar_hit{
+                                let panel=this.quick_assistant.owner.as_ref().map(|o|o.panel).unwrap_or(Uuid::nil());
+                                this.quick_assistant.drag=OverlayDrag::begin_avatar(panel,measured,hit,point,this.quick_assistant.anchor);
+                            }
                         }
                     }
                     let armed=this.quick_assistant.drag.is_some();
@@ -345,11 +361,11 @@ impl QuickAssistantUi{
                 let _=motion.update(app,|this,cx|{
                     let valid=!blocked&&!this.notifications.open&&this.profiles.superseded_target().is_none()
                         &&this.root==move_root&&move_epoch.upgrade().is_some_and(|e|Arc::ptr_eq(&e,&this.library_open_epoch))
-                        &&this.quick_assistant.expanded&&this.quick_assistant.current(&this.root,&this.library_open_epoch);
+                        &&this.quick_assistant.drag.is_some_and(|d| d.avatar==!this.quick_assistant.expanded)
+                        &&(!this.quick_assistant.expanded||this.quick_assistant.current(&this.root,&this.library_open_epoch));
                     if valid&&e.dragging(){
-                        if let Some(panel)=this.quick_assistant.owner.as_ref().map(|o|o.panel){
-                            let _=this.quick_assistant.move_drag(panel,[f32::from(e.position.x),f32::from(e.position.y)]);
-                        }else{this.quick_assistant.cancel_drag();}
+                        let panel=this.quick_assistant.owner.as_ref().map(|o|o.panel).unwrap_or(Uuid::nil());
+                        let _=this.quick_assistant.move_drag(panel,[f32::from(e.position.x),f32::from(e.position.y)]);
                     }else{this.quick_assistant.cancel_drag();}
                     cx.stop_propagation();cx.notify();
                 });
@@ -361,11 +377,18 @@ impl QuickAssistantUi{
                 let _=up.update(app,|this,cx|{
                     let valid=!blocked&&!this.notifications.open&&this.profiles.superseded_target().is_none()
                         &&this.root==up_root&&up_epoch.upgrade().is_some_and(|e|Arc::ptr_eq(&e,&this.library_open_epoch))
-                        &&this.quick_assistant.expanded&&this.quick_assistant.current(&this.root,&this.library_open_epoch);
-                    if valid{if let Some(panel)=this.quick_assistant.owner.as_ref().map(|o|o.panel){
-                        let _=this.quick_assistant.move_drag(panel,[f32::from(e.position.x),f32::from(e.position.y)]);
-                    }}
-                    this.quick_assistant.cancel_drag();window.prevent_default();cx.stop_propagation();cx.notify();
+                        &&this.quick_assistant.drag.is_some_and(|d| d.avatar==!this.quick_assistant.expanded)
+                        &&(!this.quick_assistant.expanded||this.quick_assistant.current(&this.root,&this.library_open_epoch));
+                    let mut click=false;
+                    if valid{
+                        let panel=this.quick_assistant.owner.as_ref().map(|o|o.panel).unwrap_or(Uuid::nil());
+                        let point=[f32::from(e.position.x),f32::from(e.position.y)];
+                        let _=this.quick_assistant.move_drag(panel,point);
+                        click=this.quick_assistant.drag.is_some_and(|d|d.avatar&&!d.moved_far)
+                            &&this.quick_assistant.contains_overlay(&this.root,&this.library_open_epoch,point);
+                    }
+                    this.quick_assistant.cancel_drag();
+                    if click{this.quick_assistant.show(this.root.clone(),&this.library_open_epoch,window,cx);}window.prevent_default();cx.stop_propagation();cx.notify();
                 });
             });
         }).absolute().top_0().left_0().size_full()
@@ -409,8 +432,8 @@ impl QuickAssistantUi{
             .child(self.measure_overlay(self.owner.as_ref().filter(|o|o.current(root,epoch)).map(|o|o.panel),false))
             .when(retiring,|d|d.opacity(0.55))
             .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(if retiring{"quick-assistant.retiring"}else{"quick-assistant.open"})).build(window,cx))
-            .on_click(cx.listener(|this,_,window,cx|{
-                if this.profiles.superseded_target().is_some(){return;}
+            .on_click(cx.listener(|this,event:&gpui::ClickEvent,window,cx|{
+                if !matches!(event,gpui::ClickEvent::Keyboard(_))||this.profiles.superseded_target().is_some(){return;}
                 this.quick_assistant.show(this.root.clone(),&this.library_open_epoch,window,cx);
             })).into_any_element())
     }
@@ -430,7 +453,7 @@ struct QuickAssistantView{
     owner:gpui::WeakEntity<Workbench>,id:Uuid,draft:Entity<InputState>,title_hit:Rc<Cell<Option<TitleHit>>>,
     _draft_subscription:gpui::Subscription,scroll:ScrollHandle,
     port:Option<Box<dyn QuickAssistantUiPort>>,projection:Option<QuickAssistantSnapshot>,
-    pending:Option<PendingAction>,clear_draft:Option<String>,notice:Option<&'static str>,retired:bool,read_fault:bool,last_archive:Option<QuickArchiveStamp>,expanded_review:Option<Uuid>,material_picker:bool,material_filter:Entity<InputState>,_filter_subscription:gpui::Subscription,excerpt_available:bool,
+    pending:Option<PendingAction>,queued_first_send:Option<String>,clear_draft:Option<String>,notice:Option<&'static str>,retired:bool,read_fault:bool,last_archive:Option<QuickArchiveStamp>,expanded_review:Option<Uuid>,material_picker:bool,material_filter:Entity<InputState>,_filter_subscription:gpui::Subscription,excerpt_available:bool,
 }
 impl QuickAssistantView{
     fn new(owner:gpui::WeakEntity<Workbench>,id:Uuid,title_hit:Rc<Cell<Option<TitleHit>>>,window:&mut Window,cx:&mut Context<Self>)->Self{
@@ -440,7 +463,7 @@ impl QuickAssistantView{
         });
         let material_filter=cx.new(|cx|InputState::new(window,cx).placeholder(i18n::text("quick-assistant.material-filter")));
         let filter_subscription=cx.subscribe(&material_filter,|_:&mut Self,_,event:&gpui_component::input::InputEvent,cx|{if matches!(event,gpui_component::input::InputEvent::Change){cx.notify();}});
-        Self{owner,id,draft,title_hit,_draft_subscription:sub,scroll:ScrollHandle::default(),port:None,projection:None,pending:None,clear_draft:None,notice:None,retired:false,read_fault:false,last_archive:None,expanded_review:None,material_picker:false,material_filter,_filter_subscription:filter_subscription,excerpt_available:false}
+        Self{owner,id,draft,title_hit,_draft_subscription:sub,scroll:ScrollHandle::default(),port:None,projection:None,pending:None,queued_first_send:None,clear_draft:None,notice:None,retired:false,read_fault:false,last_archive:None,expanded_review:None,material_picker:false,material_filter,_filter_subscription:filter_subscription,excerpt_available:false}
     }
     fn attach(&mut self,port:Box<dyn QuickAssistantUiPort>,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.port.is_none()&&!self.retired,"Assistant view already bound");
@@ -483,8 +506,8 @@ impl QuickAssistantView{
             let pending=self.pending.take().unwrap();
             self.notice=match next.ack.unwrap().outcome{
                 QuickAckOutcome::Accepted=>{self.clear_draft=pending.text;None},
-                QuickAckOutcome::Rejected=>Some("quick-assistant.rejected"),
-                QuickAckOutcome::Unconfirmed=>Some("quick-assistant.unconfirmed"),
+                QuickAckOutcome::Rejected=>{self.queued_first_send=None;Some("quick-assistant.rejected")},
+                QuickAckOutcome::Unconfirmed=>{self.queued_first_send=None;Some("quick-assistant.unconfirmed")},
             };
         }
         if next.archive!=self.last_archive&&next.archive.is_some(){
@@ -498,6 +521,21 @@ impl QuickAssistantView{
         if next.launch_review.as_ref().map(|r|r.id)!=self.expanded_review{self.expanded_review=None;}
         if !next.can_material{self.material_picker=false;}
         self.projection=Some(next);
+        if self.pending.is_none()&&self.notice.is_none(){
+            if let Some(s)=self.projection.as_ref(){
+                if s.profiles.len()==1&&s.phase==QuickAssistantPhase::Idle{
+                    self.act_inner(QuickAssistantAction::SelectProfile(s.profiles[0].id),cx);
+                }else if s.can_send&&s.materials.is_empty(){
+                    if let Some(queued)=self.queued_first_send.take(){
+                        if self.draft.read(cx).value().as_ref()==queued.as_str(){
+                            self.act_inner(QuickAssistantAction::Send(queued),cx);
+                        }
+                    }
+                }else if s.phase==QuickAssistantPhase::Closed||matches!(s.notice,Some(QuickHostNotice::NoProfiles|QuickHostNotice::Failed|QuickHostNotice::ReviewFailed|QuickHostNotice::ProfileChanged|QuickHostNotice::AuthenticationNeeded)){
+                    self.queued_first_send=None;
+                }
+            }
+        }
         if follow{self.scroll.scroll_to_bottom();}
         cx.notify();
     }
@@ -525,11 +563,14 @@ impl QuickAssistantView{
         }
     }
     fn act(&mut self,action:QuickAssistantAction,_window:&mut Window,cx:&mut Context<Self>){
+        self.act_inner(action,cx);
+    }
+    fn act_inner(&mut self,action:QuickAssistantAction,cx:&mut Context<Self>){
         let Some(s)=self.projection.as_ref()else{return;};
         if self.retired||self.read_fault||self.pending.is_some(){return;}
-        if matches!(&action,QuickAssistantAction::AddLiterature{..}|QuickAssistantAction::AddExcerpt(_)|QuickAssistantAction::RemoveMaterial(_)|QuickAssistantAction::PrepareMaterial(_)|QuickAssistantAction::ApproveMaterial(_)|QuickAssistantAction::DenyMaterial(_))
-            &&!self.owner.read_with(cx,|owner,_|owner.profiles.superseded_target().is_none()
+        if !self.owner.read_with(cx,|owner,_|owner.profiles.superseded_target().is_none()
                 &&owner.quick_assistant.owner.as_ref().is_some_and(|o|o.panel==self.id&&o.current(&owner.root,&owner.library_open_epoch))).unwrap_or(false){return;}
+        if matches!(&action,QuickAssistantAction::DenyLaunch(_)){self.queued_first_send=None;}
         let allowed=match &action{
             QuickAssistantAction::NewConversation=>s.can_new,
             QuickAssistantAction::SelectProfile(id)=>s.profiles.iter().any(|p|p.id==*id),
@@ -627,8 +668,9 @@ impl Render for QuickAssistantView{
         let idle=self.pending.is_none()&&!self.retired;
         let can_new=idle&&s.is_some_and(|v|v.can_new);
         let can_pause=idle&&s.is_some_and(|v|v.can_pause);
-        let editable=idle&&s.is_some_and(|v|v.can_edit);
-        let can_send=idle&&s.is_some_and(|v|v.can_send&&(v.materials.is_empty()||v.can_material))&&!self.draft.read(cx).value().trim().is_empty();
+        let editable=!self.retired&&!self.read_fault&&s.is_some_and(|v|v.material_review.is_none());
+        let can_start=idle&&s.is_some_and(|v|v.can_new&&matches!(v.phase,QuickAssistantPhase::Idle|QuickAssistantPhase::Closed)&&v.profiles.is_empty());
+        let can_send=idle&&s.is_some_and(|v|(v.can_send&&(v.materials.is_empty()||v.can_material))||can_start)&&!self.draft.read(cx).value().trim().is_empty();
         let responding=s.is_some_and(|v|matches!(v.phase,QuickAssistantPhase::Responding|QuickAssistantPhase::Closing));
         let can_material=idle&&s.is_some_and(|v|v.can_material);
         let can_add=can_material&&s.is_some_and(|v|v.materials.len()<litshop_research::quick_assistant_materials::MAX_MATERIAL_ITEMS);
@@ -664,11 +706,12 @@ impl Render for QuickAssistantView{
                 .children((!s.active_response.is_empty()).then(||crate::agent_ui::quick_assistant_text(window,false,&s.active_response)))
                 .children(s.live_incomplete.then(||div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("quick-assistant.live-incomplete"))))
                 .children(s.notice.map(|n|div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text(n.key()))))
-                .children(s.profiles.iter().map(|profile|{
-                    let id=profile.id;
-                    Button::new(gpui::SharedString::from(format!("quick-assistant-profile-{id}"))).small().ghost().disabled(!idle).label(profile.label.clone())
-                        .on_click(cx.listener(move|this,_,w,cx|this.act(QuickAssistantAction::SelectProfile(id),w,cx)))
-                }))
+                .children((s.notice==Some(QuickHostNotice::NoProfiles)).then(||Button::new("quick-assistant-settings").small().ghost()
+                    .label(i18n::text("reader.settings.open")).on_click(cx.listener(|this,_,window,cx|{
+                        let owner=this.owner.clone();let _=owner.update(cx,|owner,cx|{
+                            if let Err(error)=owner.open_service_dialog(crate::desktop_ui::ServiceTab::Agent,window,cx){owner.report(Err(error),"");cx.notify();}
+                        });
+                    }))))
                 .children(s.launch_review.as_ref().map(|review|{
                     let id=review.id;
                     div().min_w_0().flex().flex_col().gap_2().p_2().rounded(px(8.)).bg(rgb(ds::SURFACE))
@@ -743,7 +786,19 @@ impl Render for QuickAssistantView{
                                 .on_click(cx.listener(move|this,_,w,cx|this.act(QuickAssistantAction::RemoveMaterial(index),w,cx))))
                     }))
             }))
-            .child(div().min_w_0().child(Input::new(&self.draft).disabled(!editable)))
+            .child(div().min_w_0().child(Input::new(&self.draft).disabled(!editable).suffix(Button::new("quick-assistant-send-or-pause").small().ghost().disabled(if responding{!can_pause}else{!can_send})
+                    .tooltip(i18n::text(if responding{"quick-assistant.pause"}else{"quick-assistant.send"}))
+                    .child(ds::icon(if responding{"pause"}else{"send"},ds::INK,17.))
+                    .on_click(cx.listener(move|this,_,window,cx|{
+                        if responding{this.act(QuickAssistantAction::Pause,window,cx);}
+                        else{let text=this.draft.read(cx).value().to_string();
+                            if can_start{
+                                this.queued_first_send=Some(text);this.act(QuickAssistantAction::NewConversation,window,cx);
+                            }else if this.projection.as_ref().is_some_and(|s|!s.materials.is_empty()){
+                                this.act(QuickAssistantAction::PrepareMaterial(text),window,cx);
+                            }else{this.act(QuickAssistantAction::Send(text),window,cx);}
+                        }
+                    })))))
             .child(div().h(px(30.)).min_w_0().flex().items_center().gap_1()
                 .child(Button::new("quick-assistant-mention").small().ghost().disabled(!can_add)
                     .tooltip(i18n::text("quick-assistant.material-mention")).child(ds::icon("at-sign",ds::MUTED,16.))
@@ -753,21 +808,10 @@ impl Render for QuickAssistantView{
                     .on_click(cx.listener(|this,_,w,cx|this.capture_quick_excerpt(w,cx))))
                 .child(Button::new("quick-assistant-new").small().ghost().disabled(!can_new)
                     .tooltip(i18n::text("quick-assistant.new")).child(ds::icon("compose",ds::MUTED,16.))
-                    .on_click(cx.listener(|this,_,window,cx|this.act(QuickAssistantAction::NewConversation,window,cx))))
+                    .on_click(cx.listener(|this,_,window,cx|{this.queued_first_send=None;this.act(QuickAssistantAction::NewConversation,window,cx);})))
                 .child(div().flex_1().min_w_0().truncate().text_xs().text_color(rgb(ds::MUTED))
                     .children(s.and_then(|v|v.model_label.as_ref()).map(|title|display_untrusted(title,80))))
-                .child(crate::agent_ui::quick_assistant_ring(s.and_then(|v|v.context_used),s.and_then(|v|v.context_size),cx))
-                .child(Button::new("quick-assistant-send-or-pause").small().ghost().disabled(if responding{!can_pause}else{!can_send})
-                    .tooltip(i18n::text(if responding{"quick-assistant.pause"}else{"quick-assistant.send"}))
-                    .child(ds::icon(if responding{"pause"}else{"send"},ds::INK,17.))
-                    .on_click(cx.listener(move|this,_,window,cx|{
-                        if responding{this.act(QuickAssistantAction::Pause,window,cx);}
-                        else{let text=this.draft.read(cx).value().to_string();
-                            if this.projection.as_ref().is_some_and(|s|!s.materials.is_empty()){
-                                this.act(QuickAssistantAction::PrepareMaterial(text),window,cx);
-                            }else{this.act(QuickAssistantAction::Send(text),window,cx);}
-                        }
-                    }))));
+                .child(crate::agent_ui::quick_assistant_ring(s.and_then(|v|v.context_used),s.and_then(|v|v.context_size),cx)));
         div().size_full().min_w_0().min_h_0().rounded(px(14.)).overflow_hidden().border_1().border_color(rgb(ds::LINE))
             .bg(frosted).flex().flex_col().child(header).child(transcript).child(composer)
     }
@@ -845,6 +889,21 @@ mod overlay_drag_tests{
         assert!(drag.moved(id,viewport(500.,420.),start).is_none());
         let mut clipped=hit;clipped.clip=rect(p.left+100.,p.top,40.,36.);
         assert!(OverlayDrag::begin(id,v,clipped,start,OverlayAnchor::default()).is_none());
+    }
+    #[test]
+    fn folded_avatar_can_reach_upper_left_and_click_is_not_drag(){
+        let v=viewport(900.,700.);let side=v.avatar_size();
+        let start=OverlayAnchor::default().avatar(v);
+        let b=actual_panel_bounds(v,start,PanelSize{width:side,height:side});
+        let point=[b.left+side/2.,b.top+side/2.];
+        let hit=OverlayHit{panel:None,expanded:false,bounds:b,clip:v.clip};
+        let drag=OverlayDrag::begin_avatar(Uuid::nil(),v,hit,point,start).unwrap();
+        assert!(!drag.crosses_threshold([point[0]+1.,point[1]+1.]));
+        assert!(drag.crosses_threshold([point[0]-150.,point[1]-120.]));
+        let target=drag.moved(Uuid::nil(),v,[-900.,-800.]).unwrap();
+        let moved=actual_panel_bounds(v,target,PanelSize{width:side,height:side});
+        assert!((moved.left-v.bounds.left-INSET).abs()<0.01&&(moved.top-v.bounds.top-INSET).abs()<0.01);
+        assert!(target.right>target.panel(v).right&&target.bottom>target.panel(v).bottom);
     }
     #[test]
     fn folded_avatar_keeps_panel_corner_and_resize_does_not_escape_owner(){

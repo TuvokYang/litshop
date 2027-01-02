@@ -6,7 +6,8 @@ use litshop_pdf::{PdfEngine, ViewportCancellation, ViewportPageRequest, Viewport
 use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::Path};
 
-fn fixture(path: &Path, pages: u32) -> Result<Vec<u8>> {
+fn fixture(path: &Path, pages: u32) -> Result<Vec<u8>> {fixture_padded(path,pages,0)}
+fn fixture_padded(path:&Path,pages:u32,padding:usize)->Result<Vec<u8>>{
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::<usize>::new();
     fn obj(pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, s: &str) -> Result<()> {
@@ -49,6 +50,8 @@ fn fixture(path: &Path, pages: u32) -> Result<Vec<u8>> {
             ),
         )?;
     }
+    // Legal PDF comments before the xref keep every object offset exact.
+    for _ in 0..padding{pdf.extend_from_slice(b"% ..............................................................................................................................\n");}
     let pos = pdf.len();
     write!(pdf, "xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1)?;
     for offset in &offsets {
@@ -328,5 +331,42 @@ fn actual_viewport_fails_closed_on_budget_cancellation_and_same_stat_tamper() ->
     assert_eq!(result.pages.len(), 2);
     assert_eq!(fs::read(&path)?, original);
     println!("Actual viewport rejected byte budget, duplicate/stale ordinals, cooperative cancellation and same-size/same-mtime altered source; original restored exactly");
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "requires native PDFium"]
+fn actual_large_pdf_first_viewport_uses_single_bound_operation()->Result<()>{
+    use std::time::Instant;
+    let td=tempfile::tempdir()?;
+    let path=td.path().join("large.pdf");
+    let original=fixture_padded(&path,1000,256*1024)?;
+    let sha=format!("{:x}",Sha256::digest(&original));
+    let bytes=original.len() as u64;
+    let engine=PdfEngine::bind(None)?;
+    let start=Instant::now();
+    let old_source=engine.inspect_viewport_source(&path,&sha,bytes,None)?;
+    let geometry=engine.viewport_geometry_range(&path,&old_source,1,512,None)?;
+    assert_eq!(geometry.pages.len(),512);
+    let old=engine.render_viewport_batch(&path,&old_source,&[request(7,850,true)],VIEWPORT_MAX_BYTES,None,|_,_|Ok(()))?;
+    let old_elapsed=start.elapsed();
+    let start=Instant::now();
+    let (focus,new)=engine.render_reader_viewport(&path,&sha,bytes,None,7,850,false,false,None)?;
+    let new_elapsed=start.elapsed();
+    assert_eq!(focus,7);
+    assert_eq!(new.source,old.source);
+    assert_eq!(new.pages[0].geometry,old.pages[0].geometry);
+    assert_eq!(new.pages[0].text,old.pages[0].text);
+    assert_eq!(new.pages[0].raster.rgba,old.pages[0].raster.rgba);
+    assert!(new.pages.len()<=2);
+    assert!(engine.render_reader_viewport(&path,&sha,bytes,Some(&ViewportSource{page_count:999,..new.source.clone()}),7,850,false,false,None).is_err());
+    let cancel=ViewportCancellation::default();cancel.cancel();
+    assert!(engine.render_reader_viewport(&path,&sha,bytes,None,7,850,false,false,Some(&cancel)).is_err());
+    let mut modified=original.clone();modified[48]^=1;
+    fs::write(&path,&modified)?;
+    assert!(engine.render_reader_viewport(&path,&sha,bytes,None,7,850,false,false,None).is_err());
+    fs::write(&path,&original)?;
+    println!("native PDF {} bytes, 1000 pages, legacy geometry/viewport {:?}, fused viewport {:?}",bytes,old_elapsed,new_elapsed);
     Ok(())
 }

@@ -92,6 +92,8 @@ impl OcrOptions {
 #[derive(Debug, Clone, Default)]
 pub struct OcrCancellation(Arc<AtomicBool>);
 impl OcrCancellation {
+    /// Share a caller-owned cooperative cancellation flag across SHA reads and native operations.
+    pub fn from_flag(flag:Arc<AtomicBool>)->Self{Self(flag)}
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }

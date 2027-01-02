@@ -16,7 +16,8 @@ export class QuickAssistantController {
  get snapshot(){return this.current}
  get draft(){return this.draftValue}
  get waiting(){return this.pending!==undefined}
- setDraft(value:string){if(!this.closed&&this.current?.phase==='ready'&&!this.pending)this.draftValue=value}
+ get canEdit(){return !this.closed&&!!this.current&&!this.pending&&this.current.phase!=='closing'}
+ setDraft(value:string){if(this.canEdit)this.draftValue=value}
  apply(raw:unknown):boolean {
   const next=decodeQuickAssistantSnapshot(raw);
   if(this.closed||!next||next.binding!==this.binding||this.current&&next.revision<=this.current.revision)return false;

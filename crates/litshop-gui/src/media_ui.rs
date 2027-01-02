@@ -156,9 +156,10 @@ impl Workbench {
         let unit_id = self.selected_id()?;
         self.prepare_reader_open(&unit_id, &attachment_id, "media")?;
         let memory=self.tabs.pending_memory.clone();
-        self.start_job(
+        self.start_reader_open_job(
             crate::i18n::text("reader-label.media.verify-job"),
             false,
+            (unit_id.clone(),attachment_id.clone(),None),
             move |lib, _| {
                 let path = lib.verified_attachment_path(&unit_id, &attachment_id)?;
                 let manifest=lib.load(&unit_id)?;

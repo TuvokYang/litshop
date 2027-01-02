@@ -70,6 +70,8 @@ test('unmounted assistant view renders only host conversation and exact current 
   assert.equal(label(root,'发送').disabled,true);
   assert.deepEqual(root.querySelector('.qa-actions').children.slice(0,3).map(n=>n.getAttribute('aria-label')),['引用','添加附件','新对话']);
   assert.equal(label(root.querySelector('.qa-header'),'新对话'),undefined);
+  assert.equal(label(root.querySelector('.qa-actions'),'发送'),undefined);
+  assert.equal(label(root.querySelector('.qa-input-box'),'发送'),label(root,'发送'));
   assert.ok(root.querySelector('.qa-avatar').children[0].src.endsWith('/icons/quick-assistant.svg'));
   const input=root.querySelector('textarea');input.value='Ask';input.oninput();
   const oldSend=label(root,'发送');assert.equal(oldSend.disabled,false);
@@ -84,4 +86,13 @@ test('unmounted assistant view renders only host conversation and exact current 
   assert.equal(all(root).some(n=>n.className.includes('completion')),false);
   view.detach();assert.equal(root.hidden,true);assert.equal(all(root).length,0);
  }finally{globalThis.document=old}
+});
+
+test('opening assistant accepts a local draft without permitting transport until ready',()=>{
+ const out=[],c=new QuickAssistantController({binding,dispatch:i=>out.push(i)});
+ assert.ok(c.apply(snapshot(1,{phase:'opening',canSend:false,canNew:false,canReference:false,canAttach:false})));
+ assert.equal(c.canEdit,true);c.setDraft('在连接期间输入');
+ assert.equal(c.request('send'),false);assert.equal(out.length,0);
+ assert.ok(c.apply(snapshot(2)));assert.equal(c.draft,'在连接期间输入');
+ assert.ok(c.request('send'));assert.equal(out[0].text,'在连接期间输入');
 });

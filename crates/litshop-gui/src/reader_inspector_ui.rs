@@ -8,8 +8,9 @@ const SEAM: f32 = 8.;
 const MIN_RATIO: f32 = 0.22;
 const MAX_RATIO: f32 = 0.78;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LowerTab { Summary, History, Notes }
+#[path="reader_inspector_rail.rs"]
+mod rail;
+use rail::{LowerTab,RailAction,RailTool};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct InspectorScope {
@@ -141,39 +142,56 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Both reader sections remain independent. Closing one keeps the other
-    /// if actually open; closing the last releases the whole inspector width
-    /// while retaining the rail, the selected tabs and the measured ratio.
+    /// The original direct shortcuts select their own section. Selecting an
+    /// already-visible shortcut closes only that section; the other keeps its
+    /// tab and ratio. The activity shortcut retains summary/history behavior.
+    fn use_reader_rail(&mut self,tool:RailTool,cx:&mut Context<Self>){
+        if self.reader_inspector_scope().is_none(){return;}
+        let action=rail::action(tool,self.library_pane_visibility().right,
+            self.reader_inspector.top_open,self.reader_inspector.bottom_open,
+            self.reader_inspector_upper(),self.reader_inspector_lower(),self.reader_inspector.lower);
+        match action{
+            RailAction::Collapse{upper}=>{
+                self.reader_inspector.toggle(upper);
+                if !self.reader_inspector.any(){self.set_inspector_visibility(false);}
+                else if !upper{self.reader_assistant.hide_history();}
+            },
+            RailAction::OpenUpper(kind)=>{
+                self.reader_inspector.upper=kind;
+                self.reader_inspector.open_section(true);
+                if self.desktop.inspector!=Inspector::Notes{
+                    self.desktop.inspector=kind;
+                    self.reader_inspector.last_request=Some(kind);
+                }
+                self.set_inspector_visibility(true);
+            },
+            RailAction::OpenLower(kind)=>{
+                self.reader_inspector.open_section(false);
+                self.set_inspector_visibility(true);
+                self.choose_reader_inspector_lower(kind,cx);
+            },
+        }
+        cx.notify();
+    }
     pub(super) fn reader_inspector_rail(&self,cx:&mut Context<Self>)->Div{
         let visible=self.library_pane_visibility().right;
+        let upper=self.reader_inspector_upper();
+        let lower=self.reader_inspector_lower();
         div().w(px(crate::library_split::INSPECTOR_RAIL)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR))
             .border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
             .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false)
                 .on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();this.reader_inspector.press=None;cx.notify();})))
-            .children([(true,"info","reader.inspector.info"),(false,"chat","reader.inspector.activity")].into_iter().map(|(upper,icon,label)|{
-                let open=if upper{self.reader_inspector.top_open}else{self.reader_inspector.bottom_open};
-                let id=if upper{"reader-inspector-upper-rail"}else{"reader-inspector-lower-rail"};
-                div().id(id).tab_index(0).size(px(30.)).flex().items_center().justify_center().rounded_sm().cursor_pointer()
-                    .bg(rgb(if visible&&open{ds::SELECTED}else{ds::SIDEBAR})).hover(|s|s.bg(rgb(ds::HOVER)))
-                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::text(label)).build(window,cx))
-                    .child(ds::icon(icon,ds::MUTED,18.))
-                    .on_click(cx.listener(move|this,_,_,cx|{
-                        if this.reader_inspector_scope().is_none(){return;}
-                        let bottom_was_open=this.reader_inspector.bottom_open&&this.library_pane_visibility().right;
-                        if !this.library_pane_visibility().right{
-                            this.reader_inspector.open_section(upper);
-                            this.set_inspector_visibility(true);
-                        }else{
-                            this.reader_inspector.toggle(upper);
-                            if !this.reader_inspector.any(){this.set_inspector_visibility(false);}
-                            else if !this.reader_inspector.bottom_open{this.reader_assistant.hide_history();}
-                        }
-                        if !bottom_was_open&&this.reader_inspector.bottom_open&&this.reader_inspector.lower==LowerTab::History&&this.reader_assistant_current_source().is_some(){
-                            this.choose_reader_inspector_lower(LowerTab::History,cx);
-                        }
-                        cx.notify();
-                    }))
-            }))
+            .children(crate::desktop_ui::INSPECTOR_RAIL_TOOLS.into_iter().enumerate()
+                .map(|(i,(tool,icon,label))|(i,RailTool::Metadata(tool),icon,label))
+                .chain(std::iter::once((7,RailTool::Activity,"chat","reader.inspector.activity")))
+                .map(|(i,tool,icon,label)|{
+                    let active=rail::selected(tool,visible,self.reader_inspector.top_open,self.reader_inspector.bottom_open,upper,lower);
+                    div().id(("reader-inspector-rail",i)).tab_index(0).size(px(30.)).flex().items_center().justify_center().rounded_sm().cursor_pointer()
+                        .bg(rgb(if active{ds::SELECTED}else{ds::SIDEBAR})).hover(|s|s.bg(rgb(ds::HOVER)))
+                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::text(label)).build(window,cx))
+                        .child(ds::icon(icon,ds::MUTED,18.))
+                        .on_click(cx.listener(move|this,_,_,cx|this.use_reader_rail(tool,cx)))
+                }))
     }
 
     pub(super) fn render_split_reader_inspector(&self,width:f32,render_notes:impl FnOnce(&mut Context<Self>)->Div,cx:&mut Context<Self>)->Div{

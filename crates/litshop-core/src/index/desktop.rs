@@ -35,6 +35,8 @@ pub struct DesktopCursor {
     pub sort: DesktopSort,
     pub collection: Option<String>,
     pub scope_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unclassified: bool,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub tags: Vec<String>,
     pub missing: bool,
@@ -91,6 +93,27 @@ impl Prepared {
             .saturating_add(512)
     }
 }
+fn is_false(value: &bool) -> bool { !*value }
+
+/// A virtual scope only. Imported legacy labels and dangling collection IDs
+/// have no row in the collection tree, so those documents remain discoverable.
+fn live_collection_keys(root: &Path) -> Result<(u64, String)> {
+    let org = LibraryReader::open(root)?.organization()?;
+    let live = org.collections.iter().filter(|c| !c.deleted)
+        .map(|c| collection_membership_key(&c.id)).collect::<Result<Vec<_>>>()?;
+    Ok((org.revision, serde_json::to_string(&live)?))
+}
+
+fn unclassified_predicate(sql: &mut String, args: &mut Vec<SqlValue>, column: &str, live_keys: Option<&str>) {
+    if let Some(keys) = live_keys {
+        // Probe by unit first; even thousands of collections do not cause
+        // thousands of index seeks per unfiled document. SQLite materializes
+        // the uncorrelated IN set once for the whole statement.
+        sql.push_str(&format!(" AND NOT EXISTS(SELECT 1 FROM public_metadata_membership cm WHERE cm.unit_id={column} AND +cm.raw_key IN (SELECT value FROM json_each(?)))"));
+        args.push(SqlValue::Text(keys.to_owned()));
+    }
+}
+
 fn known_year(raw: &str) -> Option<i32> {
     let b = raw.trim().as_bytes();
     if !matches!(b.len(), 4 | 7 | 10) || !b[..4].iter().all(u8::is_ascii_digit) {
@@ -322,6 +345,7 @@ fn page_group_query(
     after: Option<&DesktopCursor>,
     membership_key: Option<&str>,
     tags:&[String],
+    live_keys: Option<&str>,
     sparse: bool,
     deferred: bool,
     remaining: usize,
@@ -352,6 +376,7 @@ fn page_group_query(
         sql.push_str(" AND EXISTS(SELECT 1 FROM public_metadata_membership cm WHERE cm.unit_id=d.unit_id AND cm.raw_key=?)");
         args.push(SqlValue::Text(c.into()));
     }
+    unclassified_predicate(&mut sql, &mut args, "d.unit_id", live_keys);
     tag_predicates(&mut sql,&mut args,"d.unit_id",tags);
     sql.push_str(&format!(" ORDER BY d.{key} {order},d.unit_id {order} LIMIT ?"));
     if sparse && deferred && membership_key.is_some() {
@@ -367,6 +392,7 @@ fn page(
     sort: DesktopSort,
     collection: Option<&str>,
     tags:&[String],
+    unclassified: bool,
     after: Option<&DesktopCursor>,
     limit: usize,
 ) -> Result<DesktopItemPage> {
@@ -390,6 +416,9 @@ fn page(
                 && mark.units_identity == stat_identity(&root.join("units"), true)?,
             "desktop projection marker differs"
         );
+        ensure!(!unclassified || collection.is_none(), "ambiguous desktop scope");
+        let live = if unclassified { Some(live_collection_keys(root)?) } else { None };
+        let live_keys = live.as_ref().map(|(_, keys)| keys.as_str());
         let (scope_revision, membership_key) = if let Some(id) = collection {
             validate_id(id)?;
             let org = LibraryReader::open(root)?.organization()?;
@@ -399,13 +428,13 @@ fn page(
             );
             (Some(org.revision), Some(collection_membership_key(id)?))
         } else {
-            (None, None)
+            (live.as_ref().map(|(rev, _)| *rev), None)
         };
         if let Some(c) = after {
             validate_id(&c.id)?;
             ensure!(
                 c.generation == g.generation
-                    && c.sort == sort
+                    && c.sort == sort && c.unclassified == unclassified
                     && c.collection.as_deref() == collection
                     && c.scope_revision == scope_revision && c.tags==tags,
                 "desktop cursor stale; reload table"
@@ -433,6 +462,7 @@ fn page(
         if let Some(c) = after {
             let mut sql=format!("SELECT {missing},{key} FROM desktop_items WHERE unit_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM public_metadata_membership cm WHERE cm.unit_id=desktop_items.unit_id AND cm.raw_key=?2))");
             let mut args=vec![SqlValue::Text(c.id.clone()),membership_key.as_ref().map_or(SqlValue::Null,|s|SqlValue::Text(s.clone()))];
+            unclassified_predicate(&mut sql, &mut args, "desktop_items.unit_id", live_keys);
             tag_predicates(&mut sql,&mut args,"desktop_items.unit_id",&tags);
             let actual: Option<(bool, String)> = db
                 .query_row(&sql, params_from_iter(args), |r| {
@@ -454,7 +484,7 @@ fn page(
             }
             let (sql, args) = page_group_query(
                 missing, key, idx, order, cmp, group, after,
-                membership_key.as_deref(), &tags, sparse, deferred, limit + 1 - rows.len(),
+                membership_key.as_deref(), &tags, live_keys, sparse, deferred, limit + 1 - rows.len(),
             );
             let mut q = db.prepare_cached(&sql)?;
             let mut result = q.query(params_from_iter(args))?;
@@ -486,6 +516,7 @@ fn page(
                 sort,
                 collection: collection.map(str::to_string),
                 scope_revision,
+                unclassified,
                 tags:tags.clone(),
                 missing: *m,
                 key: k.clone(),
@@ -516,11 +547,11 @@ impl LibraryReader {
         limit: usize,
     ) -> Result<DesktopItemPage> {
         let db = read_only_db(&self.root)?;
-        page(&db, &self.root, sort, collection, &[], after, limit)
+        page(&db, &self.root, sort, collection, &[], false, after, limit)
     }
     pub fn desktop_page_tagged(&self,sort:DesktopSort,collection:Option<&str>,tags:&[String],after:Option<&DesktopCursor>,limit:usize)->Result<DesktopItemPage>{
         let db=read_only_db(&self.root)?;
-        page(&db,&self.root,sort,collection,tags,after,limit)
+        page(&db,&self.root,sort,collection,tags,false,after,limit)
     }
 }
 impl Library {
@@ -531,10 +562,60 @@ impl Library {
         after: Option<&DesktopCursor>,
         limit: usize,
     ) -> Result<DesktopItemPage> {
-        page(&self.db, &self.root, sort, collection, &[], after, limit)
+        page(&self.db, &self.root, sort, collection, &[], false, after, limit)
     }
     pub fn desktop_page_tagged(&self,sort:DesktopSort,collection:Option<&str>,tags:&[String],after:Option<&DesktopCursor>,limit:usize)->Result<DesktopItemPage>{
-        page(&self.db,&self.root,sort,collection,tags,after,limit)
+        page(&self.db,&self.root,sort,collection,tags,false,after,limit)
+    }
+}
+
+/// Documents with no active, reachable collection. Never creates or modifies
+/// memberships; a page, its count, and its cursor use the same definition.
+/// Count sparse classified libraries by subtracting distinct live member IDs.
+/// The probe reads at most 1025 matching membership rows; dense libraries
+/// retain the existing unit-index anti-join, avoiding a large DISTINCT sort.
+fn unclassified_count_query(db: &Connection, keys: &str) -> Result<u64> {
+    let sparse: bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM json_each(?1) live CROSS JOIN public_metadata_membership cm ON cm.raw_key=live.value LIMIT 1 OFFSET 1024)",
+        [keys], |r| r.get(0),
+    )?;
+    if sparse {
+        let total: u64 = db.query_row("SELECT count(*) FROM desktop_items", [], |r| r.get(0))?;
+        let filed: u64 = db.query_row(
+            "SELECT count(DISTINCT cm.unit_id) FROM json_each(?1) live CROSS JOIN public_metadata_membership cm ON cm.raw_key=live.value CROSS JOIN desktop_items d ON d.unit_id=cm.unit_id",
+            [keys], |r| r.get(0),
+        )?;
+        return total.checked_sub(filed).context("unclassified count exceeds desktop scope");
+    }
+    let mut sql = "SELECT count(*) FROM desktop_items d WHERE 1=1".to_owned();
+    let mut args = Vec::new();
+    unclassified_predicate(&mut sql, &mut args, "d.unit_id", Some(keys));
+    Ok(db.query_row(&sql, params_from_iter(args), |r| r.get(0))?)
+}
+
+fn unclassified_count(db: &Connection, root: &Path) -> Result<u64> {
+    with_search_snapshot(db, |db| {
+        tag_scope_snapshot(db, root, None)?;
+        let (revision, keys) = live_collection_keys(root)?;
+        let count = unclassified_count_query(db, &keys)?;
+        ensure!(LibraryReader::open(root)?.organization()?.revision == revision, "unclassified scope changed");
+        Ok(count)
+    })
+}
+impl LibraryReader {
+    pub fn desktop_unclassified_page(&self, sort: DesktopSort, after: Option<&DesktopCursor>, limit: usize) -> Result<DesktopItemPage> {
+        page(&read_only_db(&self.root)?, &self.root, sort, None, &[], true, after, limit)
+    }
+    pub fn desktop_unclassified_count(&self) -> Result<u64> {
+        unclassified_count(&read_only_db(&self.root)?, &self.root)
+    }
+}
+impl Library {
+    pub fn desktop_unclassified_page(&self, sort: DesktopSort, after: Option<&DesktopCursor>, limit: usize) -> Result<DesktopItemPage> {
+        page(&self.db, &self.root, sort, None, &[], true, after, limit)
+    }
+    pub fn desktop_unclassified_count(&self) -> Result<u64> {
+        unclassified_count(&self.db, &self.root)
     }
 }
 
@@ -689,7 +770,7 @@ mod tests {
                 for group in 0..=1{
                     if field=="0"&&group==1{continue}
                     let read=|sparse|->Result<_>{
-                        let (sql,args)=page_group_query(field,key,idx,order,cmp,group,None,Some("medium"),&[],sparse,true,101);
+                        let (sql,args)=page_group_query(field,key,idx,order,cmp,group,None,Some("medium"),&[],None,sparse,true,101);
                         let mut stmt=db.prepare(&sql)?;
                         let rows=stmt.query_map(params_from_iter(args),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
                         Ok((rows,stmt.get_status(StatementStatus::VmStep)))
@@ -700,7 +781,7 @@ mod tests {
             }
         }
         let read = |missing, key, idx, order, cmp, group, after: Option<&DesktopCursor>, sparse, remaining| -> Result<_> {
-            let (sql, args) = page_group_query(missing,key,idx,order,cmp,group,after,Some("sparse"),&[],sparse,true,remaining);
+            let (sql, args) = page_group_query(missing,key,idx,order,cmp,group,after,Some("sparse"),&[],None,sparse,true,remaining);
             let mut stmt = db.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(args), |r| Ok((
                 r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?
@@ -727,7 +808,7 @@ mod tests {
                     if let Some(row)=old.first() {
                         let cursor=DesktopCursor{
                             generation:String::new(),sort:DesktopSort::default(),collection:None,
-                            scope_revision:None,tags:vec![],missing:group==1,key:row.1.clone(),id:row.2.clone(),
+                            scope_revision:None,unclassified:false,tags:vec![],missing:group==1,key:row.1.clone(),id:row.2.clone(),
                         };
                         assert_eq!(
                             read(missing,key,idx,order,cmp,group,Some(&cursor),false,7)?.0,
@@ -736,6 +817,127 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unclassified_counts_real_memberships_and_cursors_cannot_cross_scopes() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let root = td.path().join("lib");
+        let mut lib = Library::open(&root)?;
+        let a = lib.create_collection(lib.organization()?.revision, "A", None)?;
+        let b = lib.create_collection(lib.organization()?.revision, "B", None)?;
+        let ka = collection_membership_key(&a)?;
+        let kb = collection_membership_key(&b)?;
+        let add = |lib: &mut Library, title: &str, collections: Vec<String>| {
+            lib.create_with_metadata(title, Metadata { collections, ..Default::default() })
+        };
+        let first = add(&mut lib, "01", vec![])?;
+        let second = add(&mut lib, "02", vec!["legacy-label".into()])?;
+        let both = add(&mut lib, "03", vec![ka, kb.clone()])?;
+        let one = add(&mut lib, "04", vec![kb])?;
+        let reader = LibraryReader::open(&root)?;
+        let sort = DesktopSort::default();
+        assert_eq!(lib.summary_count()?, 4);
+        assert_eq!(reader.desktop_unclassified_count()?, 2);
+        let p = lib.desktop_unclassified_page(sort, None, 1)?;
+        assert_eq!(p.items[0].id, first);
+        let cursor = p.next.expect("second unclassified item");
+        assert!(cursor.unclassified);
+        let tail = reader.desktop_unclassified_page(sort, Some(&cursor), 1)?;
+        assert_eq!(tail.items[0].id, second);
+        assert!(tail.next.is_none());
+        assert!(lib.desktop_page(sort, None, Some(&cursor), 1).is_err());
+        assert!(lib.desktop_page(sort, Some(&a), Some(&cursor), 1).is_err());
+        let global = lib.desktop_page(sort, None, None, 1)?.next.unwrap();
+        let classified = lib.desktop_page(sort, Some(&b), None, 1)?.next.unwrap();
+        assert!(reader.desktop_unclassified_page(sort, Some(&global), 1).is_err());
+        assert!(reader.desktop_unclassified_page(sort, Some(&classified), 1).is_err());
+        lib.delete_collection(lib.organization()?.revision, &b)?;
+        assert!(reader.desktop_unclassified_page(sort, Some(&cursor), 1).is_err());
+        assert_eq!(reader.desktop_unclassified_count()?, 3);
+        let ids: Vec<_> = reader.desktop_unclassified_page(sort, None, 100)?.items.into_iter().map(|r|r.id).collect();
+        assert_eq!(ids, vec![first, second, one]);
+        assert!(!ids.contains(&both)); // Still has a live path through A.
+        assert_eq!(lib.summary_count()?, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn unclassified_sparse_and_dense_count_use_exact_distinct_membership() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE desktop_items(unit_id TEXT PRIMARY KEY);
+            CREATE TABLE public_metadata_membership(raw_key TEXT,unit_id TEXT,PRIMARY KEY(raw_key,unit_id)) WITHOUT ROWID;
+            CREATE INDEX public_metadata_membership_by_unit ON public_metadata_membership(unit_id,raw_key);")?;
+        let tx = db.unchecked_transaction()?;
+        for n in 0..2048 {
+            let id = n.to_string();
+            tx.execute("INSERT INTO desktop_items VALUES(?1)", [&id])?;
+            if n < 45 {
+                tx.execute("INSERT INTO public_metadata_membership VALUES('A',?1)", [&id])?;
+                tx.execute("INSERT INTO public_metadata_membership VALUES('B',?1)", [&id])?;
+            }
+            tx.execute("INSERT INTO public_metadata_membership VALUES('deleted',?1)", [&id])?;
+        }
+        tx.commit()?;
+        // Two real memberships for each of the same 45 units, legacy and
+        // deleted memberships ignored. Empty set includes every unit.
+        assert_eq!(unclassified_count_query(&db, "[\"A\",\"B\"]")?, 2003);
+        assert_eq!(unclassified_count_query(&db, "[]")?, 2048);
+        db.execute("INSERT INTO public_metadata_membership SELECT 'C',unit_id FROM desktop_items", [])?;
+        assert_eq!(unclassified_count_query(&db, "[\"A\",\"B\",\"C\"]")?, 0);
+        assert_eq!(unclassified_count_query(&db, "[\"A\",\"B\"]")?, 2003);
+        Ok(())
+    }
+
+    #[test]
+    fn thousand_unfiled_native_units_survive_all_pages_and_reopen() -> Result<()> {
+        // Real canonical units and native index, not mock rows or invented counts.
+        let td = tempfile::tempdir()?;
+        let root = td.path().join("lib");
+        let mut lib = Library::open(&root)?;
+        let a = lib.create_collection(lib.organization()?.revision, "First", None)?;
+        let b = lib.create_collection(lib.organization()?.revision, "Second", None)?;
+        let ka = collection_membership_key(&a)?;
+        let kb = collection_membership_key(&b)?;
+        let mut all = BTreeSet::new();
+        let mut loose = BTreeSet::new();
+        for n in 0..1045 {
+            let collections = match n {
+                0..=2 => vec![ka.clone(), kb.clone()],
+                3..=44 => vec![ka.clone()],
+                _ => vec![],
+            };
+            // Include tied titles; keyset traversal must use canonical unit ID too.
+            let id = lib.create_with_metadata(&format!("Paper {:04}", n / 2), Metadata {collections, ..Default::default()})?;
+            assert!(all.insert(id.clone()));
+            if n >= 45 { assert!(loose.insert(id)); }
+        }
+        drop(lib);
+        let reader = LibraryReader::open(&root)?;
+        assert_eq!(reader.summary_count()?, 1045);
+        assert_eq!(reader.desktop_unclassified_count()?, 1000);
+        let sort = DesktopSort::default();
+        for (unclassified, expected) in [(false, &all), (true, &loose)] {
+            let mut actual = BTreeSet::new();
+            let mut cursor = None;
+            let mut pages = 0;
+            loop {
+                let page = if unclassified {
+                    reader.desktop_unclassified_page(sort, cursor.as_ref(), 64)?
+                } else {
+                    reader.desktop_page(sort, None, cursor.as_ref(), 64)?
+                };
+                pages += 1;
+                assert!(!page.items.is_empty());
+                for row in page.items { assert!(actual.insert(row.id), "replayed native unit"); }
+                cursor = page.next;
+                if cursor.is_none() { break; }
+                assert!(pages < 18, "cursor did not finish");
+            }
+            assert_eq!(pages, if unclassified {16} else {17});
+            assert_eq!(&actual, expected);
         }
         Ok(())
     }

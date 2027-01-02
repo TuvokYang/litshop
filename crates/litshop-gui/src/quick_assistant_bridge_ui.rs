@@ -101,7 +101,7 @@ impl Worker{
         self.profiles.clear();
         let result=self.registry.as_ref().context("No configured profile registry").and_then(|p|AgentRegistry::load(p));
         if let Ok(registry)=result{
-            for profile in registry.profiles.into_iter().filter(|p|p.enabled&&p.allows_role(AgentRoleKind::Assistant)&&!p.require_os_isolation).take(64){
+            for profile in registry.reader_default(AgentRoleKind::Assistant).cloned(){
                 if self.guard.check_bytes(profile.name.as_bytes()).is_ok()&&!profile.name.chars().any(unsafe_label_char){
                     self.profiles.push(SavedProfile{alias:Uuid::new_v4(),profile});
                 }
@@ -161,7 +161,7 @@ impl Worker{
     fn exact_profile(&self,expected:&AgentProfile)->Result<()>{
         let path=self.registry.as_ref().context("No configured profile registry")?;
         let current=AgentRegistry::load(path)?;
-        ensure!(current.profiles.iter().any(|p|p==expected)&&expected.enabled&&expected.allows_role(AgentRoleKind::Assistant)&&!expected.require_os_isolation,
+        ensure!(current.reader_default(AgentRoleKind::Assistant)==Some(expected),
             "Reviewed Assistant profile changed");
         Ok(())
     }
@@ -558,7 +558,7 @@ mod tests{
         let exe=root.join("quick-material-peer");fs::write(&exe,include_str!("../../litshop-research/tests/fixtures/quick_assistant_material_peer.py"))?;
         fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
         let mut p=AgentProfile::new("Controlled native material".into(),exe)?;p.timeout_seconds=10;
-        let mut registry=AgentRegistry::load(&registry_path)?;registry.insert(p)?;registry.save(&registry_path)?;
+        let mut registry=AgentRegistry::load(&registry_path)?;let id=p.id.clone();registry.insert(p)?;registry.set_reader_default(AgentRoleKind::Assistant,Some(&id))?;registry.save(&registry_path)?;
         let panel=Uuid::new_v4();let mut port=NativeQuickAssistantPort::spawn_with_library(panel,ResultGuard::default(),library_root)?;
         fn wait(port:&mut NativeQuickAssistantPort,stage:&str,check:impl Fn(&QuickAssistantSnapshot)->bool)->Result<QuickAssistantSnapshot>{
             let deadline=Instant::now()+Duration::from_secs(18);
@@ -640,7 +640,7 @@ mod tests{
         let exe=root.join("quick-native-peer");fs::write(&exe,include_str!("../../litshop-research/tests/fixtures/quick_assistant_pause_reap_peer.py"))?;
         fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
         let mut profile=AgentProfile::new("Controlled native assistant".into(),exe)?;profile.timeout_seconds=10;
-        let mut registry=AgentRegistry::load(&registry_path)?;registry.insert(profile)?;registry.save(&registry_path)?;
+        let mut registry=AgentRegistry::load(&registry_path)?;let id=profile.id.clone();registry.insert(profile)?;registry.set_reader_default(AgentRoleKind::Assistant,Some(&id))?;registry.save(&registry_path)?;
         let panel=Uuid::new_v4();let mut port=NativeQuickAssistantPort::spawn(panel,ResultGuard::default())?;
         fn wait(port:&mut NativeQuickAssistantPort,stage:&str,predicate:impl Fn(&QuickAssistantSnapshot)->bool)->Result<QuickAssistantSnapshot>{
             let deadline=Instant::now()+Duration::from_secs(18);
