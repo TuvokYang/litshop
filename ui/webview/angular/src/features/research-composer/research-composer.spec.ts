@@ -129,4 +129,19 @@ describe('ResearchComposer actual Angular controls',()=>{
     expect(sent[0]).toMatchObject({projectId:'project',taskId:'task',expectedRevision:2,command:{kind:'submit',text:'actual typed draft'}});
     root.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click();expect(sent).toHaveLength(1);
   });
+
+ it('closes the actual popup without moving the textarea caret or swallowing IME and outside focus',async()=>{
+  const sent:CommandEnvelope[]=[];TestBed.configureTestingModule({imports:[ResearchComposer],providers:[{provide:RESEARCH_COMPOSER_HOST,useValue:{send:(e:CommandEnvelope)=>sent.push(e)}}]});
+  const f=TestBed.createComponent(ResearchComposer),root:HTMLElement=f.nativeElement;f.componentRef.setInput('snapshot',snapshot(1,{models:{choices:[{id:'mock',label:'Configured model'},{id:'second',label:'Other model'}],currentId:'mock',selectable:true}}));f.detectChanges();await f.whenStable();f.detectChanges();
+  const area=root.querySelector('textarea')!,trigger=root.querySelector<HTMLButtonElement>('[data-panel-trigger="model"]')!;const popup=()=>root.querySelector<HTMLElement>('.composer-toolbar [role="menu"]');
+  const escape=(el:HTMLElement,composing=false)=>{const e=new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true,isComposing:composing});el.dispatchEvent(e);return e;};
+  area.value='中文 draft';area.dispatchEvent(new Event('input',{bubbles:true}));f.detectChanges();await f.whenStable();trigger.click();f.detectChanges();expect(popup()).not.toBeNull();
+  area.focus();area.setSelectionRange(2,4);expect(escape(area,true).defaultPrevented).toBe(false);f.detectChanges();expect(popup()).not.toBeNull();
+  const already=new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true});already.preventDefault();area.dispatchEvent(already);f.detectChanges();expect(popup()).not.toBeNull();
+  expect(escape(area).defaultPrevented).toBe(true);f.detectChanges();expect(popup()).toBeNull();expect(document.activeElement).toBe(area);expect([area.selectionStart,area.selectionEnd]).toEqual([2,4]);expect(area.value).toBe('中文 draft');
+  trigger.click();f.detectChanges();const item=popup()!.querySelector<HTMLButtonElement>('button')!;item.focus();expect(escape(item).defaultPrevented).toBe(true);f.detectChanges();expect(popup()).toBeNull();expect(document.activeElement).toBe(trigger);
+  trigger.click();f.detectChanges();const active=popup()!.querySelector<HTMLButtonElement>('button')!;active.dispatchEvent(new Event('pointerdown',{bubbles:true,cancelable:true}));f.detectChanges();expect(popup()).not.toBeNull();
+  const outside=document.createElement('input');document.body.append(outside);try{outside.focus();const e=new Event('pointerdown',{bubbles:true,cancelable:true});outside.dispatchEvent(e);f.detectChanges();expect(e.defaultPrevented).toBe(false);expect(popup()).toBeNull();expect(document.activeElement).toBe(outside);}finally{outside.remove();}
+  expect(sent).toEqual([]);
+ });
 });

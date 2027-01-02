@@ -25,19 +25,21 @@ export class ResearchComposer {
   // owns the actual menu state, every edit and every host intent.
   @HostListener('document:pointerdown',['$event'])
   dismissOutside(event:PointerEvent):void{
-    if(!this.store.view()?.panel)return;
-    const target=event.target;
-    if(target instanceof Element){
-      const disclosure=target.closest('[data-composer-disclosure]');
-      if(disclosure&&this.element.nativeElement.contains(disclosure))return;
-    }
+    const panel=this.store.view()?.panel;if(!panel)return;
+    const root=this.element.nativeElement,target=event.target;
+    const trigger=root.querySelector<HTMLButtonElement>(`[data-panel-trigger="${panel}"]`),popup=trigger?.closest('[data-composer-disclosure]')?.querySelector('.popup');
+    if(target instanceof Node&&(trigger?.contains(target)||popup?.contains(target)))return;
     this.store.closePanel();
   }
   @HostListener('document:keydown',['$event'])
   dismissEscape(event:KeyboardEvent):void{
     const panel=this.store.view()?.panel;
-    if(!panel||event.key!=='Escape'||event.isComposing||!this.element.nativeElement.contains(event.target as Node))return;
+    if(!panel||event.key!=='Escape'||event.defaultPrevented||event.isComposing||event.keyCode===229)return;
+    const root=this.element.nativeElement,target=event.target;if(!(target instanceof Node))return;
+    const trigger=root.querySelector<HTMLButtonElement>(`[data-panel-trigger="${panel}"]`),popup=trigger?.closest('[data-composer-disclosure]')?.querySelector('.popup');
+    const inDisclosure=trigger?.contains(target)||popup?.contains(target),input=root.querySelector('textarea');
+    if(!inDisclosure&&target!==input)return;
     event.preventDefault();event.stopPropagation();this.store.closePanel();
-    this.element.nativeElement.querySelector<HTMLElement>('[data-panel-trigger="'+panel+'"]')?.focus({preventScroll:true});
+    if(inDisclosure&&trigger&&!trigger.disabled&&trigger.isConnected)trigger.focus({preventScroll:true});
   }
 }

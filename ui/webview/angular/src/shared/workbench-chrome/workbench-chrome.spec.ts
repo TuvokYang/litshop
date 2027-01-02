@@ -107,4 +107,22 @@ describe('Angular native menu and notification controls',()=>{
   document.body.dispatchEvent(new Event('pointerdown',{bubbles:true}));await fixture.whenStable();
   expect(root.querySelector('.browser-notification-history')).toBeNull();
  });
+
+ it('real menu moves horizontally past disabled rows, restores exact trigger on locale update and never steals outside focus',async()=>{
+  TestBed.configureTestingModule({imports:[WorkbenchMenubar]});const f=TestBed.createComponent(WorkbenchMenubar),root:HTMLElement=f.nativeElement;
+  f.componentRef.setInput('availability',{revision:1,actions:['library','research','agent-settings']});const actions:MenuAction[]=[];f.componentInstance.activated.subscribe(a=>actions.push(a));await f.whenStable();
+  const trigger=(i:number)=>root.querySelector<HTMLButtonElement>(`[data-menu="${i}"]`)!;const entry=(m:number,i:number)=>root.querySelector<HTMLButtonElement>(`[data-menu-entry="${m}:${i}"]`)!;const key=(el:HTMLElement,k:string)=>el.dispatchEvent(new KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}));
+  const file=trigger(0),edit=trigger(1),view=trigger(2),tools=trigger(3);file.focus();key(file,'ArrowDown');await f.whenStable();expect(document.activeElement).toBe(file);expect(root.querySelector('.popup')).not.toBeNull();
+  key(file,'ArrowRight');await f.whenStable();expect(document.activeElement).toBe(edit);key(edit,'ArrowRight');await f.whenStable();expect(document.activeElement).toBe(entry(2,0));expect(file.getAttribute('aria-expanded')).toBe('false');expect(entry(2,1).disabled).toBe(true);
+  key(entry(2,0),'ArrowRight');await f.whenStable();expect(document.activeElement).toBe(entry(3,5));const research=entry(3,5),settings=entry(3,7);expect(entry(3,6).disabled).toBe(true);
+  key(research,'ArrowUp');await f.whenStable();expect(document.activeElement).toBe(settings);key(settings,'Home');await f.whenStable();expect(document.activeElement).toBe(research);key(research,'End');await f.whenStable();expect(document.activeElement).toBe(settings);
+  f.componentRef.setInput('locale','en-US');await f.whenStable();expect(trigger(3)).toBe(tools);expect(tools.textContent).toBe('Tools');expect(root.querySelector('.popup')).toBeNull();expect(document.activeElement).toBe(tools);settings.click();expect(actions).toEqual([]);
+  tools.click();await f.whenStable();const external=document.createElement('input');document.body.append(external);try{
+   external.focus();external.value='中文 text';external.setSelectionRange(1,3);
+   const composing=new KeyboardEvent('keydown',{key:'Escape',isComposing:true,bubbles:true,cancelable:true});external.dispatchEvent(composing);await f.whenStable();expect(composing.defaultPrevented).toBe(false);expect(root.querySelector('.popup')).not.toBeNull();
+   const escape=new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true});external.dispatchEvent(escape);await f.whenStable();expect(escape.defaultPrevented).toBe(false);expect(root.querySelector('.popup')).toBeNull();expect(document.activeElement).toBe(external);expect([external.selectionStart,external.selectionEnd]).toEqual([1,3]);
+   tools.click();await f.whenStable();external.focus();external.dispatchEvent(new Event('pointerdown',{bubbles:true,cancelable:true}));await f.whenStable();expect(root.querySelector('.popup')).toBeNull();expect(document.activeElement).toBe(external);
+  }finally{external.remove();}
+  expect(actions).toEqual([]);expect(trigger(2)).toBe(view);
+ });
 });

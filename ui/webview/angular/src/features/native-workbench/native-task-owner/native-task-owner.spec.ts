@@ -494,6 +494,20 @@ describe('Actual Angular native task composer',()=>{
   const newArea=root.querySelector<HTMLTextAreaElement>('textarea')!;expect(newArea).not.toBe(area);expect(newArea.value).toBe('');expect(root.querySelector('.toolbar-stats')?.textContent).not.toContain('Turns 3');
   area.dispatchEvent(new Event('input',{bubbles:true}));expect(h.service.view().draft).toBe('');
  });
+ it('real native input retains draft/caret and never lends textarea or outside keys to a configuration popup',async()=>{
+  const h=testOwner();h.emit('ready');await h.passive(chat,configured());const count=h.sent.length;
+  TestBed.configureTestingModule({imports:[NativeTaskComposer],providers:[{provide:NATIVE_TASK_OWNER,useValue:h.service}]});const f=TestBed.createComponent(NativeTaskComposer),root:HTMLElement=f.nativeElement;f.detectChanges();await f.whenStable();f.detectChanges();
+  const area=root.querySelector('textarea')!,trigger=root.querySelector<HTMLButtonElement>('[data-config-trigger="model"]')!,usage=root.querySelector<HTMLButtonElement>('[data-native-usage] button')!;const popup=()=>root.querySelector('[data-native-config="model"] [role="menu"]');
+  const key=(el:HTMLElement,k:string,composing=false)=>{const e=new KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true,isComposing:composing});el.dispatchEvent(e);return e;};
+  area.value='中文 native draft';area.dispatchEvent(new Event('input',{bubbles:true}));f.detectChanges();await f.whenStable();trigger.click();f.detectChanges();area.focus();area.setSelectionRange(2,4);expect(popup()).not.toBeNull();
+  for(const k of ['ArrowDown','ArrowUp','Home','End']){expect(key(area,k).defaultPrevented).toBe(false);expect(document.activeElement).toBe(area);}
+  expect(key(area,'Escape',true).defaultPrevented).toBe(false);f.detectChanges();expect(popup()).not.toBeNull();
+  const legacyIme=new KeyboardEvent('keydown',{key:'Escape',keyCode:229,bubbles:true,cancelable:true});area.dispatchEvent(legacyIme);expect(legacyIme.defaultPrevented).toBe(false);f.detectChanges();expect(popup()).not.toBeNull();
+  expect(key(area,'Escape').defaultPrevented).toBe(true);f.detectChanges();expect(popup()).toBeNull();expect(document.activeElement).toBe(area);expect([area.selectionStart,area.selectionEnd]).toEqual([2,4]);expect(area.value).toBe('中文 native draft');
+  trigger.click();f.detectChanges();const outside=document.createElement('input');document.body.append(outside);try{outside.focus();expect(key(outside,'Escape').defaultPrevented).toBe(false);f.detectChanges();expect(popup()).not.toBeNull();expect(document.activeElement).toBe(outside);outside.dispatchEvent(new Event('pointerdown',{bubbles:true,cancelable:true}));f.detectChanges();expect(popup()).toBeNull();expect(document.activeElement).toBe(outside);}finally{outside.remove();}
+  usage.click();f.detectChanges();area.focus();area.setSelectionRange(2,4);expect(root.querySelector('.usage-popup')).not.toBeNull();expect(key(area,'Escape').defaultPrevented).toBe(true);f.detectChanges();expect(root.querySelector('.usage-popup')).toBeNull();expect(document.activeElement).toBe(area);expect([area.selectionStart,area.selectionEnd]).toEqual([2,4]);expect(h.sent).toHaveLength(count);
+ });
+
 });
 
 describe('Actual BrowserWorkbenchStore private adapter and public read-only boundary',()=>{

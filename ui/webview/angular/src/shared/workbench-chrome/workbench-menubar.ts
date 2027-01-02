@@ -25,5 +25,12 @@ export class WorkbenchMenubar{
  protected itemKey(e:KeyboardEvent,menu:number,index:number){if(!e.isComposing&&this.store.itemKey(menu,index,e.key))e.preventDefault();}
  protected activate(menu:number,index:number,event:Event){const native=this.nativeAvailability();if(native){const action=this.store.activateNative(menu,index,native);if(action)this.nativeOwner?.activate(native,action,event);return;}const action=this.store.activate(menu,index,this.availability());if(action)this.activated.emit(action);}
  protected outside(e:PointerEvent){if(e.target instanceof Node&&!this.root.contains(e.target))this.store.close();}
- protected escape(e:KeyboardEvent){if(!e.defaultPrevented&&!e.isComposing&&e.key==='Escape'&&this.store.open()!==undefined){e.preventDefault();this.store.close(true);}}
+ protected escape(e:KeyboardEvent){
+  if(e.defaultPrevented||e.isComposing||e.keyCode===229||e.key!=='Escape'||this.store.open()===undefined)return;
+  // A global Escape originating from another input may dismiss this menu,
+  // but must not steal that input's focus, selection, or keyboard event.
+  const inside=e.target instanceof Node&&this.root.contains(e.target);
+  if(inside)e.preventDefault();
+  this.store.close(inside);
+ }
 }
