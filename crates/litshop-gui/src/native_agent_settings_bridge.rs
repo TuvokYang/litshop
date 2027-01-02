@@ -491,7 +491,7 @@ mod tests{
     }
     #[test]
     fn exact_settings_owner_scope_does_not_rebind_a_reopened_library_or_actor(){
-        let a=OwnerScope{window:3,library:PathBuf::from("fixture"),library_epoch:Arc::new(()),actor:Arc::new(std::sync::atomic::AtomicBool::new(false))};
+        let a=OwnerScope{window:3,library:PathBuf::from("fixture"),library_epoch:Arc::new(()),library_live:Arc::new(std::sync::atomic::AtomicBool::new(true)),actor:Arc::new(std::sync::atomic::AtomicBool::new(false))};
         assert!(a.same(&a.clone()));
         assert!(!a.same(&OwnerScope{library_epoch:Arc::new(()),..a.clone()}));
         assert!(!a.same(&OwnerScope{actor:Arc::new(std::sync::atomic::AtomicBool::new(false)),..a.clone()}));
