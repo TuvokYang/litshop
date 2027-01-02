@@ -1,9 +1,8 @@
 import { computed, Injectable, signal } from '@angular/core';
 import { Subject } from 'rxjs';
 import { decodeAgentSettings, matchSettingsIntent, settingsModules, type SettingsSnapshot, type SettingsIntent, type SettingsModule, type PolicyMode } from '../../../../src/agent-settings-contract.js';
-import { action, btn, fullRoleName, labels, modeNames, operationNames, projectProfile, type Action, type ProfileTab, type ProfileView } from './settings-presentation';
+import { action, btn, fullRoleName, labels, modeNames, operationNames, projectProfile, settingsScopeKey, type Action, type ProfileTab, type ProfileView } from './settings-presentation';
 
-const scopeKey=(s:SettingsSnapshot)=>JSON.stringify(s.scope??null);
 @Injectable()
 export class AgentSettingsStore {
   private owner=false;
@@ -47,7 +46,7 @@ export class AgentSettingsStore {
     const n=decodeAgentSettings(raw,this.owner),p=this.state();
     if(!n){this.clear();return false;}
     if(p?.viewId===n.viewId&&n.revision<=p.revision)return false;
-    if(p&&scopeKey(p)!==scopeKey(n))this.clear();
+    if(p&&settingsScopeKey(p)!==settingsScopeKey(n))this.clear();
     const ids=new Set(n.profiles?.map(profile=>profile.id));
     this.expanded.update(values=>new Set([...values].filter(id=>ids.has(id))));
     this.tabs.update(values=>new Map([...values].filter(([id])=>ids.has(id))));

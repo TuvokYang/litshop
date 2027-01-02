@@ -1,0 +1,83 @@
+@if (store.view(); as view) {
+  <section class="research-view mock-chat independent-chat">
+    <header class="independent-chat-header">
+      <img litIcon [src]="view.chatIcon" class="glyph" />
+      <span class="independent-chat-title">{{ view.title }}</span>
+      @if (view.ready) {
+        <span class="independent-chat-workspace">
+          <img litIcon [src]="view.folderIcon" class="glyph" />
+          <span>{{ view.workspace }}</span>
+        </span>
+        <button litIconButton class="iconbtn ghost"
+          [iconSrc]="view.refreshIcon" iconClass="glyph"
+          [label]="view.t.refresh" [disabled]="!view.canRefresh"
+          (click)="store.dispatch(view.scope, 'refresh')"></button>
+        <button type="button" class="ghost"
+          [disabled]="!view.canConnectOrClose"
+          (click)="store.dispatch(view.scope, view.connectionOperation)">
+          {{ view.connectionLabel }}
+        </button>
+      }
+    </header>
+    <div class="conversation-pane">
+      <div #conversation class="conversation" (scroll)="store.recordScroll(conversation)">
+        @if (!view.messages.length && !view.live) {
+          <div class="empty-chat">
+            <span class="chat-symbol"><img litIcon [src]="view.chatIcon" class="glyph" /></span>
+            <div class="independent-chat-empty-title">{{ view.title }}</div>
+            <p>{{ view.ready ? view.t.empty : view.connected ? view.t.loading : view.t.noOwner }}</p>
+          </div>
+        }
+        @for (message of view.messages; track message.messageIndex) {
+          <article class="message" [class.human]="message.human" [class.api-result]="!message.human"
+            [attr.aria-label]="message.human ? view.t.user : view.t.api">
+            <lit-message-body class="message-body" [blocks]="message.content.blocks"></lit-message-body>
+            @if (!message.complete) {
+              <small class="independent-chat-partial">{{ view.t.partial }}</small>
+            }
+          </article>
+        }
+        @if (view.live; as live) {
+          <article class="message api-result" [attr.aria-label]="view.t.live">
+            <lit-message-body class="message-body" [blocks]="live.blocks"></lit-message-body>
+            @if (view.previewTruncated) {
+              <small class="independent-chat-partial">{{ view.t.livePartial }}</small>
+            }
+          </article>
+        }
+        @if (view.moreVisible) {
+          <button type="button" class="ghost independent-chat-more" [disabled]="!view.canMore"
+            (click)="store.dispatch(view.scope, 'more')">{{ view.t.more }}</button>
+        }
+      </div>
+    </div>
+    <div class="composer-shell" [class.independent-chat-unavailable]="!view.ready">
+      <div class="composer">
+        <textarea rows="3" [attr.aria-label]="view.t.enter" [placeholder]="view.t.placeholder"
+          [disabled]="!view.ready" [readOnly]="view.readOnly" [maxLength]="458752"
+          [ngModel]="view.draft" (ngModelChange)="store.editDraft($event)"
+          (compositionstart)="store.composition(true)" (compositionend)="store.composition(false)"
+          (keydown)="store.keydown(view.scope, $event)"></textarea>
+        @if (view.ready) {
+          <div class="composer-input-actions">
+            <span class="composer-hint">{{ view.hint }}</span>
+            <span class="spacer"></span>
+            <button litIconButton class="iconbtn ghost" iconClass="glyph"
+              [iconSrc]="view.sendIcon" [label]="view.sendLabel" [disabled]="!view.canSendOrStop"
+              (click)="store.dispatch(view.scope, view.sendOperation)"></button>
+          </div>
+        } @else {
+          <div class="independent-chat-connect">{{ view.t.noOwner }}</div>
+        }
+      </div>
+      @if (view.ready) {
+        <div class="composer-toolbar">
+          <span class="toolbar-stats">{{ view.phase }}</span>
+          @if (view.feedback) {
+            <span class="independent-chat-feedback" role="status">{{ view.feedback }}</span>
+          }
+        </div>
+      }
+    </div>
+  </section>
+}

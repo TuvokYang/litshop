@@ -34,6 +34,7 @@ describe('LibraryOwner', () => {
     expect(owner.dispatch(valid, 0)).toBe(true);
     expect(owner.message()).toEqual(incoming(2));
     expect(sent).toHaveLength(2);
+    expect(sent[1]).toMatchObject({ requestId: 'library-1' });
     const previousEpoch = owner.scopes()[0]!.epoch;
     receive!({ version: 1, type: 'library.clear' });
     expect(owner.dispatch(valid, 0)).toBe(false);
@@ -42,6 +43,7 @@ describe('LibraryOwner', () => {
     expect(owner.message()).toEqual(incoming(1));
     expect(owner.dispatch({ ...valid, expectedViewRevision: 1 }, 0)).toBe(false);
     expect(owner.dispatch({ ...valid, expectedViewRevision: 1 }, 1)).toBe(true);
+    expect(sent[2]).toMatchObject({ requestId: 'library-2' });
     TestBed.resetTestingModule();
     expect(receive).toBeUndefined();
   });

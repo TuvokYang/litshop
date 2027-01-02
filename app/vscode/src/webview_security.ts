@@ -33,3 +33,15 @@ export function productionWebviewHtml(template:string,resources:ProductionResour
   for(const name of styles){const uri=(resources.styles as Partial<Record<string,string>>)[name];if(!uri)throw new Error('Missing local stylesheet');result=result.replace('href="'+name+'"','href="'+escapeAttr(uri)+'"');}
   return result.replace(expectedScript,'<script type="module" nonce="'+escapeAttr(nonce)+'" src="'+escapeAttr(resources.scriptUri)+'"></script>');
 }
+
+/** Package direct Angular library owner entry. Its network permission is
+ * identical to the existing library inspector (strictly no connect). */
+export function angularLibraryWebviewHtml(resources:{cspSource:string;scriptUri:string;styleUri:string;locale:'zh-CN'|'en-US';nonce?:string}){
+  const nonce=resources.nonce??randomBytes(24).toString('base64');
+  if(!/^[A-Za-z0-9+/=_-]{16,128}$/.test(nonce)||!/^[A-Za-z0-9*._:/+@%=-]+$/.test(resources.cspSource))throw new Error('Invalid Angular Webview resource policy');
+  if(!resources.scriptUri||!resources.styleUri)throw new Error('Angular owner bundle missing');
+  const source=resources.cspSource;
+  const policy=["default-src 'none'","base-uri 'none'","object-src 'none'","connect-src 'none'","form-action 'none'",
+    "frame-src 'none'","worker-src 'none'",`img-src ${source}`,`font-src ${source}`,`style-src ${source} 'unsafe-inline'`,`script-src ${source} 'nonce-${nonce}'`].join('; ');
+  return '<!doctype html><html lang="'+escapeAttr(resources.locale)+'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="'+escapeAttr(policy)+'"><link rel="stylesheet" href="'+escapeAttr(resources.styleUri)+'"><title>Litshop</title></head><body><lit-app></lit-app><script type="module" nonce="'+escapeAttr(nonce)+'" src="'+escapeAttr(resources.scriptUri)+'"></script></body></html>';
+}

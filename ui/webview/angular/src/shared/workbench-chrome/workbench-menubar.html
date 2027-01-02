@@ -1,0 +1,16 @@
+@for(menu of store.menus();track menu.index){
+ <div class="dropdown">
+  <button type="button" class="ghost menu-trigger" role="menuitem" aria-haspopup="menu"
+          [attr.data-menu]="menu.index" [attr.aria-expanded]="store.open()===menu.index"
+          (click)="store.toggle(menu.index)" (keydown)="triggerKey($event,menu.index)">{{menu.title}}</button>
+  @if(store.open()===menu.index){
+   <div class="popup" role="menu">
+    @for(entry of menu.entries;track entry.index){
+     <button type="button" class="ghost" role="menuitem" [disabled]="entry.disabled"
+       [attr.data-menu-entry]="menu.index+':'+entry.index" (click)="activate(menu.index,entry.index)"
+       (keydown)="itemKey($event,menu.index,entry.index)">{{entry.label}}</button>
+    }
+   </div>
+  }
+ </div>
+}

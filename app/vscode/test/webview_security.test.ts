@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { productionWebviewHtml } from '../src/webview_security';
+import { productionWebviewHtml, angularLibraryWebviewHtml } from '../src/webview_security';
 const template='<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\';"><title>Litshop</title><link rel="stylesheet" href="gallery.css"><link rel="stylesheet" href="research.css"><link rel="stylesheet" href="rich-content.css"><link rel="stylesheet" href="api-statistics.css"></head><body><main id="workspace"></main><script type="module" src="index.js"></script></body></html>';
 const base={cspSource:'https://*.vscode-cdn.net',scriptUri:'https://webview.vscode-cdn.net/assets/index.js',styles:{'gallery.css':'https://webview.vscode-cdn.net/assets/gallery.css','research.css':'https://webview.vscode-cdn.net/assets/research.css','rich-content.css':'https://webview.vscode-cdn.net/assets/rich-content.css','api-statistics.css':'https://webview.vscode-cdn.net/assets/api-statistics.css'},nonce:'syntheticNonceForTest12'};
 test('shared production document keeps component mount, has nonce local-module CSP, no network or inline scripts',()=>{
@@ -394,4 +394,18 @@ test('ordinary native research evidence only reads exact issued board scope and 
  assert.equal(taskDisplayTitle(metaRunning.title,old.progress!.tasks![0].permanentTitle),metaRunning.title);
  const wrongRevision=metaSnapshot(retry);delete wrongRevision.progress!.tasks![0].taskRevision;assert.equal(decodeHostMessage(metaMessage(wrongRevision)),undefined);
  const wrongProject=metaSnapshot(retry);wrongProject.progress!.permanentTitle='错误作用域';assert.equal(decodeHostMessage(metaMessage(wrongProject)),undefined);
+});
+
+
+test('Angular owner document adds no network or execution permission and carries no preview marker',()=>{
+ const html=angularLibraryWebviewHtml({cspSource:'https://host',scriptUri:'https://host/angular-library/main.js',styleUri:'https://host/angular-library/styles.css',locale:'zh-CN',nonce:'abcdefghijklmnop'});
+ assert(html.includes('<lit-app></lit-app>'));
+ assert(html.includes('src="https://host/angular-library/main.js"'));
+ assert(html.includes('href="https://host/angular-library/styles.css"'));
+ assert(html.includes('connect-src &#39;none&#39;'));
+ assert(html.includes('base-uri &#39;none&#39;'));
+ assert(!html.includes('read-only-library-preview'));
+ assert(!html.includes('unsafe-eval'));
+ assert.equal((html.match(/<script /g)||[]).length,1);
+ assert.throws(()=>angularLibraryWebviewHtml({cspSource:"https://host; connect-src *",scriptUri:'x',styleUri:'y',locale:'zh-CN',nonce:'abcdefghijklmnop'}));
 });

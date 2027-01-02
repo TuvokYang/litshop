@@ -1,0 +1,7 @@
+@let text=owner.modalText();
+<lit-modal [open]="owner.open()" [title]="text.title" [closeLabel]="text.closeLabel" size="wide" [centerX]="centerX()"
+ [showApply]="false" [showCancel]="false" [showFooter]="false" (closed)="owner.close()">
+ @for(scope of owner.scopes();track scope.epoch){
+  <lit-agent-settings-panel [ownerChannel]="owner.connected" [message]="scope.snapshot" [reviewEpoch]="scope.reviewEpoch" (intent)="owner.dispatch($event,scope.epoch)"/>
+ }
+</lit-modal>

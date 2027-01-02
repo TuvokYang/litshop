@@ -1,5 +1,4 @@
-import {provideZonelessChangeDetection} from '@angular/core';
-import {createApplication} from '@angular/platform-browser';
+import {mountOwnedComponent} from '../../shared/owner-mount/mount-owned-component';
 import type {QuickAssistantHost} from '../../../../src/quick-assistant-contract.js';
 import {QuickAssistant} from './quick-assistant.js';
 import {QUICK_ASSISTANT_HOST, QUICK_ASSISTANT_GLYPH, type QuickAssistantLocale} from './quick-assistant-store.js';
@@ -19,34 +18,18 @@ export interface MountQuickAssistantOptions {
 export async function mountQuickAssistant(
   element: HTMLElement, host: QuickAssistantHost, options: MountQuickAssistantOptions = {},
 ): Promise<MountedQuickAssistant> {
-  const app = await createApplication({providers: [
-    provideZonelessChangeDetection(),
+  const mounted = await mountOwnedComponent(element, 'lit-quick-assistant', QuickAssistant, [
     {provide: QUICK_ASSISTANT_HOST, useValue: host},
     ...(options.glyph ? [{provide: QUICK_ASSISTANT_GLYPH, useValue: options.glyph}] : []),
-  ]});
-  // Angular destroys the application and view listeners, but a bootstrap
-  // target supplied by an embedding host can remain in the DOM. Own exactly
-  // one child, leaving the embedding element and all its siblings intact.
-  const mount = element.ownerDocument.createElement('lit-quick-assistant');
+  ]);
   try {
-    element.append(mount);
-    const ref = app.bootstrap(QuickAssistant, mount);
-    if (options.locale) ref.setInput('locale', options.locale);
-    let disposed = false;
+    if (options.locale) mounted.ref.setInput('locale', options.locale);
     return {
-      applyHostSnapshot: raw => !disposed && ref.instance.applyHostSnapshot(raw),
-      destroy: () => {
-        if (disposed) return;
-        disposed = true;
-        try {
-          app.destroy(); // per-instance store.ngOnDestroy retires its controller.
-        } finally {
-          mount.remove();
-        }
-      },
+      applyHostSnapshot: raw => mounted.alive() && mounted.ref.instance.applyHostSnapshot(raw),
+      destroy: mounted.destroy,
     };
   } catch (error) {
-    try { app.destroy(); } finally { mount.remove(); }
+    mounted.destroy();
     throw error;
   }
 }

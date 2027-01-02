@@ -1,0 +1,23 @@
+<ng-template #displayRuns let-runs>
+ @for(run of runs;track $index){
+   @switch(run.style){
+     @case('strong'){<strong>{{run.text}}</strong>}
+     @case('em'){<em>{{run.text}}</em>}
+     @case('code'){<code>{{run.text}}</code>}
+     @case('strike'){<del>{{run.text}}</del>}
+     @default{<span>{{run.text}}</span>}
+   }
+ }
+</ng-template>
+@for(block of blocks();track $index){
+ @switch(block.kind){
+  @case('heading'){<div class="heading" [attr.aria-level]="block.level" role="heading"><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:block.runs}"></ng-container></div>}
+  @case('paragraph'){<p><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:block.runs}"></ng-container></p>}
+  @case('quote'){<blockquote><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:block.runs}"></ng-container></blockquote>}
+  @case('code'){<div class="code-block">@if(block.language){<small>{{block.language}}</small>}<pre><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:block.runs}"></ng-container></pre></div>}
+  @case('list'){<ul>@for(item of block.items;track $index){<li><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:item}"></ng-container></li>}</ul>}
+  @case('table'){<div class="table-scroll"><table><thead><tr>@for(cell of block.header;track $index){<th><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:cell}"></ng-container></th>}</tr></thead><tbody>@for(row of block.rows;track $index){<tr>@for(cell of row;track $index){<td><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:cell}"></ng-container></td>}</tr>}</tbody></table></div>}
+  @case('rule'){<hr>}
+  @default{<pre class="literal"><ng-container *ngTemplateOutlet="displayRuns;context:{$implicit:block.runs}"></ng-container></pre>}
+ }
+}

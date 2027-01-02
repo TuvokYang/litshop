@@ -1,0 +1,32 @@
+<span class="spacer"></span>
+@let transient=store.transient();
+<span class="browser-status" role="status" [hidden]="!transient" [attr.data-severity]="transient?.severity">{{transient?.text}}</span>
+<button litIconButton class="browser-notification" iconClass="browser-glyph" [iconSrc]="store.icon()" [label]="store.copy().title"
+        [attr.data-severity]="store.badge()" [attr.aria-expanded]="store.open()" (click)="store.toggle()"></button>
+@if(store.open()){
+ <div class="browser-notification-history" role="region" [attr.aria-label]="store.copy().history">
+  <div class="browser-notification-header">
+   <img litIcon src="icons/bell.svg" class="browser-glyph">
+   <span class="browser-notification-title">{{store.copy().title}} ({{store.rows().length}})</span>
+   <button litIconButton class="browser-notification-action" iconClass="browser-glyph" iconSrc="icons/bell-off.svg"
+           data-notification-action="mute" [label]="store.muted()?store.copy().unmute:store.copy().mute" [attr.aria-pressed]="store.muted()" (click)="store.mute()"></button>
+   <button litIconButton class="browser-notification-action" iconClass="browser-glyph" iconSrc="icons/trash.svg" data-notification-action="clear"
+           [label]="store.copy().clear" [disabled]="!store.rows().length" (click)="clear()"></button>
+   <button litIconButton class="browser-notification-action" iconClass="browser-glyph" iconSrc="icons/close.svg" data-notification-action="close"
+           [label]="store.copy().close" (click)="store.hide(true)"></button>
+  </div>
+  <div class="browser-notification-list">
+   @for(row of store.rows();track row.id){
+    <div class="browser-notification-row">
+     <span class="browser-notification-severity" [attr.data-severity]="row.severity" aria-hidden="true"></span>
+     <div class="browser-notification-details">
+      <div class="browser-notification-message">{{row.text}}</div>
+      <div class="browser-notification-meta"><span>{{row.source}}</span><time>{{row.time}}</time></div>
+     </div>
+     <button litIconButton class="browser-notification-action" iconClass="browser-glyph" iconSrc="icons/close.svg"
+       data-notification-action="remove" [attr.data-notification-row]="row.id" [label]="store.copy().remove" (click)="remove(row.id)"></button>
+    </div>
+   }@empty{<span class="browser-notification-empty">{{store.copy().empty}}</span>}
+  </div>
+ </div>
+}

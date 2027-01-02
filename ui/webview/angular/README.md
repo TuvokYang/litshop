@@ -69,3 +69,41 @@ metadata search with a real local daemon. Use a marked fixture with at least
 65 records and the existing metadata-search capability. Without the explicit reviewed preview URL it is skipped (not reported
 as a pass). Component tests use jsdom, not real Playwright or a native reader.
 Keep genuine browser and native PDF/overlay acceptance separate.
+
+### Dedicated owner entries
+
+`npm run build:owners` compiles separate AOT research, settings and
+independent-chat entrypoints using the same Angular components and owner
+services. Each requires a genuine pre-existing VS Code host port and does
+not discover an external API. They remain migration bundles until complete
+feature and host parity are verified. All owner mounts share one lifecycle
+helper, creating and removing only their own child node.
+
+To package the currently verified Angular library inspector with the existing
+VS Code extension, install the locked Angular dependencies and run
+`npm --prefix app/vscode run build -- --angular-library` from the repository
+root. The explicit build flag emits an owner-only asset manifest. The existing
+inspector chooses that exact package; a missing or broken opted-in asset
+fails closed. Its CSP still denies network/form/frame/worker access and uses
+the existing owner-reviewed library intent protocol. Without the flag, the
+legacy package is unchanged.
+
+### Shared presentation and remaining integration
+
+The research transcript and independent chat use the same structured
+`shared/message-content` projection and Angular template. Marked is pinned
+in this package. Model-provided HTML and URL-bearing markup remain inert text;
+no `innerHTML` trust bypass is used. Complex MathML/LaTeX, SVG and interactive
+HTML still require the existing controlled rendering and artifact owner
+migration; their legacy production route must not be replaced by a partial
+fallback.
+
+The workbench shell, resizable panels, menu, and notification components,
+research graph/cards, research composer and transcript, independent chat,
+and agent settings each have isolated stores and typed owner boundaries.
+Use the separate owner entrypoints only with the corresponding real owner
+port. Remaining work includes actual assembled multi-view workbench,
+research live/native-specific host protocol and coordinator/Handoff/evidence
+coverage, board communication animations, true reader/attachment paths and
+complete rich-content parity. Browser and native interactions need their
+own acceptance, beyond the TestBed/daemon tests.

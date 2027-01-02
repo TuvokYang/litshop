@@ -1,5 +1,6 @@
 import { DOCUMENT } from '@angular/common';
 import { DestroyRef, Injectable, InjectionToken, computed, inject, signal, type Signal } from '@angular/core';
+import { acquireExistingVsCodePort } from '../shared/owner-mount/vscode-owner-port';
 import { decodeLibraryHostMessage, matchLibraryIntent, type LibraryHostMessage, type LibraryIntent, type LibrarySnapshot } from '../../../src/library-contracts.js';
 
 // Transport is supplied by an embedding owner. Nothing here discovers an RPC
@@ -14,20 +15,7 @@ export const LIBRARY_OWNER = new InjectionToken<LibraryOwnerPort>('Litshop libra
 /** The VS Code owner bridge is acquired exactly once by the application injector. */
 export function acquireVsCodeLibraryOwner(): LibraryOwnerPort | null {
   const view = inject(DOCUMENT).defaultView;
-  if (!view) return null;
-  const acquire = (view as unknown as {
-    acquireVsCodeApi?: () => { postMessage(message: LibraryIntent | { version: 1; type: 'library.ready' }): void };
-  }).acquireVsCodeApi;
-  if (typeof acquire !== 'function') return null;
-  const bridge = acquire();
-  return {
-    send: message => bridge.postMessage(message),
-    subscribe: listener => {
-      const receive = (event: MessageEvent<unknown>) => listener(event.data);
-      view.addEventListener('message', receive);
-      return () => view.removeEventListener('message', receive);
-    },
-  };
+  return view ? acquireExistingVsCodePort<LibraryIntent | { version: 1; type: 'library.ready' }>(view) : null;
 }
 
 /** Session-local authoritative projection, exposed as a read-only signal.
@@ -40,6 +28,9 @@ export class LibraryOwner {
   private readonly epoch = signal(0);
   private snapshot: LibrarySnapshot | undefined;
   private started = false;
+  // The actual VS Code bridge accepts strictly increasing library-N
+  // across clear/reopen; a remounted child store starts its own local counter.
+  private nextRequest = 0;
   readonly message = this.current.asReadonly();
   // Stable identity per owner scope, even if clear + next snapshot arrive
   // before Angular renders. A prior scope must not retain form drafts.
@@ -70,8 +61,8 @@ export class LibraryOwner {
     return true;
   }
   dispatch(intent: LibraryIntent, shownEpoch: number): boolean {
-    if (shownEpoch !== this.epoch() || !this.port || !this.snapshot || !matchLibraryIntent(this.snapshot, intent)) return false;
+    if (shownEpoch !== this.epoch() || !this.port || !this.snapshot || this.nextRequest === Number.MAX_SAFE_INTEGER || !matchLibraryIntent(this.snapshot, intent)) return false;
     // Do not auto-retry an unknown delivery outcome. Owner revalidates this intent.
-    try { this.port.send(intent); return true; } catch { return false; }
+    try { this.port.send({ ...intent, requestId: 'library-' + (++this.nextRequest) }); return true; } catch { return false; }
   }
 }

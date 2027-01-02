@@ -2,7 +2,7 @@ import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {cpSync,mkdirSync,rmSync} from 'node:fs';
+import {cpSync,mkdirSync,rmSync,writeFileSync,readdirSync,lstatSync} from 'node:fs';
 const here = path.dirname(fileURLToPath(import.meta.url));
 await build({ absWorkingDir: here, entryPoints: process.argv.includes('--test') ? ['test/rpc.test.ts','test/peer.ts','test/recovery_ledger.test.ts','test/webview_security.test.ts','test/library_inspector.test.ts','test/agent_settings_native.test.ts','test/native_owner_rules.test.ts','test/agent_settings_peer.ts','test/inbound_mcp_native.test.ts','test/inbound_mcp_peer.ts','test/native_independent_agent.test.ts','test/quick_assistant_history.test.ts','test/native_independent_peer.ts','test/native_research_agent.test.ts','test/native_task_replacement.test.ts','test/replacement_handoff_provenance.test.ts','test/native_research_peer.ts','test/native_graph_model.test.ts','test/native_resident_model.test.ts','test/native_resident_selection.test.ts','test/native_resident_original_model.test.ts'] : ['src/extension.ts'], outdir: 'dist', bundle: true, target: 'node20', platform: 'node', format: 'cjs', external: ['vscode'], nodePaths: [path.join(here,'node_modules')], sourcemap: false });
 
@@ -20,4 +20,26 @@ rmSync(destination,{recursive:true,force:true});
 mkdirSync(destination,{recursive:true});
 for(const name of ['index.html','index.js','research-view.js','composer-popup.js','projected-conveyor.js','projected-scrollbar.js','two-phase-conveyor.js','research-graph-records.js','research-evidence-presentation.js','research-evidence-dialog.js','evidence-client.js','rich-content.js','api-statistics.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-details.js','task-card-hover.js','task-card-client.js','gallery.css','research.css','rich-content.css','api-statistics.css','library.html','library-index.js','library-view.js','library-contracts.js','library.css','agent-settings-index.js','agent-settings-view.js','agent-settings-contract.js','agent-settings.css','native-independent-index.js','native-independent-contract.js','native-independent.css','quick-assistant-history-index.js','quick-assistant-history-contract.js','quick-assistant-history.css','native-research-index.js','native-research-contract.js','native-research.css','independent-chat-view.js','chat-history-assembly.js','browser-host.js','browser.css','research-board-events.js','handoff-presentation.js','handoff-card.js','handoff-client.js','icons']){
   cpSync(path.join(shared,'dist',name),path.join(destination,name),{recursive:true});
+}
+
+
+// Explicit migration build: leave the old packaged renderer as default until
+// full Angular host/browser parity. Only actual AOT assets, no preview HTML,
+// source, fixtures, node_modules or arbitrary directory copying.
+if(process.argv.includes('--angular-library')){
+  const angular=path.join(shared,'angular');
+  const built=spawnSync(process.execPath,[path.join(angular,'prepare-assets.mjs')],{cwd:angular,stdio:'inherit'});
+  if(built.status!==0)process.exit(built.status??1);
+  const cli=spawnSync(process.execPath,[path.join(angular,'node_modules','@angular','cli','bin','ng.js'),'build','--configuration','production'],{cwd:angular,stdio:'inherit'});
+  if(cli.status!==0)process.exit(cli.status??1);
+  const input=path.join(angular,'dist','browser'),output=path.join(destination,'angular-library');
+  mkdirSync(path.join(output,'icons'),{recursive:true});
+  const names=readdirSync(path.join(input,'icons'));
+  if(names.length>256||names.some(name=>!/^[a-z0-9-]+\.svg$/.test(name)))throw Error('Invalid Angular icons');
+  for(const name of ['main.js','styles.css',...names.map(name=>'icons/'+name)]){
+    const file=path.join(input,name),stat=lstatSync(file);
+    if(!stat.isFile()||stat.isSymbolicLink()||stat.size<=0||stat.size>1024*1024)throw Error('Invalid Angular owner asset');
+    cpSync(file,path.join(output,name));
+  }
+  writeFileSync(path.join(output,'owner.json'),'{"version":1,"owner":"library"}');
 }

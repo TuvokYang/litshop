@@ -1,0 +1,96 @@
+@if(store.view();as vm){
+ <header class="conversation-header">
+   <div class="header-tools" role="toolbar" aria-label="任务操作">
+     <button litIconButton [iconSrc]="vm.header.expanded?'icons/chevron-down.svg':'icons/chevron-right.svg'" [label]="vm.header.expanded?'折叠摘要':'展开摘要'"
+       [attr.aria-expanded]="vm.header.expanded" (click)="store.toggleSummary(vm.scope)"></button>
+     @if(vm.header.canCopy){<button litIconButton iconSrc="icons/copy.svg" label="复制任务引用" (click)="store.copy(vm.scope)"></button>}
+     @if(vm.header.feedback){<small role="status">{{vm.header.feedback}}</small>}
+     <span class="spacer"></span>
+     <button type="button" class="statistics" [attr.aria-label]="vm.en?'API statistics':'API 统计'" aria-haspopup="dialog" (click)="store.openStatistics(vm.scope)">
+       <img litIcon src="icons/chart.svg"><span>{{vm.header.usage.compact || '—'}}</span>
+     </button>
+   </div>
+   <div class="title-row">
+     @if(vm.header.icon){<img litIcon [src]="'icons/'+vm.header.icon+'.svg'" [title]="vm.header.role??''">}
+     <span class="task-title" [title]="vm.header.authored??vm.header.title">{{vm.header.title}}</span>
+     @if(vm.header.graph){<small>{{vm.header.graph}}</small>}
+   </div>
+   @if(vm.header.expanded && vm.header.summary){
+     <div class="summary" [title]="vm.header.fullSummary??''">{{vm.header.summary}}</div>
+   }
+   @if(vm.todo.visible){
+    <button type="button" class="todo-disclosure" [class.complete]="vm.todo.complete" [attr.aria-expanded]="vm.todo.open" [attr.aria-label]="vm.en?'Research progress':'研究进度'" (click)="store.toggleProgress(vm.scope)">
+      <img litIcon src="icons/list.svg"><span>{{vm.todo.count}}</span><span class="current-todo">{{vm.todo.current}}</span><span class="spacer"></span>
+      @if(vm.todo.work){<small>{{vm.todo.work}}</small>}<img litIcon src="icons/chevron-down.svg" [class.open]="vm.todo.open">
+      @if(!vm.todo.complete&&!vm.todo.open){<span class="progress-edge" [style.width.%]="vm.todo.ratio"></span>}
+    </button>
+   }
+   @if(vm.canActivity){
+     <div role="tablist" class="work-tabs"><button type="button" role="tab" [attr.aria-selected]="!vm.activity" (click)="store.selectActivity(vm.scope,false)">{{vm.en?'Work':'工作'}}</button><button type="button" role="tab" [attr.aria-selected]="vm.activity" (click)="store.selectActivity(vm.scope,true)">{{vm.en?'Activity':'活动'}}</button></div>
+   }
+ </header>
+ <div class="conversation-pane">
+   <div class="messages" role="log">
+    @if(vm.activity){
+      @for(task of vm.tasks;track task.id){
+        <div class="activity-row">
+          @if(task.canSelect){<button type="button" class="task-link" (click)="store.dispatch(vm.scope,{kind:'select_task',taskId:task.id})">{{task.title}}</button>}@else{<span>{{task.title}}</span>}
+          <span class="spacer"></span><small>{{task.work}}</small><span class="task-state" [class]="task.state">{{task.status}}</span>
+        </div>
+      }
+      @for(attempt of vm.attempts;track attempt.id){
+        <section class="attempt-row">
+          <div class="activity-row"><span>{{attempt.title}}</span><span class="spacer"></span><small>{{attempt.work}}</small><span class="task-state" [class]="attempt.state">{{attempt.status}}</span></div>
+          @if(attempt.timing){<small>{{attempt.timing}}</small>}
+        </section>
+      }
+    }@else{
+      @if(vm.historyUnavailable){<span class="notice">{{vm.historyUnavailable}}</span>}
+      @for(message of vm.messages;track message.id){
+        <article class="message" [class]="message.variant">
+          @if(message.title||message.times.length||message.statistics.length){
+            <div class="message-header">
+              <div class="card-title-row">@if(message.title){<span>{{message.title}}</span>}<span class="spacer"></span>@for(t of message.times;track $index){<small>{{t}}</small>}</div>
+              @if(message.statistics.length){<div class="card-stats">@for(s of message.statistics;track $index){<span>{{s}}</span>}</div>}
+            </div>
+          }
+          <lit-message-body [blocks]="message.blocks"></lit-message-body>
+          @if(message.truncated){<small class="notice">{{vm.en?'Original record truncated':'原记录已截断'}}</small>}
+          @if(message.legacyFile){<span class="artifact-text">{{message.legacyFile}}</span>}
+          @for(artifact of message.artifacts;track artifact.id){
+            @if(artifact.action){<button type="button" class="artifact-link" (click)="store.openArtifact(vm.scope,artifact)">{{artifact.title}}</button>}@else{<span class="artifact-text">{{artifact.title}}</span>}
+          }
+        </article>
+      }
+      @if(vm.hasMoreHistory){<div class="notice">{{vm.en?'Only loaded history is displayed':'仅展示已加载的历史记录'}}</div>}
+      @for(artifact of vm.artifacts;track artifact.id){
+        @if(artifact.action){<button type="button" class="artifact-link" (click)="store.openArtifact(vm.scope,artifact)">{{artifact.title}}</button>}@else{<span class="artifact-text">{{artifact.title}}</span>}
+      }
+    }
+   </div>
+   @if(vm.todo.open){
+     <div class="todo-overlay" role="region" [attr.aria-label]="vm.en?'Research progress':'研究进度'">
+       @for(todo of vm.todo.items;track todo.id){
+         <div class="todo-row" [class]="todo.status" role="listitem">
+           <div class="todo-title">
+             @if(todo.done){<img litIcon src="icons/check.svg">}@else{<span class="todo-dot"></span>}
+             <span class="todo-text">{{todo.title}}</span><span class="todo-state">{{todo.label}}</span>
+           </div>
+           @if(todo.timing){<small>{{todo.timing}}</small>}
+           @if(todo.reason){<small class="reason">{{todo.reason}}</small>}
+         </div>
+       }
+       @if(vm.todo.hasMore){<small>{{vm.en?'Only loaded items are displayed':'仅展示已加载的进度条目'}}</small>}
+     </div>
+   }
+ </div>
+ <lit-modal [open]="store.statisticsOpen()" (openChange)="store.statisticsOpen.set($event)" [title]="vm.en?'API statistics':'API 统计'" [showApply]="false" [showCancel]="false" [showFooter]="false" size="regular">
+   @if(vm.stats.rows.length){
+     <div class="stat-rows">@for(row of vm.stats.rows;track $index){<span>{{row}}</span>}</div>
+   }@else{<div class="notice">{{vm.en?'No reported counters':'暂无已报告的统计数据'}}</div>}
+   @for(turn of vm.stats.turns;track turn.id){
+     <div class="stat-turn"><small>{{turn.started}} {{turn.ended}}</small><span>{{turn.statistics}}</span></div>
+   }
+   @if(vm.stats.more){<small>{{vm.en?'Only loaded turns are displayed':'仅展示已加载的轮次'}}</small>}
+ </lit-modal>
+}

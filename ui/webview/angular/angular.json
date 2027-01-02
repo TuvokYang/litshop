@@ -68,6 +68,24 @@
               "optimization": false,
               "sourceMap": true,
               "extractLicenses": false
+            },
+            "research-owner": {
+              "browser": "src/entries/research.ts",
+              "index": "src/entries/owner.html",
+              "outputPath": "dist-owners/research-owner",
+              "tsConfig": "tsconfig.owners.json"
+            },
+            "settings-owner": {
+              "browser": "src/entries/agent-settings.ts",
+              "index": "src/entries/owner.html",
+              "outputPath": "dist-owners/settings-owner",
+              "tsConfig": "tsconfig.owners.json"
+            },
+            "independent-owner": {
+              "browser": "src/entries/independent.ts",
+              "index": "src/entries/owner.html",
+              "outputPath": "dist-owners/independent-owner",
+              "tsConfig": "tsconfig.owners.json"
             }
           },
           "defaultConfiguration": "production"

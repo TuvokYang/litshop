@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type {ApplicationClient} from './rpc';
 import type {ItemSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
-import {productionWebviewHtml} from './webview_security';
+import {productionWebviewHtml,angularLibraryWebviewHtml} from './webview_security';
 import {LibraryInspectorModel,LibraryInspectorBridge,type FieldReview} from './library_inspector_model';
 import type {Locale} from '../../../ui/webview/src/library-contracts';
 export class SharedLibraryInspectorProvider implements vscode.WebviewViewProvider,vscode.Disposable{
@@ -29,11 +29,33 @@ export class SharedLibraryInspectorProvider implements vscode.WebviewViewProvide
     ];
     this.active={view,bridge,subscriptions};
     try{
-      const bytes=await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root,'library.html'));
+      // The optional Angular package is selected at explicit build time.
+      // A broken opted-in package fails closed, rather than silently mixing renderers.
+      let angular=false;
+      const manifestUri=vscode.Uri.joinPath(root,'angular-library','owner.json');
+      try {
+        const marker=await vscode.workspace.fs.readFile(manifestUri);
+        const text=new TextDecoder('utf-8',{fatal:true}).decode(marker);
+        if(text!=='{"version":1,"owner":"library"}')throw Error('Unexpected Angular library package');
+        angular=true;
+      }catch(error){
+        if(!(error instanceof vscode.FileSystemError&&error.code==='FileNotFound'))throw error;
+      }
       if(this.disposed||token.isCancellationRequested||ticket!==this.generation||this.active?.view!==view)return;
-      view.webview.html=productionWebviewHtml(new TextDecoder('utf-8',{fatal:true}).decode(bytes),{
-        variant:'library',cspSource:view.webview.cspSource,scriptUri:uri('library-index.js'),styles:{'gallery.css':uri('gallery.css'),'library.css':uri('library.css')},
-      });
+      if(angular){
+        for(const asset of ['main.js','styles.css']){
+          const stat=await vscode.workspace.fs.stat(vscode.Uri.joinPath(root,'angular-library',asset));
+          if(stat.type!==vscode.FileType.File||stat.size<=0||stat.size>1024*1024)throw Error('Missing Angular owner asset');
+        }
+        if(this.disposed||token.isCancellationRequested||ticket!==this.generation||this.active?.view!==view)return;
+        view.webview.html=angularLibraryWebviewHtml({cspSource:view.webview.cspSource,scriptUri:uri('angular-library/main.js'),styleUri:uri('angular-library/styles.css'),locale:this.locale});
+      }else{
+        const bytes=await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root,'library.html'));
+        if(this.disposed||token.isCancellationRequested||ticket!==this.generation||this.active?.view!==view)return;
+        view.webview.html=productionWebviewHtml(new TextDecoder('utf-8',{fatal:true}).decode(bytes),{
+          variant:'library',cspSource:view.webview.cspSource,scriptUri:uri('library-index.js'),styles:{'gallery.css':uri('gallery.css'),'library.css':uri('library.css')},
+        });
+      }
       this.describe();if(this.model.snapshot&&!bridge.publish(this.model.snapshot))throw Error('Invalid inspector snapshot');
     }catch{
       if(this.active?.view===view&&!this.disposed){

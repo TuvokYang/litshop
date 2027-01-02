@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "types": [], "outDir": "./dist/out-tsc/owners" },
+  "files": ["src/entries/research.ts", "src/entries/agent-settings.ts", "src/entries/independent.ts"],
+  "include": ["src/**/*.d.ts"],
+  "exclude": ["src/**/*.spec.ts"]
+}

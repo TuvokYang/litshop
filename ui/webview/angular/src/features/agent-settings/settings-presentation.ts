@@ -173,3 +173,7 @@ export function projectProfile(s:SettingsSnapshot,p:AgentProfileRow,selected:Pro
 }
 export type ProfileView=ReturnType<typeof projectProfile>;
 export {fullRoleName,operationNames,modeNames,action,btn};
+
+export function settingsScopeKey(s:SettingsSnapshot):string {
+ const v=s.scope;return v?JSON.stringify([v.projectId,v.generation,v.workspaceId??null,v.taskId??null,v.taskRevision??null]):'null';
+}

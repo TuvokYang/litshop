@@ -5,7 +5,7 @@ import {
   type PermissionMode, type QueueWhen, type ResearchSnapshot, type WorkspaceFileRef,
 } from '../../../../src/contracts.js';
 
-export interface ResearchComposerHost { send(intent: CommandEnvelope): void }
+export interface ResearchComposerHost { send(intent: CommandEnvelope): void|boolean }
 export const RESEARCH_COMPOSER_HOST = new InjectionToken<ResearchComposerHost>('Litshop Research composer owner');
 export type ComposerPanel = 'policy'|'agent'|'model'|'thinking'|'context'|'queue'|'usage'|'capabilities';
 type ChoiceField = 'agent'|'model'|'thinking';
@@ -155,7 +155,7 @@ export class ResearchComposerStore {
     const envelope:CommandEnvelope={version:1,type:'research.intent',projectId:s.projectId,taskId:s.taskId,expectedRevision:s.revision,requestId:'composer-'+this.tokenPrefix+'-'+(++this.sequence),command};
     if(command.kind==='submit')this.writeDraft(key,{...draft,pending:{requestId:envelope.requestId,text:command.text,envelope},feedback:undefined});
     this.closePanel();
-    try{host.send(envelope);return true;}catch{
+    try{if(host.send(envelope)===false){if(command.kind==='submit')this.rejectUnsent(envelope);return false;}return true;}catch{
       // Unknown transport result must not silently retry or clear the draft.
       if(command.kind==='submit'){const d=this.drafts().get(key);if(d?.pending?.requestId===envelope.requestId)this.writeDraft(key,{...d,feedback:labels(s.locale==='en-US').unknown});}
       return false;
