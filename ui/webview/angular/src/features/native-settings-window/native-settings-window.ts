@@ -18,7 +18,10 @@ export class NativeSettingsWindow implements OnInit{
  }
  protected nativeIntent(event:{intent:SettingsIntent;activation:Event},epoch:number):void{
   if(epoch!==this.owner.epoch()){this.reviewEpoch.update(n=>n+1);return}
-  if(event.intent.command.kind==='edit_profile'){
+  // The role checkbox edits the same saved-profile draft as the Edit
+  // action. Never send a list-level role change to the legacy native Save
+  // form; the shared Angular modal owns explicit Apply/Cancel.
+  if(event.intent.command.kind==='edit_profile'||event.intent.command.kind==='set_role'){
     if(!this.defaults.open(this.owner.snapshot(),event.intent,epoch))this.reviewEpoch.update(n=>n+1);
   }else if(!this.owner.request(event.intent,event.activation,epoch)&&this.owner.phase()==='ready')this.reviewEpoch.update(n=>n+1);
  }

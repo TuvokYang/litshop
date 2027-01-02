@@ -325,4 +325,45 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
   expect(f.owner.snapshot()).toBeNull();f.emit(defaultsResult('applied'));expect(f.owner.phase()).toBe('handoff');f.owner.dispose();
  });
 
+ it('list role changes open one real Angular Apply/Cancel modal, never an old native Save form',async()=>{
+  supplyDialogPlatform();const f=fixture();f.emit(ready());unitActualActivation(f.owner);
+  TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});
+  const instance=TestBed.createComponent(NativeSettingsWindow);
+  const settle=async()=>{instance.detectChanges();await instance.whenStable();instance.detectChanges()};await settle();
+  const otherProfile={...initial.profiles![0]!,id:'other-profile',name:'Other profile',revision:8,roles:['writer' as const],contextBudget:8192};
+  const state:SettingsSnapshot={...initial,profiles:[{...initial.profiles![0]!,contextBudget:4096},otherProfile]};
+  f.emit(snapshot(state));await settle();
+  const root=instance.nativeElement as HTMLElement;
+  const component=instance.componentInstance as unknown as {nativeIntent(e:{intent:SettingsIntent;activation:Event},epoch:number):void};
+  const toggle=(requestId:string,revision=3)=>intent(state,requestId,{kind:'set_role',profileId:'saved-profile',profileRevision:revision,role:'writer',enabled:true});
+  const invoke=(requestId:string,revision=3,epoch=f.owner.epoch())=>component.nativeIntent({intent:toggle(requestId,revision),activation:click()},epoch);
+  // The exact owner boundary rejects stale profile and old physical epoch.
+  invoke(id(2),4);await settle();expect(root.querySelector('dialog')).toBeNull();
+  invoke(id(3),3,f.owner.epoch()+1);await settle();expect(root.querySelector('dialog')).toBeNull();expect(f.sent).toHaveLength(1);
+  invoke(id(4));await settle();
+  const dialog=()=>root.querySelector<HTMLDialogElement>('dialog')!;
+  const writer=()=>Array.from(dialog().querySelectorAll<HTMLLabelElement>('.defaults-role-grid label')).find(l=>l.textContent?.trim()==='Writer')!.querySelector<HTMLInputElement>('input')!;
+  const button=(label:string)=>Array.from(dialog().querySelectorAll<HTMLButtonElement>('.defaults-actions button')).find(b=>b.textContent?.trim()===label)!;
+  expect(dialog().open).toBe(true);expect(writer().checked).toBe(true);expect(button('Apply').disabled).toBe(false);
+  // While this true modal is open, another selected profile cannot take over
+  // its draft even if the admitted component boundary receives an event.
+  component.nativeIntent({intent:intent(state,id(7),{kind:'set_role',profileId:'other-profile',profileRevision:8,role:'reviewer',enabled:true}),activation:click()},f.owner.epoch());await settle();
+  expect(dialog().textContent).toContain('Experiment profile');expect(dialog().textContent).not.toContain('Other profile');expect(writer().checked).toBe(true);
+  expect(f.owner.snapshot()?.profiles?.[0]?.roles).toEqual(['researcher']);expect(f.owner.phase()).toBe('ready');expect(f.sent).toHaveLength(1);
+  button('Cancel').click();await settle();expect(root.querySelector('dialog')).toBeNull();expect(f.sent).toHaveLength(1);
+  invoke(id(5));await settle();
+  // Reverting the requested toggle is a no-op; it must not save.
+  writer().click();await settle();expect(writer().checked).toBe(false);expect(button('Apply').disabled).toBe(true);
+  writer().click();await settle();expect(button('Apply').disabled).toBe(false);button('Apply').click();await settle();
+  expect(root.querySelector('dialog')).toBeNull();expect(f.owner.phase()).toBe('applying');expect(f.sent).toHaveLength(2);
+  expect(f.sent.at(-1)).toMatchObject({intent:{viewId:state.viewId,expectedRevision:state.revision,requestId:id(5),
+    command:{kind:'apply_profile_defaults',profileId:'saved-profile',profileRevision:3,contextBudget:'4096',roles:{researcher:true,writer:true}}}});
+  expect(state.profiles![0]!.roles).toEqual(['researcher']);
+  // Only the exact accepted receipt and new authoritative snapshot update.
+  f.emit(defaultsResult('applied',id(5)));await settle();
+  const actual:SettingsSnapshot={...state,viewId:id(6),revision:2,profiles:[{...state.profiles![0]!,revision:4,roles:['researcher','writer']},otherProfile]};
+  f.emit(snapshot(actual));await settle();expect(f.owner.snapshot()).toEqual(actual);expect(f.sent).toHaveLength(2);
+  instance.destroy();
+ });
+
 });

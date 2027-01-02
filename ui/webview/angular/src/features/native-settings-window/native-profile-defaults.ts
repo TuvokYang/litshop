@@ -145,12 +145,17 @@ export class NativeProfileDefaultsStore{
  open(snapshot:SettingsSnapshot|null,request:SettingsIntent,epoch:number):boolean{
   if(this.selected()||!snapshot||snapshot.scope!==undefined||!snapshot.capabilities.editProfile)return false;
   const edit=matchSettingsIntent(snapshot,request,true);
-  if(!edit||edit.kind!=='edit_profile')return false;
+  if(!edit||(edit.kind!=='edit_profile'&&edit.kind!=='set_role'))return false;
   const profile=snapshot.profiles?.find(p=>p.id===edit.profileId&&p.revision===edit.profileRevision);if(!profile||savedBudget(profile)===undefined)return false;
   this.selected.set({snapshot,epoch,profile,requestId:request.requestId});
   this.budget.set(profile.contextBudget===undefined?'':String(profile.contextBudget));
   this.name.set(profile.name);this.enabled.set(profile.enabled);this.timeout.set(savedTimeout(profile)===undefined?'':String(savedTimeout(profile)));
-  this.selections.set({});this.roleState.set(roleValues(profile));return true;
+  this.selections.set({});
+  // Seed only a validated requested role toggle in the local draft. The
+  // saved profile remains unchanged until the existing exact Apply CAS.
+  const roles=roleValues(profile);
+  if(edit.kind==='set_role')roles[edit.role]=edit.enabled;
+  this.roleState.set(roles);return true;
  }
  close():boolean{const existed=this.selected()!==null;this.selected.set(null);this.roleState.set(null);this.selections.set({});this.budget.set('');this.name.set('');this.enabled.set(false);this.timeout.set('');return existed}
  current(snapshot:SettingsSnapshot|null,epoch:number):boolean{
