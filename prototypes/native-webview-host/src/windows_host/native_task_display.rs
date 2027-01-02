@@ -1,6 +1,6 @@
 //! Closed JSON projection for display-only telemetry supplied by the trusted
 //! STA task owner. This module has no WebView/permission or mutation access.
-use crate::protocol::{TaskDisplay,TaskDisplayContext,TaskDisplayCapabilities,TaskCapabilityDirectory,TaskCapabilityRow};
+use crate::protocol::{TaskDisplay,TaskDisplayContext,TaskDisplayCapabilities,TaskCapabilityDirectory,TaskCapabilityRow,TaskConfiguration,TaskConfigGroup,TaskConfigChoice};
 use serde_json::{Map,Value};
 fn only(object:&Map<String,Value>,allowed:&[&str])->bool{object.keys().all(|key|allowed.contains(&key.as_str()))}
 fn optional<T>(object:&Map<String,Value>,key:&str,decode:impl FnOnce(&Value)->Option<T>)->Option<Option<T>>{
@@ -40,6 +40,23 @@ pub(super) fn decode_directory(value:&Value)->Option<TaskCapabilityDirectory>{
  }
  Some(TaskCapabilityDirectory{revision:p.get("revision")?.as_u64()?,observation:p.get("observation")?.as_u64()?,rows})
 }
+pub(super) fn decode_configuration(value:&Value)->Option<TaskConfiguration>{
+ let p=value.as_object()?;
+ if p.len()!=2||!only(p,&["revision","groups"]){return None}
+ let raw=p.get("groups")?.as_array()?;if raw.is_empty()||raw.len()>2{return None}
+ let mut groups=Vec::with_capacity(raw.len());
+ for v in raw{
+  let r=v.as_object()?;if r.len()!=3||!only(r,&["kind","currentLabel","choices"]){return None}
+  let choices_raw=r.get("choices")?.as_array()?;if choices_raw.len()<2||choices_raw.len()>64{return None}
+  let mut choices=Vec::with_capacity(choices_raw.len());
+  for choice in choices_raw{
+   let c=choice.as_object()?;if c.len()!=3||!only(c,&["slot","label","selected"]){return None}
+   choices.push(TaskConfigChoice{slot:c.get("slot")?.as_u64()?,label:text(c.get("label")?)?,selected:c.get("selected")?.as_bool()?});
+  }
+  groups.push(TaskConfigGroup{kind:text(r.get("kind")?)?,current_label:text(r.get("currentLabel")?)?,choices});
+ }
+ Some(TaskConfiguration{revision:p.get("revision")?.as_u64()?,groups})
+}
 #[cfg(test)]mod tests{
  use super::*;use crate::protocol::{TaskProjection,NativeTaskSelection};
  use serde_json::json;
@@ -53,6 +70,14 @@ pub(super) fn decode_directory(value:&Value)->Option<TaskCapabilityDirectory>{
   let mut bad=directory.clone();bad["rows"][0]["loaded"]=Value::Null;assert!(decode_directory(&bad).is_none());
   let mut bad=directory.clone();bad["canSend"]=json!(true);assert!(decode_directory(&bad).is_none());
   let mut bad=directory;bad["rows"][0]["description"]=json!("/home/private");assert!(projection().with_capability_directory(decode_directory(&bad).unwrap()).is_none());
+ }
+ #[test]fn exact_configuration_json_never_exposes_raw_option_or_profile(){
+  let value=json!({"revision":7,"groups":[{"kind":"model","currentLabel":"GPT 6.3","choices":[{"slot":1,"label":"GPT 6.3","selected":true},{"slot":2,"label":"Claude Sonnet","selected":false}]}]});
+  assert!(projection().with_configuration(decode_configuration(&value).unwrap()).is_some());
+  for key in ["profileId","optionId","value","provider","permission"]{let mut bad=value.clone();bad["groups"][0]["choices"][1][key]=json!("private");assert!(decode_configuration(&bad).is_none())}
+  let mut bad=value.clone();bad["groups"][0]["choices"][1]["slot"]=json!("2");assert!(decode_configuration(&bad).is_none());
+  let mut bad=value.clone();bad["canSend"]=json!(true);assert!(decode_configuration(&bad).is_none());
+  let mut bad=value;bad["groups"][0]["choices"][1]["selected"]=json!(true);assert!(projection().with_configuration(decode_configuration(&bad).unwrap()).is_none());
  }
  #[test]fn exact_json_shape_omits_unknown_and_preserves_zero(){
   let wire=json!({"revision":7,"runtimeRevision":"42","model":"GPT 6.3","rounds":0,

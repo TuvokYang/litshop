@@ -156,3 +156,31 @@ documents, but no actual private physical/VS Code producer publishes those
 documents to it yet. Keep the functioning native static artifact dock until
 the actual owner replacement. Do not present a mock interactive result as
 evidence of that integration.
+
+### Scheduled task artifact and diff ownership
+
+An independent conversation's native ArtifactDock retains its own actual
+committed tool receipts and live reviewed workspace lease. It is not the
+active scheduled-task owner: the scheduler may hold a different task/run
+and lease. Do not bind a selected research task to a convenient active
+conversation or infer file history from adjacent open tabs.
+
+The actual scheduled-task integration needs a bounded list of committed
+workspace replacement receipts at the exact active attempt's native/XML
+result boundary (deduplicate receipt identity and retire on run/lease
+change). The foreground owner may then prepare a read-only artifact offer
+from its currently selected task and exact existing read lease. A physical
+artifact lane should accept opaque handle, owner/revision, one-time request
+and explicit action only. A background read revalidates the original
+committed source and verified predecessor bytes/digests, not a supplied
+path. The renderer may receive a bounded UTF-8 before/after pair only
+when the same owner still holds that offer; binary/oversized/unavailable
+predecessors stay unavailable. Close, expiry, actor or lease retirement
+and selection changes invalidate both pending and published data.
+
+The current native ArtifactDock retains its real independent-conversation
+Diff control. The Angular source/static preview toggle is separate.
+A future Angular diff component can calculate a bounded exact line
+difference (including LF/CRLF/EOF) from the verified pair in a service;
+without an actual physical artifact offer and receipt, its button must
+remain unavailable. Do not add a generic file read or a simulated diff.

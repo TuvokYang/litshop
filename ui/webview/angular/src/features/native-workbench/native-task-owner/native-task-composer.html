@@ -23,8 +23,22 @@
     </div>
     <div class="composer-toolbar">
      <div class="toolbar-left">
-      <div class="meta-control native-model" [title]="vm.modelDetails" [class.unreported]="vm.model==='—'"><span class="wide">{{vm.labels.model}} {{vm.model}}</span><img litIcon class="narrow" src="icons/document.svg"></div>
-      <div class="meta-control native-thinking" [title]="vm.thinkingDetails" [class.unreported]="vm.thinking==='—'"><span class="wide">{{vm.labels.thinking}} {{vm.thinking}}</span><img litIcon class="narrow" src="icons/research.svg"></div>
+      @if(vm.modelChoice;as group){
+       <div class="dropdown native-config-dropdown" data-native-config="model">
+        <button type="button" class="meta-control native-model native-config-trigger" data-config-trigger="model" aria-haspopup="menu" [attr.aria-expanded]="vm.configOpen==='model'" [title]="vm.modelDetails" (click)="service.toggleConfiguration(vm.scope,'model')"><span class="wide">{{vm.labels.model}} {{group.currentLabel}}</span><img litIcon class="narrow" src="icons/document.svg"><img litIcon class="chevron" [class.expanded]="vm.configOpen==='model'" src="icons/chevron-down.svg"></button>
+        @if(vm.configOpen==='model'){<div class="popup native-config-popup" role="menu" [attr.aria-label]="vm.labels.model">
+         @for(choice of group.choices;track choice.slot){<button type="button" role="menuitemradio" class="menu-item native-config-choice" [attr.aria-checked]="choice.selected" [disabled]="choice.selected" (click)="service.selectConfiguration(vm.scope,'model',choice.slot)"><span>{{choice.label}}</span>@if(choice.selected){<img litIcon src="icons/check.svg">}</button>}
+        </div>}
+       </div>
+      }@else{<div class="meta-control native-model" [title]="vm.modelDetails" [class.unreported]="vm.model==='—'"><span class="wide">{{vm.labels.model}} {{vm.model}}</span><img litIcon class="narrow" src="icons/document.svg"></div>}
+      @if(vm.thinkingChoice;as group){
+       <div class="dropdown native-config-dropdown" data-native-config="thinking">
+        <button type="button" class="meta-control native-thinking native-config-trigger" data-config-trigger="thinking" aria-haspopup="menu" [attr.aria-expanded]="vm.configOpen==='thinking'" [title]="vm.thinkingDetails" (click)="service.toggleConfiguration(vm.scope,'thinking')"><span class="wide">{{vm.labels.thinking}} {{group.currentLabel}}</span><img litIcon class="narrow" src="icons/research.svg"><img litIcon class="chevron" [class.expanded]="vm.configOpen==='thinking'" src="icons/chevron-down.svg"></button>
+        @if(vm.configOpen==='thinking'){<div class="popup native-config-popup" role="menu" [attr.aria-label]="vm.labels.thinking">
+         @for(choice of group.choices;track choice.slot){<button type="button" role="menuitemradio" class="menu-item native-config-choice" [attr.aria-checked]="choice.selected" [disabled]="choice.selected" (click)="service.selectConfiguration(vm.scope,'thinking',choice.slot)"><span>{{choice.label}}</span>@if(choice.selected){<img litIcon src="icons/check.svg">}</button>}
+        </div>}
+       </div>
+      }@else{<div class="meta-control native-thinking" [title]="vm.thinkingDetails" [class.unreported]="vm.thinking==='—'"><span class="wide">{{vm.labels.thinking}} {{vm.thinking}}</span><img litIcon class="narrow" src="icons/research.svg"></div>}
      </div>
      <span class="toolbar-stats" [title]="vm.usage.detail">{{vm.usage.summary}}</span>
      <div class="toolbar-right">

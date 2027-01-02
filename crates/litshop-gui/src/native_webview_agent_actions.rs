@@ -4,7 +4,7 @@
 //! user interaction before invoking this private gate. Read-only WebViews,
 //! read workers and model-controlled text never receive this gate.
 use super::*;
-use litshop_plugins::acp_sessions::SessionBinding;
+use litshop_plugins::acp_sessions::{SessionBinding,SessionStatus};
 use litshop_research::{agent_chat_catalog::{ChatCatalog,ChatPresence},native_research_owner::NativeMainTelemetry,lazy_capabilities::{ComposerCapability,ComposerCapabilityKind,composer_subagents}};
 use serde::{Deserialize,Serialize};
 use std::{marker::PhantomData,rc::Rc,cell::Cell,sync::{Weak as ArcWeak,Arc,atomic::Ordering}};
@@ -29,12 +29,12 @@ pub(crate) enum NativeWebviewOwnerSelection{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub(crate) enum NativeWebviewOwnerOperation{Connect,Send,Stop,Close,ReviewTask,CancelTask}
+pub(crate) enum NativeWebviewOwnerOperation{Connect,Send,Stop,Close,ChooseModel,ChooseThinking,ReviewTask,CancelTask}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeWebviewOwnerIntent{
     version:u8,#[serde(rename="type")]kind:String,revision:u64,
-    operation:NativeWebviewOwnerOperation,text:Option<String>,
+    operation:NativeWebviewOwnerOperation,text:Option<String>,choice:Option<u64>,
 }
 impl NativeWebviewOwnerIntent{
     /// The ingress owner supplies the origin and native cookie independently.
@@ -44,7 +44,8 @@ impl NativeWebviewOwnerIntent{
         let value:Self=serde_json::from_slice(bytes)?;
         let raw:serde_json::Value=serde_json::from_slice(bytes)?;
         let has_text=raw.as_object().is_some_and(|v|v.contains_key("text"));
-        anyhow::ensure!(value.valid()&&has_text==(value.operation==NativeWebviewOwnerOperation::Send),"Invalid owner action");Ok(value)
+        let has_choice=raw.as_object().is_some_and(|v|v.contains_key("choice"));
+        anyhow::ensure!(value.valid()&&has_text==(value.operation==NativeWebviewOwnerOperation::Send)&&has_choice==value.live_configuration_control(),"Invalid owner action");Ok(value)
     }
     /// Strict live conversation controls (excluding the separately closed
     /// native Connect review entry). Launch approval and scheduled-task
@@ -54,11 +55,13 @@ impl NativeWebviewOwnerIntent{
     }
     /// Closed physical review entry, still native launch-review only. No
     /// approval, task launch/cancel, provider or profile fields are accepted.
-    pub(crate) fn live_or_connect_review(&self)->bool{self.live_prompt_control()||self.operation==NativeWebviewOwnerOperation::Connect}
+    pub(crate) fn live_or_connect_review(&self)->bool{self.live_prompt_control()||self.operation==NativeWebviewOwnerOperation::Connect||self.live_configuration_control()}
+    fn live_configuration_control(&self)->bool{matches!(self.operation,NativeWebviewOwnerOperation::ChooseModel|NativeWebviewOwnerOperation::ChooseThinking)}
     fn valid(&self)->bool{
         self.version==1&&self.kind=="nativeOwner.intent"&&self.revision>0&&self.revision<=MAX_REVISION&&match self.operation{
-            NativeWebviewOwnerOperation::Send=>self.text.as_ref().is_some_and(|v|valid_text(v)),
-            _=>self.text.is_none(),
+            NativeWebviewOwnerOperation::Send=>self.choice.is_none()&&self.text.as_ref().is_some_and(|v|valid_text(v)),
+            NativeWebviewOwnerOperation::ChooseModel|NativeWebviewOwnerOperation::ChooseThinking=>self.text.is_none()&&self.choice.is_some_and(|n|n>0&&n<=MAX_CONFIG_CHOICES as u64),
+            _=>self.text.is_none()&&self.choice.is_none(),
         }
     }
 }
@@ -80,6 +83,7 @@ impl Rights{
         NativeWebviewOwnerOperation::Connect=>self.can_connect,NativeWebviewOwnerOperation::Send=>self.can_send,
         NativeWebviewOwnerOperation::Stop=>self.can_stop,NativeWebviewOwnerOperation::Close=>self.can_close,
         NativeWebviewOwnerOperation::ReviewTask=>self.can_review_task,NativeWebviewOwnerOperation::CancelTask=>self.can_cancel_task,
+        NativeWebviewOwnerOperation::ChooseModel|NativeWebviewOwnerOperation::ChooseThinking=>false,
     }}
 }
 /// Optional, display-only telemetry. Runtime revision belongs to the exact
@@ -185,6 +189,61 @@ fn checked_capability_rows(rows:Vec<ComposerCapability>,guard:&litshop_plugins::
     }
     Some(checked)
 }
+/// Independent live model/thinking choices. Only human labels and positive
+/// pane-local slots cross the WebView. Raw provider option/value stay in the
+/// exact held observation so a stale slot cannot be rebound to another value.
+const MAX_CONFIG_CHOICES:usize=64;
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+struct NativeConfigChoice{slot:u64,label:String,selected:bool}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+struct NativeConfigGroup{kind:&'static str,current_label:String,choices:Vec<NativeConfigChoice>}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub(crate) struct NativeOwnerConfiguration{revision:u64,groups:Vec<NativeConfigGroup>}
+#[derive(Clone,PartialEq,Eq)]
+struct HeldConfigGroup{public:NativeConfigGroup,option:String,values:Vec<ConfigValue>}
+fn config_kind(op:NativeWebviewOwnerOperation)->Option<&'static str>{match op{
+    NativeWebviewOwnerOperation::ChooseModel=>Some("model"),NativeWebviewOwnerOperation::ChooseThinking=>Some("thinking"),_=>None,
+}}
+fn config_label(value:&str,raw:&str,kind:&str,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Option<String>{
+    let lower=value.to_ascii_lowercase();
+    if ["sk-","sk_","aiza","ghp_","gho_","github_pat_"].iter().any(|p|lower.contains(p)){return None}
+    if value==raw&&!match kind{
+        "model"=>litshop_plugins::agent_settings_projection::public_model_label(raw),
+        "thinking"=>litshop_plugins::agent_settings_projection::public_thinking_label(raw),_=>false,
+    }{return None}
+    guard.check_bytes(value.as_bytes()).ok()?;
+    display_label(value)
+}
+fn exact_config_choices(status:&SessionStatus,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Vec<HeldConfigGroup>{
+    if status.phase!=SessionPhase::Ready||status.active_turn.is_some()||status.config_pending||status.quota_pending||status.config_revision==0||status.config_revision==u64::MAX{return vec![]}
+    let Some(negotiated)=status.negotiated.as_ref()else{return vec![]};
+    [("model",0),("thinking",1)].into_iter().filter_map(|(kind,primary)|{
+        // Same actual GPUI composer classifier; do not guess a winner if
+        // provider reports conflicting choices/aliases for this primary.
+        let mut options=negotiated.options.iter().filter(|o|session_controls::composer_primary(o)==Some(primary));
+        let option=options.next()?;
+        if options.next().is_some()||option.values.len()<2||option.values.len()>MAX_CONFIG_CHOICES||!matches!(option.current,ConfigValue::Select(_)){return None}
+        let mut choices=Vec::with_capacity(option.values.len());let mut values=Vec::with_capacity(option.values.len());
+        let mut labels=BTreeSet::new();let mut current=None;
+        for (i,(value,name)) in option.values.iter().enumerate(){
+            let ConfigValue::Select(raw)=value else{return None};
+            let label=config_label(name,raw,kind,guard)?;
+            if !labels.insert(label.clone())||values.contains(value){return None}
+            let selected=value==&option.current;
+            if selected{if current.replace(label.clone()).is_some(){return None}}
+            choices.push(NativeConfigChoice{slot:(i+1) as u64,label,selected});values.push(value.clone());
+        }
+        Some(HeldConfigGroup{public:NativeConfigGroup{kind,current_label:current?,choices},option:option.id.clone(),values})
+    }).collect()
+}
+fn selected_configuration(groups:&[HeldConfigGroup],op:NativeWebviewOwnerOperation,slot:Option<u64>)->Option<(&str,ConfigValue)>{
+    let kind=config_kind(op)?;let slot=slot?;
+    let group=groups.iter().find(|g|g.public.kind==kind)?;
+    let i=group.public.choices.iter().position(|c|c.slot==slot&&!c.selected)?;
+    Some((&group.option,group.values.get(i)?.clone()))
+}
 #[derive(Clone,Debug,PartialEq,Serialize)]
 #[serde(rename_all="camelCase")]
 pub(crate) struct NativeWebviewOwnerProjection{
@@ -193,6 +252,7 @@ pub(crate) struct NativeWebviewOwnerProjection{
     // Snapshot publishes this as a separate optional sibling of projection.
     #[serde(skip)] pub(crate) display:Option<NativeTaskDisplay>,
     #[serde(skip)] pub(crate) capability_directory:Option<NativeCapabilityDirectory>,
+    #[serde(skip)] pub(crate) configuration:Option<NativeOwnerConfiguration>,
 }
 impl NativeWebviewOwnerProjection{
     pub(crate) fn live_prompt_only(mut self)->Self{
@@ -262,13 +322,13 @@ enum Actor{
 #[derive(Clone)]
 struct Observed{
     selected:NativeWebviewOwnerSelection,library:PathBuf,kind:NativeWebviewOwnerKind,
-    actor:Actor,rights:Rights,telemetry:Option<NativeMainTelemetry>,
+    actor:Actor,rights:Rights,telemetry:Option<NativeMainTelemetry>,configuration:Vec<HeldConfigGroup>,
 }
 // Deliberately exclude telemetry from the one-use action identity. An idle
 // usage update must never rearm a consumed Send/Stop/Close.
 impl PartialEq for Observed{
     fn eq(&self,other:&Self)->bool{
-        self.selected==other.selected&&self.library==other.library&&self.kind==other.kind&&self.actor==other.actor&&self.rights==other.rights
+        self.selected==other.selected&&self.library==other.library&&self.kind==other.kind&&self.actor==other.actor&&self.rights==other.rights&&self.configuration==other.configuration
     }
 }
 /// Pure once-only admission helper also exercised by tests. Only the native
@@ -362,12 +422,13 @@ impl NativeWebviewOwnerActions{
         let rows=observe_capabilities(agent,&observed).and_then(|rows|checked_capability_rows(rows,&agent.manager.result_guard()));
         let capability_directory=self.capability_witness.issue(revision,rows);
         if !current(){self.views.hide();return None}
-        Some(NativeWebviewOwnerProjection{revision,kind:observed.kind,rights:observed.rights,display,capability_directory})
+        let configuration=(!observed.configuration.is_empty()).then(||NativeOwnerConfiguration{revision,groups:observed.configuration.iter().map(|group|group.public.clone()).collect()});
+        Some(NativeWebviewOwnerProjection{revision,kind:observed.kind,rights:observed.rights,display,capability_directory,configuration})
     }
     pub(crate) fn dispatch(&mut self,owner:Uuid,current:&dyn Fn()->bool,review_lifetime:Rc<dyn Fn()->bool>,selected:&NativeWebviewOwnerSelection,agent:&mut AgentWindow,intent:NativeWebviewOwnerIntent,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionReceipt>{
         anyhow::ensure!(self.current_owner(owner,window)&&current()&&intent.valid(),"Native WebView action unavailable");
         let observed=observe(agent,selected,cx).context("Current native owner selection unavailable")?;
-        anyhow::ensure!(observed.rights.permits(intent.operation),"Native action unavailable for this actor");
+        anyhow::ensure!(observed.rights.permits(intent.operation)||selected_configuration(&observed.configuration,intent.operation,intent.choice).is_some(),"Native action unavailable for this actor");
         anyhow::ensure!(observed.kind!=NativeWebviewOwnerKind::Independent||intent.operation!=NativeWebviewOwnerOperation::Connect||review_lifetime(),"Native independent chooser root changed");
         // Validate the exact draft before consuming the view. Never overwrite
         // hidden native text, source, attachment or context as part of a
@@ -382,7 +443,7 @@ impl NativeWebviewOwnerActions{
         anyhow::ensure!(current(),"Native WebView owner retired before admission");
         let connect_closed=(intent.operation==NativeWebviewOwnerOperation::Connect).then(||Rc::new(Cell::new(false)));
         let connect_selected=connect_closed.as_ref().map(|_|held.selected.clone());
-        let outcome=match perform(agent,held,intent.operation,intent.text,connect_closed.clone(),review_lifetime,window,cx){
+        let outcome=match perform(agent,held,intent.operation,intent.text,intent.choice,connect_closed.clone(),review_lifetime,window,cx){
             Ok(result)=>result,
             Err(e)=>{agent.report(Err(e),cx);NativeWebviewActionOutcome::Unknown}
         };
@@ -439,7 +500,7 @@ fn exact_independent_idle(agent:&AgentWindow,selected:&NativeWebviewOwnerSelecti
 fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Option<Observed>{
     if !agent.embedded||agent.closing.load(Ordering::Acquire)||agent.config_open||agent.project_navigation_blocked()||agent.scheduler_ui.navigation_blocked(){return None}
     let s=&agent.scheduler_ui;
-    let (kind,actor,rights,telemetry)=match selected{
+    let (kind,actor,rights,telemetry,configuration)=match selected{
         NativeWebviewOwnerSelection::Coordinator{root,project_id,generation,conversation_id,main_revision}=>{
             verified_project(agent,root,project_id,*generation)?;let selection=NativeSelectionStamp::current(s,true)?;
             let (id,rev)=main_identity(&s.native_owner);
@@ -449,7 +510,7 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
             let view=s.native_owner.main.as_ref().filter(|_|control.is_some());
             let can_connect=view.is_none()&&!s.native_owner.pending_main&&s.input_action_available()&&!s.runner.as_ref()?.native_coordinator_live();
             let rights=Rights{can_connect,can_send:view.is_some_and(NativeMainView::can_send),can_stop:view.is_some_and(NativeMainView::can_cancel),can_close:view.is_some_and(NativeMainView::can_close),..Default::default()};
-            let _=input.read(cx);(NativeWebviewOwnerKind::Coordinator,Actor::Research{stamp:selection,control},rights,view.and_then(|v|v.telemetry.clone()))
+            let _=input.read(cx);(NativeWebviewOwnerKind::Coordinator,Actor::Research{stamp:selection,control},rights,view.and_then(|v|v.telemetry.clone()),vec![])
         }
         NativeWebviewOwnerSelection::Task{root,project_id,generation,task_id,task_revision}=>{
             verified_project(agent,root,project_id,*generation)?;
@@ -462,13 +523,13 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
                 // Never save a hidden divergent pending-task composer.
                 let clean=composer.input.read(cx).value().as_ref()==task.prompt;
                 let can_review_task=clean&&!task.prompt.trim().is_empty()&&task.assigned_agent.is_some()&&s.input_action_available()&&s.selected_ready()&&s.active_count()<s.runner.as_ref()?.max_active();
-                (NativeWebviewOwnerKind::PendingTask,Actor::Task(binding),Rights{can_review_task,..Default::default()},None)
+                (NativeWebviewOwnerKind::PendingTask,Actor::Task(binding),Rights{can_review_task,..Default::default()},None,vec![])
             }else if task.status==TaskStatus::Running&&task.active_run.is_some(){
                 let binding=s.input_binding()?;
                 // Existing owner task input control retains an inbox only.
                 // It does not deliver a provider prompt while this attempt
                 // runs. Advertise neither Send nor a fake resumable Pause.
-                (NativeWebviewOwnerKind::RunningTask,Actor::Task(binding),Rights{can_cancel_task:s.input_action_available(),..Default::default()},None)
+                (NativeWebviewOwnerKind::RunningTask,Actor::Task(binding),Rights{can_cancel_task:s.input_action_available(),..Default::default()},None,vec![])
             }else if !task.status.is_active()&&task.status!=TaskStatus::Pending{
                 let selection=NativeSelectionStamp::current(s,false)?;
                 let control=NativeControlStamp::current(s,false);
@@ -477,7 +538,7 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
                 let pending=s.native_owner.pending_manual.as_ref()==selection.task.as_ref()&&s.native_owner.pending_manual.is_some();
                 let can_connect=view.is_none()&&!pending&&s.input_action_available()&&!s.runner.as_ref()?.native_manual_live();
                 let rights=Rights{can_connect,can_send:view.is_some_and(ManualSessionView::can_send),can_stop:view.is_some_and(ManualSessionView::can_cancel),can_close:view.is_some_and(ManualSessionView::can_close),..Default::default()};
-                let _=input.read(cx);(NativeWebviewOwnerKind::Manual,Actor::Research{stamp:selection,control},rights,view.and_then(|v|v.telemetry.clone()))
+                let _=input.read(cx);(NativeWebviewOwnerKind::Manual,Actor::Research{stamp:selection,control},rights,view.and_then(|v|v.telemetry.clone()),vec![])
             }else{return None}
         }
         NativeWebviewOwnerSelection::Independent{catalog,chat_id,catalog_revision}=>{
@@ -485,7 +546,7 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
                 if agent.webview_requires_native_attention()||!agent.conversation_navigation_enabled(){return None}
                 let stamp=exact_independent_idle(agent,selected)?;
                 return Some(Observed{selected:selected.clone(),library:agent.library_root.clone(),kind:NativeWebviewOwnerKind::Independent,
-                    actor:Actor::IndependentDisconnected(stamp),rights:Rights{can_connect:true,..Default::default()},telemetry:None})
+                    actor:Actor::IndependentDisconnected(stamp),rights:Rights{can_connect:true,..Default::default()},telemetry:None,configuration:vec![]})
             }
             if &agent.active!=chat_id{return None}
             let c=agent.conversations.get(chat_id).filter(|c|c.independent&&c.owner_project.is_none()&&!c.test_only&&agent.writable_chat(c))?;
@@ -515,10 +576,14 @@ fn observe(agent:&AgentWindow,selected:&NativeWebviewOwnerSelection,cx:&App)->Op
                 agent.registry.profiles.iter().find(|p|p.id==status.binding.profile_id&&p.revision==status.binding.profile_revision)
                     .and_then(|p|NativeMainTelemetry::from_status(p,&status,&agent.manager.result_guard()))
             }else{None};
-            (NativeWebviewOwnerKind::Independent,Actor::Independent(stamp),Rights{can_send:send,can_stop:stop,can_close:close,..Default::default()},telemetry)
+            let configuration=if c.connected&&!c.busy&&c.turn.is_none()&&c.tools_authorized()&&c.chat_scope_current(agent.project_ui.current_binding().as_ref())
+                &&c.profile_id.as_deref()==Some(status.binding.profile_id.as_str())&&c.profile_revision==Some(status.binding.profile_revision){
+                exact_config_choices(&status,&agent.manager.result_guard())
+            }else{vec![]};
+            (NativeWebviewOwnerKind::Independent,Actor::Independent(stamp),Rights{can_send:send,can_stop:stop,can_close:close,..Default::default()},telemetry,configuration)
         }
     };
-    Some(Observed{selected:selected.clone(),library:agent.library_root.clone(),kind,actor,rights,telemetry})
+    Some(Observed{selected:selected.clone(),library:agent.library_root.clone(),kind,actor,rights,telemetry,configuration})
 }
 /// Exactly the same live frozen-directory sources as the GPUI composer.
 /// A pending, disconnected, archived, revoked or contended actor returns None,
@@ -602,7 +667,7 @@ fn input_for(agent:&AgentWindow,actor:&Actor)->Option<Entity<InputState>>{
         Actor::IndependentDisconnected(_)|Actor::Task(_)=>None,
     }
 }
-fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOperation,text:Option<String>,connect_closed:Option<Rc<Cell<bool>>>,review_lifetime:Rc<dyn Fn()->bool>,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionOutcome>{
+fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOperation,text:Option<String>,choice:Option<u64>,connect_closed:Option<Rc<Cell<bool>>>,review_lifetime:Rc<dyn Fn()->bool>,window:&mut Window,cx:&mut Context<AgentWindow>)->Result<NativeWebviewActionOutcome>{
     use NativeWebviewOwnerOperation as Op;use NativeWebviewActionOutcome as Outcome;
     match (&held.actor,operation){
         (Actor::Research{stamp,control:None},Op::Connect)=>{
@@ -656,6 +721,18 @@ fn perform(agent:&mut AgentWindow,held:Observed,operation:NativeWebviewOwnerOper
             let c=agent.conversations.get(&stamp.id).context("Independent conversation changed")?;
             let admitted=input.read(cx).value().is_empty()&&c.busy&&c.turn.is_some()&&c.messages.len()==prior+1;
             Ok(if admitted{Outcome::PromptAdmitted}else{Outcome::Unknown})
+        }
+        (Actor::Independent(stamp),Op::ChooseModel|Op::ChooseThinking)=>{
+            let (option,value)=selected_configuration(&held.configuration,operation,choice).context("Native configuration choice changed")?;
+            let status=agent.manager.try_observed_status(&stamp.id).context("Live configuration unavailable")?;
+            anyhow::ensure!(agent.active==stamp.id&&status.local_id==stamp.id&&status.session_epoch==stamp.epoch&&status.binding==stamp.binding&&status.config_revision==stamp.config_revision
+                &&exact_config_choices(&status,&agent.manager.result_guard())==held.configuration,"Live configuration changed");
+            // Existing actor validates Ready, current config revision and
+            // advertised option/value under its own lock. Success only means
+            // request queued, not model change acknowledged by provider.
+            let result=agent.manager.set_config_option(&stamp.id,stamp.config_revision,option,value);
+            let admitted=result.is_ok();agent.report_live_action(&stamp.id,result,cx);
+            Ok(if admitted{Outcome::Requested}else{Outcome::Unknown})
         }
         (Actor::Independent(_),Op::Stop)=>{agent.cancel()?;Ok(Outcome::Requested)}
         (Actor::Independent(_),Op::Close)=>{agent.disconnect()?;Ok(Outcome::Requested)}
@@ -775,12 +852,12 @@ mod tests{
             model:Some("GPT 6.3".into()),effort:Some("High".into()),context_tier:None,output_tier:None,
             context:None,capabilities:None,quota:None,cache_warning:false,average_wall_tps:None};
         let mut observed=Observed{selected,library:"private".into(),kind:NativeWebviewOwnerKind::Coordinator,
-            actor:Actor::Research{stamp,control:None},rights:Rights{can_send:true,..Default::default()},telemetry:Some(telemetry.clone())};
+            actor:Actor::Research{stamp,control:None},rights:Rights{can_send:true,..Default::default()},telemetry:Some(telemetry.clone()),configuration:vec![]};
         let mut gate=OnceView::default();let revision=gate.issue(observed.clone()).unwrap();
         let display=NativeTaskDisplay::from_telemetry(revision,&telemetry);
         let wire=serde_json::to_value(&display).unwrap();assert_eq!(wire["runtimeRevision"],"3");assert_eq!(wire["rounds"],0);
         assert!(wire.get("context").is_none()&&wire.get("profileId").is_none()&&wire.get("averageWallTps").is_none());
-        let wrapper=NativeWebviewOwnerProjection{revision,kind:NativeWebviewOwnerKind::Coordinator,rights:observed.rights,display:Some(display),capability_directory:None};
+        let wrapper=NativeWebviewOwnerProjection{revision,kind:NativeWebviewOwnerKind::Coordinator,rights:observed.rights,display:Some(display),capability_directory:None,configuration:None};
         assert_eq!(serde_json::to_value(wrapper).unwrap().as_object().unwrap().len(),8);
         assert!(gate.claim(revision,&observed).is_some());
         telemetry.runtime_revision=4;telemetry.rounds=Some(1);telemetry.model=Some("private sk-secret".into());observed.telemetry=Some(telemetry.clone());
@@ -813,7 +890,7 @@ mod tests{
         let pending=Rights{can_review_task:true,..Default::default()};let running=Rights{can_cancel_task:true,..Default::default()};
         assert!(!decode(r#"{"version":1,"type":"nativeOwner.intent","revision":7,"operation":"review_task"}"#).unwrap().live_prompt_control());
         assert!(decode(r#"{"version":1,"type":"nativeOwner.intent","revision":7,"operation":"stop"}"#).unwrap().live_prompt_control());
-        let projected=NativeWebviewOwnerProjection{revision:7,kind:NativeWebviewOwnerKind::Coordinator,display:None,capability_directory:None,
+        let projected=NativeWebviewOwnerProjection{revision:7,kind:NativeWebviewOwnerKind::Coordinator,display:None,capability_directory:None,configuration:None,
             rights:Rights{can_connect:true,can_send:true,can_stop:true,can_close:true,can_review_task:true,can_cancel_task:true}}.live_prompt_only();
         assert_eq!(projected.rights,Rights{can_send:true,can_stop:true,can_close:true,..Default::default()});
         assert!(pending.permits(NativeWebviewOwnerOperation::ReviewTask)&&!pending.permits(NativeWebviewOwnerOperation::Send));
@@ -836,6 +913,25 @@ mod tests{
         assert_eq!(wire.as_object().unwrap().len(),3);assert_eq!(wire["rows"][0].as_object().unwrap().len(),4);
     }
     #[test]
+    fn configuration_selects_only_held_public_slot_and_does_not_reuse_selected_or_expose_values(){
+        use NativeWebviewOwnerOperation::*;
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        assert!(config_label("opaque-hidden-id","opaque-hidden-id","model",&guard).is_none());
+        assert!(config_label("GPT 6.3","opaque-private-model-id","model",&guard).is_some());
+        let group=HeldConfigGroup{public:NativeConfigGroup{kind:"model",current_label:"GPT 6.3".into(),choices:vec![
+            NativeConfigChoice{slot:1,label:"GPT 6.3".into(),selected:true},NativeConfigChoice{slot:2,label:"Claude Sonnet".into(),selected:false}]},
+            option:"private-provider-option".into(),values:vec![ConfigValue::Select("private-model-a".into()),ConfigValue::Select("private-model-b".into())]};
+        let groups=vec![group.clone()];
+        assert!(selected_configuration(&groups,ChooseModel,Some(1)).is_none());assert!(selected_configuration(&groups,ChooseThinking,Some(2)).is_none());
+        assert_eq!(selected_configuration(&groups,ChooseModel,Some(2)),Some(("private-provider-option",ConfigValue::Select("private-model-b".into()))));
+        let wire=serde_json::to_string(&NativeOwnerConfiguration{revision:1,groups:vec![group.public]}).unwrap();
+        assert!(!wire.contains("private-"));assert!(wire.contains("Claude Sonnet"));
+        let parsed=NativeWebviewOwnerIntent::decode(br#"{"version":1,"type":"nativeOwner.intent","revision":1,"operation":"choose_model","choice":2}"#).unwrap();
+        assert!(parsed.live_configuration_control()&&parsed.live_or_connect_review()&&!parsed.live_prompt_control());
+        assert!(NativeWebviewOwnerIntent::decode(br#"{"version":1,"type":"nativeOwner.intent","revision":1,"operation":"choose_model","choice":2,"value":"private"}"#).is_err());
+        assert!(NativeWebviewOwnerIntent::decode(br#"{"version":1,"type":"nativeOwner.intent","revision":1,"operation":"choose_thinking","choice":null}"#).is_err());
+    }
+    #[test]
     fn connection_review_entry_and_actual_close_rearm_only_same_selection(){
         let connect=NativeWebviewOwnerIntent::decode(br#"{"version":1,"type":"nativeOwner.intent","revision":2,"operation":"connect"}"#).unwrap();
         assert!(connect.live_or_connect_review()&&!connect.live_prompt_control());
@@ -843,10 +939,10 @@ mod tests{
         let cancel=NativeWebviewOwnerIntent::decode(br#"{"version":1,"type":"nativeOwner.intent","revision":2,"operation":"cancel_task"}"#).unwrap();
         assert!(!cancel.live_or_connect_review());
         let rights=Rights{can_connect:true,can_review_task:true,can_cancel_task:true,..Default::default()};
-        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Coordinator,rights,display:None,capability_directory:None}.live_with_connect_review().rights.can_connect);
-        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Independent,rights,display:None,capability_directory:None}.live_with_connect_review().rights.can_connect);
+        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Coordinator,rights,display:None,capability_directory:None,configuration:None}.live_with_connect_review().rights.can_connect);
+        assert!(NativeWebviewOwnerProjection{revision:2,kind:NativeWebviewOwnerKind::Independent,rights,display:None,capability_directory:None,configuration:None}.live_with_connect_review().rights.can_connect);
         let invalid=Rights{can_connect:true,can_send:true,..Default::default()};
-        assert!(!NativeWebviewOwnerProjection{revision:3,kind:NativeWebviewOwnerKind::Independent,rights:invalid,display:None,capability_directory:None}.live_with_connect_review().rights.can_connect);
+        assert!(!NativeWebviewOwnerProjection{revision:3,kind:NativeWebviewOwnerKind::Independent,rights:invalid,display:None,capability_directory:None,configuration:None}.live_with_connect_review().rights.can_connect);
         let first=NativeWebviewOwnerSelection::Coordinator{root:"p".into(),project_id:"p".into(),generation:1,conversation_id:Some("one".into()),main_revision:Some(1)};
         let other=NativeWebviewOwnerSelection::Coordinator{root:"p".into(),project_id:"p".into(),generation:1,conversation_id:Some("two".into()),main_revision:Some(1)};
         let closed=Rc::new(Cell::new(false));let mut slot=Some(ConnectReviewSettlement{selected:first.clone(),closed:closed.clone()});

@@ -6,3 +6,10 @@
 .native-task-composer .meta-control.unreported{color:var(--muted,#777)}
 .native-task-composer .native-cache-warning{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;opacity:.85}
 .native-task-composer .native-cache-warning img[litIcon]{width:14px;height:14px}
+
+.native-task-composer .native-config-trigger{cursor:pointer}
+.native-task-composer .native-config-popup{min-width:165px;max-width:min(280px,85vw)}
+.native-task-composer .native-config-choice{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.native-task-composer .native-config-choice span{min-width:0;overflow-wrap:anywhere}
+.native-task-composer .native-config-choice[aria-checked=true]{background:var(--selected,#ddd);opacity:1}
+.native-task-composer .native-config-choice img[litIcon]{width:14px;height:14px}

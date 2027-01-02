@@ -124,7 +124,7 @@ pub(super) fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,labe
         button.child(div().text_xs().text_color(rgb(if enabled{palette.ink}else{palette.muted})).child(label.to_owned()))
     }
 }
-fn composer_primary(o:&AgentOptionView)->Option<u8>{
+pub(super) fn composer_primary(o:&AgentOptionView)->Option<u8>{
     o.research_control_allowed().then(||composer_primary_kind(o.category.as_deref(),&o.id)).flatten()
 }
 fn append_capacity_choices(mut menu:PopupMenu,choices:&[AgentOptionView],id:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>)->PopupMenu{

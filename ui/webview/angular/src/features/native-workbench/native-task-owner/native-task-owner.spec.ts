@@ -2,7 +2,7 @@ import {TestBed} from '@angular/core/testing';
 import {inject} from '@angular/core';
 import {COMPOSITION_BUFFER_MODE} from '@angular/forms';
 import {afterEach,describe,expect,it,vi} from 'vitest';
-import {decodeNativeTaskSnapshot,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskProjection,type NativeTaskDisplay,type NativeTaskCapabilityDirectory} from './native-task-port';
+import {decodeNativeTaskSnapshot,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,nativeTaskConfigurationChoice,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskProjection,type NativeTaskDisplay,type NativeTaskCapabilityDirectory,type NativeTaskConfiguration} from './native-task-port';
 import {NativeTaskTransport} from './native-task-transport';
 import {NativeTaskComposer} from './native-task-composer';
 import {NativeTaskOwnerService,NATIVE_TASK_OWNER,nativeTaskSelectionFromResearch,preparePrivateNativeTaskOwner,type NativeTaskRefreshReason,type TaskReadFenceHost} from './native-task-owner-service';
@@ -32,6 +32,17 @@ function directory(revision=1,observation=1):NativeTaskCapabilityDirectory{retur
  {kind:'workflow',title:'Research review',description:'Workspace research review',loaded:true}
 ]};}
 function withDirectory(base:NativeTaskSnapshot=snap(),data:NativeTaskCapabilityDirectory=directory(base.projection.revision)):NativeTaskSnapshot{return {...base,capabilityDirectory:data};}
+function configuration(revision=1,modelSelected=1,thinkingSelected=1):NativeTaskConfiguration{
+ const modelLabels=['GPT 6.3','Claude Sonnet'],thinkingLabels=['High','Low'];
+ return {revision,groups:[
+  {kind:'model',currentLabel:modelLabels[modelSelected-1]!,choices:modelLabels.map((label,i)=>({slot:i+1,label,selected:i+1===modelSelected}))},
+  {kind:'thinking',currentLabel:thinkingLabels[thinkingSelected-1]!,choices:thinkingLabels.map((label,i)=>({slot:i+1,label,selected:i+1===thinkingSelected}))}
+ ]};
+}
+function configured(revision=1,modelSelected=1,thinkingSelected=1):NativeTaskSnapshot{
+ const cfg=configuration(revision,modelSelected,thinkingSelected);
+ return {...shown(chat,revision,display(revision,String(revision),{model:cfg.groups[0]!.currentLabel,thinking:cfg.groups[1]!.currentLabel})),configuration:cfg};
+}
 const tick=async()=>{await Promise.resolve();await Promise.resolve();await Promise.resolve();};
 function harness(actualHost?:TaskReadFenceHost){
  const sent:unknown[]=[],refresh:NativeTaskRefreshReason[]=[],listeners=new Set<(e:{data:unknown})=>void>();
@@ -114,6 +125,36 @@ describe('Exact frozen capability directory wire',()=>{
   expect(nativeTaskSnapshotAdvances(witness,withDirectory(snap(task,1,{canSend:false,canStop:true}),directory(1,6)))).toBe(false);
   expect(nativeTaskSnapshotAdvances(witness,withDirectory(snap(),{...directory(1,5),rows:[]}))).toBe(false);
   expect(nativeTaskSnapshotAdvances(witness,withDirectory(snap(),{...directory(1,6),rows:[]}))).toBe(true);
+ });
+});
+describe('Independent-only exact provider choice wire',()=>{
+ it('accepts only bounded actually advertised independent group choices, not raw option IDs, selected value or research',()=>{
+  const valid=configured();
+  expect(decodeNativeTaskSnapshot(valid)).toEqual(valid);
+  expect(nativeTaskConfigurationChoice(valid,'choose_model',2)).toBe(true);
+  expect(nativeTaskConfigurationChoice(valid,'choose_thinking',2)).toBe(true);
+  expect(nativeTaskConfigurationChoice(valid,'choose_model',1)).toBe(false);
+  expect(nativeTaskConfigurationChoice(valid,'choose_model',3)).toBe(false);
+  expect(decodeNativeTaskSnapshot({...shown(task),configuration:configuration()})).toBeUndefined();
+  expect(decodeNativeTaskSnapshot({...snap(chat,1,{canConnect:true,canSend:false,canClose:false}),configuration:configuration()})).toBeUndefined();
+  expect(decodeNativeTaskSnapshot({...snap(chat,1,{canSend:false,canStop:true}),configuration:configuration()})).toBeUndefined();
+  for(const patch of [{revision:2},{profileId:'private'},{groups:[]},{groups:[...configuration().groups].reverse()}]){
+   expect(decodeNativeTaskSnapshot({...valid,configuration:{...configuration(),...patch}})).toBeUndefined();
+  }
+  for(const patch of [{slot:1},{slot:'2'},{label:'GPT 6.3'},{label:'sk-proj-private'},{selected:true},{optionId:'private'},{value:'raw'},{provider:'secret'}]){
+   const groups=configuration().groups.map(group=>({...group,choices:group.choices.map(choice=>({...choice}))}));
+   const changed=[groups[0]!.choices[0],{...groups[0]!.choices[1],...patch}];
+   expect(decodeNativeTaskSnapshot({...valid,configuration:{revision:1,groups:[{...groups[0],choices:changed},groups[1]]}})).toBeUndefined();
+  }
+ });
+ it('requires new exact action revision for configuration choices while runtime display may independently advance',()=>{
+  const first=configured(),changed=configured(1,2);
+  expect(nativeTaskSnapshotAdvances(first,changed)).toBe(false);
+  expect(nativeTaskSnapshotAdvances(first,configured(2,2))).toBe(true);
+  expect(nativeTaskSnapshotAdvances(first,{...first,display:display(1,'2')})).toBe(true);
+  const noChoice=shown(chat,1,display(1,'2'));
+  expect(nativeTaskSnapshotAdvances(first,noChoice)).toBe(false);
+  expect(nativeTaskSnapshotAdvances(noChoice,first)).toBe(false);
  });
 });
 describe('Private native task owner exact physical protocol',()=>{
@@ -282,6 +323,31 @@ describe('Private native task owner exact physical protocol',()=>{
   h.emit('snapshot',{requestId:null,snapshot:shown(task,1,display(1,'21',{model:'Fresh late'}))});
   expect(h.service.view().model).toBe('Fresh late');expect(h.sent).toHaveLength(0);
  });
+ it('trusted exact independent model and thinking choices send only displayed slot, one-use after receipt, preserve draft until real host status',async()=>{
+  const h=testOwner();h.emit('ready');await h.passive(chat,configured());
+  const scope=h.service.view().scope,local=h.service.view().local;
+  h.service.edit(local,'Do not erase this draft');
+  h.service.toggleConfiguration(scope,'model');expect(h.service.view().configOpen).toBe('model');
+  const rejected=h.trusted(()=>h.service.selectConfiguration(scope,'model',1));expect(await rejected).toBe(false);expect(h.sent).toHaveLength(0);
+  expect(await h.trusted(()=>h.service.selectConfiguration(scope,'model',3))).toBe(false);
+  // A forged same-action changed list must be ignored, not silently select a different value.
+  h.emit('snapshot',{requestId:null,snapshot:configured(1,2)});expect(h.service.view().model).toBe('GPT 6.3');
+  const pending=h.trusted(()=>h.service.selectConfiguration(scope,'model',2));
+  expect(h.sent).toEqual([{version:1,type:'workbench.task.intent',requestId:1,payload:{version:1,type:'nativeOwner.intent',revision:1,operation:'choose_model',choice:2}}]);
+  expect(h.service.view().model).toBe('GPT 6.3');expect(h.service.view().modelChoice).toBeUndefined();
+  expect(await h.trusted(()=>h.service.dispatch(scope,'choose_model',2))).toBe(false);
+  h.emit('result',{requestId:1,receipt:{revision:1,outcome:'requested'}});expect(await pending).toBe(true);await tick();
+  expect(h.service.view().draft).toBe('Do not erase this draft');expect(h.refresh).toContain('refresh');
+  h.emit('snapshot',{requestId:null,snapshot:configured(1,2)});expect(h.service.view().model).not.toBe('Claude Sonnet');
+  await h.passive(chat,configured(2,2));expect(h.service.view().model).toBe('Claude Sonnet');
+  expect(h.service.view().draft).toBe('Do not erase this draft');
+  h.service.toggleConfiguration(h.service.view().scope,'thinking');
+  const second=h.trusted(()=>h.service.selectConfiguration(h.service.view().scope,'thinking',2));
+  expect(h.sent[1]).toMatchObject({payload:{revision:2,operation:'choose_thinking',choice:2}});
+  h.emit('result',{requestId:2,receipt:{revision:2,outcome:'requested'}});expect(await second).toBe(true);await tick();
+  await h.passive(chat,configured(3,2,2));expect(h.service.view().thinking).toBe('Low');
+  expect(h.service.view().draft).toBe('Do not erase this draft');expect(h.sent).toHaveLength(2);
+ });
  it('derives task witness only from exact read projection, never scheduler project or fake live rights',()=>{
    const row:ResearchSnapshot={projectId,taskId,revision:8,locale:'en-US',taskTitle:'Actual task',status:'pending',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],
     progress:{selection:'task',projectTitle:'Research',projectGeneration:'4',taskRevision:'7',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false}};
@@ -339,6 +405,36 @@ describe('Actual private owner capability observation',()=>{
  });
 });
 describe('Actual Angular native task composer',()=>{
+ it('actual independent-only model dropdown has truthful selectable choices, preserves model tooltip and closes on user interaction',async()=>{
+  const h=testOwner();h.emit('ready');await h.passive(chat,configured());
+  TestBed.configureTestingModule({imports:[NativeTaskComposer],providers:[{provide:NATIVE_TASK_OWNER,useValue:h.service}]});
+  const fixture=TestBed.createComponent(NativeTaskComposer),root:HTMLElement=fixture.nativeElement;
+  fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  const trigger=()=>root.querySelector<HTMLButtonElement>('[data-config-trigger="model"]')!;
+  expect(trigger()?.textContent).toContain('GPT 6.3');
+  expect(trigger().getAttribute('title')).toContain('Image：Supported');
+  trigger().click();fixture.detectChanges();
+  expect(trigger().getAttribute('aria-expanded')).toBe('true');
+  const options=()=>Array.from(root.querySelectorAll<HTMLButtonElement>('[data-native-config="model"] [role="menuitemradio"]'));
+  expect(options().map(x=>x.textContent?.trim())).toEqual(['GPT 6.3','Claude Sonnet']);
+  expect(options()[0]?.disabled).toBe(true);expect(options()[0]?.getAttribute('aria-checked')).toBe('true');
+  trigger().dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));expect(root.ownerDocument.activeElement).toBe(options()[1]);
+  options()[1]!.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));fixture.detectChanges();expect(options()).toHaveLength(0);
+  expect(root.ownerDocument.activeElement).toBe(trigger());
+  trigger().click();fixture.detectChanges();
+  root.querySelector('textarea')!.dispatchEvent(new MouseEvent('pointerdown',{bubbles:true}));fixture.detectChanges();
+  expect(options()).toHaveLength(0);
+  trigger().click();fixture.detectChanges();
+  h.trusted(()=>options()[1]!.click());fixture.detectChanges();
+  expect(h.sent[0]).toMatchObject({payload:{operation:'choose_model',revision:1,choice:2}});
+  expect(root.querySelector('.native-model')?.textContent).toContain('GPT 6.3');
+  h.emit('result',{requestId:1,receipt:{revision:1,outcome:'requested'}});await tick();
+  await h.passive(chat,configured(2,2));fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  expect(trigger().textContent).toContain('Claude Sonnet');
+  await h.passive(task,shown(task,3,display(3)));fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();
+  expect(root.querySelector('[data-config-trigger="model"]')).toBeNull();expect(root.querySelector('.native-model')?.textContent).toContain('Owned model 1');
+  expect(h.sent).toHaveLength(1);
+ });
  it('renders exact live model/thinking/context/average speed and ring warning without treating modalities as permission',async()=>{
   const h=testOwner();h.emit('ready');await h.passive(task,shown());
   TestBed.configureTestingModule({imports:[NativeTaskComposer],providers:[{provide:NATIVE_TASK_OWNER,useValue:h.service}]});

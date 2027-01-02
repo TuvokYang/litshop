@@ -3,6 +3,7 @@
 //! generic permission. The actual native owner gate still proves actor/route.
 pub const MAX_TASK_TEXT:usize=128*1024;
 pub const MAX_TASK_WIRE:usize=MAX_TASK_TEXT*6+2048;
+const MAX_CONFIG_CHOICES:usize=64;
 const MAX_ID:u64=9_007_199_254_740_991;
 fn safe(n:u64)->bool{n>0&&n<=MAX_ID}
 fn decimal(s:&str)->Option<u64>{let n=s.parse::<u64>().ok()?;(n>0&&n.to_string()==s).then_some(n)}
@@ -15,7 +16,7 @@ pub enum NativeTaskSelection{
  Independent{chat_id:String,catalog_revision:String},
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum NativeTaskOperation{Connect,Send,Stop,Close}
+pub enum NativeTaskOperation{Connect,Send,Stop,Close,ChooseModel(u64),ChooseThinking(u64)}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub enum NativeTaskRequest{Select{request_id:u64,selection:NativeTaskSelection,offer_id:String},Intent{request_id:u64,revision:u64,operation:NativeTaskOperation}}
 impl NativeTaskRequest{pub fn request_id(&self)->u64{match self{Self::Select{request_id,..}|Self::Intent{request_id,..}=>*request_id}}}
@@ -109,6 +110,8 @@ pub fn parse_native_task_request(bytes:&[u8])->Option<(NativeTaskRequest,&[u8])>
     "send" if request.len()==5&&matches!(get(&request,"text"),Some(Token::String(_)))=>NativeTaskOperation::Send,
     "connect" if request.len()==4=>NativeTaskOperation::Connect,
     "stop" if request.len()==4=>NativeTaskOperation::Stop,"close" if request.len()==4=>NativeTaskOperation::Close,
+    "choose_model" if request.len()==5=>NativeTaskOperation::ChooseModel(uint(&request,"choice").filter(|n|*n<=MAX_CONFIG_CHOICES as u64)?),
+    "choose_thinking" if request.len()==5=>NativeTaskOperation::ChooseThinking(uint(&request,"choice").filter(|n|*n<=MAX_CONFIG_CHOICES as u64)?),
     _=>return None,
    };
    NativeTaskRequest::Intent{request_id,revision,operation}
@@ -190,14 +193,45 @@ impl TaskCapabilityDirectory{
   true
  }
 }
+// Exact user-selectable configuration, not a display modality or
+// model profile. Only per-observation slots and public labels are published.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct TaskConfigChoice {pub(crate) slot:u64,pub(crate) label:String,pub(crate) selected:bool}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct TaskConfigGroup {pub(crate) kind:String,pub(crate) current_label:String,pub(crate) choices:Vec<TaskConfigChoice>}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct TaskConfiguration {pub(crate) revision:u64,pub(crate) groups:Vec<TaskConfigGroup>}
+impl TaskConfiguration {
+ fn valid(&self,revision:u64)->bool{
+  if self.revision!=revision||!safe(revision)||self.groups.is_empty()||self.groups.len()>2{return false}
+  let mut prior=None;
+  for group in &self.groups{
+   let rank=match group.kind.as_str(){"model"=>0,"thinking"=>1,_=>return false};
+   if prior.is_some_and(|old|rank<=old)||!display_label(&group.current_label)||group.choices.len()<2||group.choices.len()>MAX_CONFIG_CHOICES{return false}
+   prior=Some(rank);
+   let mut labels=std::collections::BTreeSet::new();
+   let mut selected=0;
+   for (i,choice) in group.choices.iter().enumerate(){
+    if choice.slot!=(i+1) as u64||!display_label(&choice.label)||!labels.insert(choice.label.as_str()){return false}
+    if choice.selected{selected+=1;if group.current_label!=choice.label{return false}}
+   }
+   if selected!=1{return false}
+  }
+  true
+ }
+ fn permits(&self,operation:NativeTaskOperation)->bool{
+  let (kind,slot)=match operation{NativeTaskOperation::ChooseModel(slot)=>("model",slot),NativeTaskOperation::ChooseThinking(slot)=>("thinking",slot),_=>return false};
+  self.groups.iter().find(|group|group.kind==kind).is_some_and(|group|group.choices.iter().any(|c|c.slot==slot&&!c.selected))
+ }
+}
 #[derive(Clone,Debug,PartialEq)]
-pub(crate) struct TaskProjection{pub(crate) revision:u64,pub(crate) selection:NativeTaskSelection,pub(crate) kind:String,pub(crate) connect:bool,pub(crate) send:bool,pub(crate) stop:bool,pub(crate) close:bool,pub(crate) display:Option<TaskDisplay>,pub(crate) capability_directory:Option<TaskCapabilityDirectory>}
+pub(crate) struct TaskProjection{pub(crate) revision:u64,pub(crate) selection:NativeTaskSelection,pub(crate) kind:String,pub(crate) connect:bool,pub(crate) send:bool,pub(crate) stop:bool,pub(crate) close:bool,pub(crate) display:Option<TaskDisplay>,pub(crate) capability_directory:Option<TaskCapabilityDirectory>,pub(crate) configuration:Option<TaskConfiguration>}
 impl TaskProjection{
  pub(crate) fn checked(revision:u64,selection:NativeTaskSelection,kind:String,connect:bool,send:bool,stop:bool,close:bool)->Option<Self>{
   let kind_ok=match &selection{NativeTaskSelection::Coordinator{..}=>kind=="coordinator",NativeTaskSelection::Independent{..}=>kind=="independent",
     NativeTaskSelection::Task{..}=>matches!(kind.as_str(),"manual"|"pending_task"|"running_task")};
   if !safe(revision)||!kind_ok||matches!(kind.as_str(),"pending_task"|"running_task")&&(connect||send||stop||close)
-   ||connect&&(!matches!(kind.as_str(),"coordinator"|"manual"|"independent")||send||stop||close){return None}Some(Self{revision,selection,kind,connect,send,stop,close,display:None,capability_directory:None})
+   ||connect&&(!matches!(kind.as_str(),"coordinator"|"manual"|"independent")||send||stop||close){return None}Some(Self{revision,selection,kind,connect,send,stop,close,display:None,capability_directory:None,configuration:None})
  }
  pub(crate) fn with_display(mut self,display:TaskDisplay)->Option<Self>{
   if self.connect||matches!(self.kind.as_str(),"pending_task"|"running_task")||!display.valid(self.revision){return None}
@@ -207,10 +241,14 @@ impl TaskProjection{
   if self.connect||self.kind=="pending_task"||!directory.valid(self.revision){return None}
   self.capability_directory=Some(directory);Some(self)
  }
- fn same_authority(&self,other:&Self)->bool{
-  self.revision==other.revision&&self.selection==other.selection&&self.kind==other.kind&&self.connect==other.connect&&self.send==other.send&&self.stop==other.stop&&self.close==other.close
+ pub(crate) fn with_configuration(mut self,configuration:TaskConfiguration)->Option<Self>{
+  if self.kind!="independent"||self.connect||self.stop||!self.close||!configuration.valid(self.revision){return None}
+  self.configuration=Some(configuration);Some(self)
  }
- fn permits(&self,revision:u64,operation:NativeTaskOperation)->bool{self.revision==revision&&match operation{NativeTaskOperation::Connect=>self.connect,NativeTaskOperation::Send=>self.send,NativeTaskOperation::Stop=>self.stop,NativeTaskOperation::Close=>self.close}}
+ fn same_authority(&self,other:&Self)->bool{
+  self.revision==other.revision&&self.selection==other.selection&&self.kind==other.kind&&self.connect==other.connect&&self.send==other.send&&self.stop==other.stop&&self.close==other.close&&self.configuration==other.configuration
+ }
+ fn permits(&self,revision:u64,operation:NativeTaskOperation)->bool{self.revision==revision&&match operation{NativeTaskOperation::Connect=>self.connect,NativeTaskOperation::Send=>self.send,NativeTaskOperation::Stop=>self.stop,NativeTaskOperation::Close=>self.close,op@NativeTaskOperation::ChooseModel(_)|op@NativeTaskOperation::ChooseThinking(_)=>self.configuration.as_ref().is_some_and(|c|c.permits(op))}}
 }
 #[derive(Default)]
 pub(crate) struct TaskProjectionGate{
@@ -242,7 +280,8 @@ impl TaskProjectionGate{
   p.display.as_ref().is_none_or(|next|next.valid(p.revision)&&!p.connect&&!matches!(p.kind.as_str(),"pending_task"|"running_task")&&
    self.last_display.as_ref().filter(|old|old.revision==p.revision).is_none_or(|old|next.runtime()>old.runtime()||next==old))&&
   p.capability_directory.as_ref().is_none_or(|next|next.valid(p.revision)&&!p.connect&&p.kind!="pending_task"&&
-   self.last_directory.as_ref().filter(|old|old.revision==p.revision).is_none_or(|old|next.observation>old.observation||next==old))
+   self.last_directory.as_ref().filter(|old|old.revision==p.revision).is_none_or(|old|next.observation>old.observation||next==old))&&
+  p.configuration.as_ref().is_none_or(|c|c.valid(p.revision)&&p.kind=="independent"&&!p.connect&&!p.stop&&p.close)
  }
  pub(crate) fn publish(&mut self,p:TaskProjection,serial:u64)->bool{
   if !self.can_publish(&p,serial){return false}
@@ -312,6 +351,59 @@ impl TaskProjectionGate{
   let mut bad=valid.clone();bad.rows=vec![TaskCapabilityRow{kind:"skill".into(),title:"a".repeat(1024),description:"b".repeat(1024),loaded:false};65];assert!(running.clone().with_capability_directory(bad).is_none());
   let mut bad=valid.clone();bad.observation=0;assert!(running.clone().with_capability_directory(bad).is_none());
   let mut bad=valid;bad.revision=2;assert!(running.with_capability_directory(bad).is_none());
+ }
+ fn configuration(revision:u64)->TaskConfiguration{
+  TaskConfiguration{revision,groups:vec![
+   TaskConfigGroup{kind:"model".into(),current_label:"GPT 6.3".into(),choices:vec![TaskConfigChoice{slot:1,label:"GPT 6.3".into(),selected:true},TaskConfigChoice{slot:2,label:"Claude Sonnet".into(),selected:false}]},
+   TaskConfigGroup{kind:"thinking".into(),current_label:"High".into(),choices:vec![TaskConfigChoice{slot:1,label:"High".into(),selected:true},TaskConfigChoice{slot:2,label:"Low".into(),selected:false}]}]}
+ }
+ #[test]fn exact_configuration_choice_has_no_raw_ids_or_generic_command(){
+  let choose=action(2,3).replace("\"operation\":\"stop\"","\"operation\":\"choose_model\",\"choice\":2");
+  let (request,payload)=parse_native_task_request(choose.as_bytes()).unwrap();
+  assert_eq!(request,NativeTaskRequest::Intent{request_id:2,revision:3,operation:NativeTaskOperation::ChooseModel(2)});
+  assert!(std::str::from_utf8(payload).unwrap().contains("\"choice\":2"));
+  let other=choose.replace("choose_model","choose_thinking");
+  assert!(matches!(parse_native_task_request(other.as_bytes()).unwrap().0,NativeTaskRequest::Intent{operation:NativeTaskOperation::ChooseThinking(2),..}));
+  for bad in [choose.replace("\"choice\":2","\"choice\":0"),choose.replace("\"choice\":2","\"choice\":65"),
+   choose.replace("\"choice\":2","\"choice\":\"raw-option\""),choose.replace(",\"choice\":2",""),
+   choose.replace("\"choice\":2","\"choice\":2,\"optionId\":\"private\""),choose.replace("choose_model","stop"),
+   choose.replace("\"choice\":2","\"choice\":2,\"choice\":3"),choose.replace("\"choice\":2","\"choice\":2,\"text\":\"private\"")]{
+   assert!(parse_native_task_request(bad.as_bytes()).is_none(),"{bad}");
+  }
+ }
+ #[test]fn configuration_is_independent_exact_one_use_and_cannot_modify_research(){
+  let sel=parse_task_selection(selection().as_bytes()).unwrap();
+  let mut gate=TaskProjectionGate::default();assert!(gate.offer_selection(sel.clone(),2,OFFER));assert!(gate.confirm_offer(&sel,2,OFFER));
+  let base=TaskProjection::checked(4,sel.clone(),"independent".into(),false,true,false,true).unwrap();
+  let original=base.clone().with_configuration(configuration(4)).unwrap();assert!(gate.publish(original.clone(),2));
+  assert!(!original.permits(4,NativeTaskOperation::ChooseModel(1)));
+  assert!(original.permits(4,NativeTaskOperation::ChooseModel(2)));
+  assert!(original.permits(4,NativeTaskOperation::ChooseThinking(2)));
+  assert!(!original.permits(4,NativeTaskOperation::ChooseThinking(3)));
+  assert!(!gate.publish(base.clone(),2)); // choice withdrawal requires new action revision
+  let mut altered=configuration(4);altered.groups[0].choices[1].label="Other model".into();
+  assert!(!gate.publish(base.with_configuration(altered).unwrap(),2));
+  let request=NativeTaskRequest::Intent{request_id:1,revision:4,operation:NativeTaskOperation::ChooseModel(2)};
+  assert!(gate.offer_request(&request,2));assert!(gate.admit(&request,2));assert!(!gate.publish(original,2));
+  let newer=TaskProjection::checked(5,sel.clone(),"independent".into(),false,true,false,true).unwrap();
+  let mut confirmed=configuration(5);confirmed.groups[0].current_label="Claude Sonnet".into();confirmed.groups[0].choices[0].selected=false;confirmed.groups[0].choices[1].selected=true;
+  assert!(gate.publish(newer.with_configuration(confirmed).unwrap(),2));assert!(!gate.offer_request(&NativeTaskRequest::Intent{request_id:2,revision:5,operation:NativeTaskOperation::ChooseModel(2)},2));
+  let task=NativeTaskSelection::Task{project_id:"12345678-aaaa-bbbb-cccc-123456789abc".into(),generation:"1".into(),view_revision:1,task_id:"12345678-aaaa-bbbb-cccc-123456789abd".into(),task_revision:"1".into()};
+  assert!(TaskProjection::checked(4,task,"manual".into(),false,true,false,true).unwrap().with_configuration(configuration(4)).is_none());
+  assert!(TaskProjection::checked(4,sel.clone(),"independent".into(),true,false,false,false).unwrap().with_configuration(configuration(4)).is_none());
+  assert!(TaskProjection::checked(4,sel,"independent".into(),false,false,true,true).unwrap().with_configuration(configuration(4)).is_none());
+ }
+ #[test]fn configuration_labels_and_slots_are_unique_exact_and_bounded(){
+  let sel=parse_task_selection(selection().as_bytes()).unwrap();
+  let base=TaskProjection::checked(4,sel,"independent".into(),false,true,false,true).unwrap();
+  let valid=configuration(4);
+  for (label,slot,selected) in [("sk-proj-private",2,false),("GPT 6.3",2,false),("Other",1,false),("Other",2,true)]{
+   let mut bad=valid.clone();bad.groups[0].choices[1]=TaskConfigChoice{slot,label:label.into(),selected};assert!(base.clone().with_configuration(bad).is_none());
+  }
+  let mut bad=valid.clone();bad.groups[0].current_label="Not selected".into();assert!(base.clone().with_configuration(bad).is_none());
+  let mut bad=valid.clone();bad.groups.reverse();assert!(base.clone().with_configuration(bad).is_none());
+  let mut bad=valid.clone();bad.revision=3;assert!(base.clone().with_configuration(bad).is_none());
+  let mut bad=valid;bad.groups[0].choices=vec![bad.groups[0].choices[0].clone();MAX_CONFIG_CHOICES+1];assert!(base.with_configuration(bad).is_none());
  }
  #[test]fn display_is_bounded_separate_and_cannot_rearm_consumed_authority(){
   let sel=parse_task_selection(selection().as_bytes()).unwrap();let mut g=TaskProjectionGate::default();

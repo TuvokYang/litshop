@@ -196,6 +196,7 @@ impl NativeTaskLane{
                 let mut snapshot=serde_json::json!({"version":1,"type":"nativeOwner.snapshot","selection":offered.public,"projection":projection});
                 if let Some(display)=projection.display.as_ref(){snapshot["display"]=serde_json::json!(display);}
                 if let Some(directory)=projection.capability_directory.as_ref(){snapshot["capabilityDirectory"]=serde_json::json!(directory);}
+                if let Some(configuration)=projection.configuration.as_ref(){snapshot["configuration"]=serde_json::json!(configuration);}
                 serde_json::to_vec(&snapshot).map(TaskPresentation::Ready).unwrap_or(TaskPresentation::Unavailable)
             },
             NativeTaskOwnerState::NativeReviewRequired=>TaskPresentation::Attention,

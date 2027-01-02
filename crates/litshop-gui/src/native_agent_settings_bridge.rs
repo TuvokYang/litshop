@@ -77,6 +77,35 @@ pub(crate) struct NativeSettingsIntent{
 }
 #[derive(Debug,Deserialize,PartialEq,Eq)]
 enum IntentKind{#[serde(rename="agent.settings.review")] Review}
+/// Native-only restricted defaults draft. Every role bit is explicit;
+/// unlike legacy stored profiles, missing role values cannot imply default
+/// eligibility. This never contains provider options, credentials or paths.
+#[derive(Debug,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeDefaultsRoles{
+    coordinator:bool,executor:bool,verifier:bool,writer:bool,reviewer:bool,translator:bool,assistant:bool,researcher:bool,
+}
+impl NativeDefaultsRoles{
+    fn value(&self)->AgentRoles{AgentRoles{coordinator:self.coordinator,executor:self.executor,verifier:self.verifier,writer:self.writer,reviewer:self.reviewer,translator:self.translator,assistant:self.assistant,researcher:self.researcher}}
+}
+fn native_defaults_budget(value:&str)->Option<litshop_plugins::agent_runtime_options::ContextBudget>{
+    use litshop_plugins::agent_runtime_options::ContextBudget;
+    if value=="default"{return Some(ContextBudget::default())}
+    let n=value.parse::<u32>().ok()?;if n==0||n.to_string()!=value{return None}
+    ContextBudget::parse(value).ok()
+}
+fn defaults_changed(snapshot:&NativeAgentSettingsSnapshot,id:&str,revision:u64,budget:litshop_plugins::agent_runtime_options::ContextBudget,roles:AgentRoles)->bool{
+    if !snapshot.matches_selection(id,revision,None){return false}
+    let Some(row)=snapshot.value().get("profiles").and_then(Value::as_array).and_then(|rows|rows.iter().find(|r|
+        r.get("id").and_then(Value::as_str)==Some(id)&&r.get("revision").and_then(Value::as_u64)==Some(revision)))else{return false};
+    let previous=match row.get("contextBudget"){
+        Some(v)=>match v.as_u64().and_then(|n|u32::try_from(n).ok()).and_then(std::num::NonZeroU32::new){Some(n)=>Some(n),None=>return false},
+        None=>None,
+    };
+    let Some(previous_roles)=row.get("roles").and_then(Value::as_array)else{return false};
+    if previous_roles.len()>AgentRoles::ALL.len(){return false}
+    previous!=budget.0||AgentRoles::ALL.into_iter().any(|kind|previous_roles.contains(&json!(kind))!=roles.allows(kind))
+}
 #[derive(Debug,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum NativeSettingsCommand{
@@ -84,6 +113,7 @@ enum NativeSettingsCommand{
     EditProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     DeleteProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     SetRole{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,role:AgentRoleKind,enabled:bool},
+    ReviewProfileDefaults{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,#[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles},
 }
 impl NativeSettingsCommand{
     fn matches(&self,snapshot:&NativeAgentSettingsSnapshot)->bool{
@@ -93,6 +123,8 @@ impl NativeSettingsCommand{
                 snapshot.matches_selection(profile_id,*profile_revision,None),
             Self::SetRole{profile_id,profile_revision,role,enabled}=>
                 snapshot.matches_selection(profile_id,*profile_revision,Some((*role,*enabled))),
+            Self::ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}=>
+                native_defaults_budget(context_budget).is_some_and(|budget|defaults_changed(snapshot,profile_id,*profile_revision,budget,roles.value())),
         }
     }
 }
@@ -228,6 +260,19 @@ impl NativeSettingsFormHandoff{
                     owner.form.roles.set(role,enabled);
                     owner.settings_notice=None;
                 }
+                ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}=>{
+                    let Some(budget)=native_defaults_budget(&context_budget)else{return Ok(false)};
+                    let role_values=roles.value();
+                    if !defaults_changed(&self.snapshot,&profile_id,profile_revision,budget,role_values)||
+                        !owner.open_settings_profile_exact(profile_id,profile_revision,&self.snapshot,window,cx)?{return Ok(false)}
+                    // Existing exact native profile form loaded from its private
+                    // verified registry witness. Apply only a local draft of
+                    // the two allowlisted fields. Native user's Save (with
+                    // existing CAS/validation) is sole persistence; no launch.
+                    owner.form.context_budget.update(cx,|input,cx|input.set_value(budget.display(),window,cx));
+                    owner.form.roles=role_values;
+                    owner.settings_notice=None;
+                }
             }
             cx.notify();Ok(true)
         })();
@@ -275,4 +320,20 @@ mod tests{
         assert!(!a.same(&OwnerScope{window:4,..a.clone()}));
         a.actor.store(true,Ordering::Release);assert!(!a.same(&a));
     }
+    #[test]
+    fn native_defaults_draft_wire_does_not_grant_save_or_model_override(){
+        let roles=json!({"coordinator":false,"executor":false,"verifier":false,"writer":true,"reviewer":false,"translator":false,"assistant":false,"researcher":true});
+        let command=json!({"kind":"review_profile_defaults","profileId":"profile-1","profileRevision":2,"contextBudget":"8192","roles":roles});
+        let default:NativeSettingsCommand=serde_json::from_value(command.clone()).unwrap();
+        let NativeSettingsCommand::ReviewProfileDefaults{context_budget,roles,..}=default else{unreachable!()};
+        assert_eq!(native_defaults_budget(&context_budget).unwrap().display(),"8192");
+        assert!(roles.value().allows(AgentRoleKind::Writer));assert!(!roles.value().allows(AgentRoleKind::Reviewer));
+        assert_eq!(native_defaults_budget("default").unwrap().display(),"");
+        for budget in ["0","08192","8k","4294967296"," 8192","true"]{assert!(native_defaults_budget(budget).is_none())}
+        for key in ["maxOutput","contextWindow","program","model","apiKey","save","approved","configChoices"]{
+            let mut invalid=command.clone();invalid[key]=json!(true);assert!(serde_json::from_value::<NativeSettingsCommand>(invalid).is_err());
+        }
+        let mut invalid=command.clone();invalid["roles"].as_object_mut().unwrap().remove("assistant");assert!(serde_json::from_value::<NativeSettingsCommand>(invalid).is_err());
+    }
+
 }

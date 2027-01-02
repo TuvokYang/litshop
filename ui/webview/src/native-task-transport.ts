@@ -1,6 +1,6 @@
 // Actual closed native top-level task transport. No HTTP, arbitrary host
 // method, provider credentials, path or agent profile in this lane.
-import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,validNativeTaskInput,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskSelectIntent,type NativeTaskActionIntent,type NativeTaskPort} from './native-task-port.js';
+import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,nativeTaskConfigurationChoice,validNativeTaskInput,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskSelectIntent,type NativeTaskActionIntent,type NativeTaskPort} from './native-task-port.js';
 interface WebviewChannel{postMessage(message:unknown):void;addEventListener(type:'message',listener:(event:{data:unknown})=>void):void;removeEventListener(type:'message',listener:(event:{data:unknown})=>void):void}
 export type NativeTaskTransportEdge='ready'|'clear'|'withdraw'|'snapshot'|'refresh';
 export type NativeTaskSelectionHint={kind:'task';projectId:string;generation:string;taskId:string}|{kind:'coordinator';projectId:string;generation:string;conversationId:string}|{kind:'independent';chatId:string};
@@ -11,7 +11,7 @@ const rev=(value:unknown):value is number=>typeof value==='number'&&Number.isSaf
 export const isNativeTaskOfferId=(value:unknown):value is string=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 const same=(a:NativeTaskSelection|undefined,b:NativeTaskSelection|undefined)=>JSON.stringify(a)===JSON.stringify(b);
 const key=(s:NativeTaskSelection|NativeTaskSelectionHint)=>s.kind==='independent'?'chat/'+s.chatId:s.kind+'/'+s.projectId+'/'+s.generation+'/'+(s.kind==='task'?s.taskId:s.conversationId);
-type Pending={id:number;epoch:number;selection:NativeTaskSelection;operation:'select'|'connect'|'send'|'stop'|'close';revision?:number;resolve:(raw:unknown)=>void;timer:ReturnType<typeof setTimeout>};
+type Pending={id:number;epoch:number;selection:NativeTaskSelection;operation:'select'|'connect'|'send'|'stop'|'close'|'choose_model'|'choose_thinking';revision?:number;resolve:(raw:unknown)=>void;timer:ReturnType<typeof setTimeout>};
 interface Permit{epoch:number;key:string;deadline:number}
 interface OfferWait{selection:NativeTaskSelection;proof:Permit;offerId:string;resolve:(armed:boolean)=>void;timer:ReturnType<typeof setTimeout>}
 export class NativeTaskTransport implements NativeTaskPort{
@@ -161,6 +161,8 @@ export class NativeTaskTransport implements NativeTaskPort{
   let payload:NativeTaskActionIntent;
   if(intent.operation==='send'&&p.canSend&&exact(intent,['version','type','revision','operation','text'])&&validNativeTaskInput(intent.text,selection.kind))payload={version:1,type:'nativeOwner.intent',revision:p.revision,operation:'send',text:intent.text};
   else if((intent.operation==='connect'&&p.canConnect||intent.operation==='stop'&&p.canStop||intent.operation==='close'&&p.canClose)&&exact(intent,['version','type','revision','operation']))payload={version:1,type:'nativeOwner.intent',revision:p.revision,operation:intent.operation};
+  else if((intent.operation==='choose_model'||intent.operation==='choose_thinking')&&exact(intent,['version','type','revision','operation','choice'])&&nativeTaskConfigurationChoice(this.snapshot,intent.operation,intent.choice))
+   payload={version:1,type:'nativeOwner.intent',revision:p.revision,operation:intent.operation,choice:intent.choice};
   else return Promise.resolve(undefined);
   this.consumed=p.revision;this.snapshot=undefined;this.armed=undefined;return this.post(selection,payload.operation,payload)
  }

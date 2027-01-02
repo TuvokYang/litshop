@@ -4,7 +4,7 @@ import {deriveUsage} from '../../research-composer/composer-store';
 import {decodeHostMessage,formatTokens,type ResearchSnapshot} from '../../../../../src/contracts.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from '../../../../../src/coordinator-presentation.js';
 import type {StandaloneHistory} from '../../../../../src/chat-history-assembly.js';
-import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,validNativeTaskInput,type NativeTaskDisplay,type NativeTaskCapabilityDirectory,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskOperation,type NativeTaskActionIntent} from './native-task-port.js';
+import {decodeNativeTaskSelection,decodeNativeTaskSnapshot,decodeNativeTaskReceipt,nativeTaskSnapshotAdvances,nativeTaskSnapshotWitness,nativeTaskConfigurationChoice,validNativeTaskInput,type NativeTaskConfigurationKind,type NativeTaskConfiguration,type NativeTaskDisplay,type NativeTaskCapabilityDirectory,type NativeTaskSelection,type NativeTaskSnapshot,type NativeTaskOperation,type NativeTaskActionIntent} from './native-task-port.js';
 import {NativeTaskTransport,connectNativeTask,type NativeTaskTransportEdge,type NativeTaskSelectionHint} from './native-task-transport.js';
 
 export interface TaskReadFenceHost{bindNativeTaskReadFence(fence:()=>((offerId:string|undefined)=>void)|undefined):()=>void}
@@ -42,10 +42,10 @@ export function nativeTaskSelectionFromChat(history:StandaloneHistory):NativeTas
 
 /** Display-only projection of the exact private live actor. Do not convert
  * telemetry into an ACP policy, model selector, quota or capability grant. */
-function nativeDisplay(display:NativeTaskDisplay|undefined,retained:ResearchSnapshot|undefined,locale:Locale){
+function nativeDisplay(display:NativeTaskDisplay|undefined,retained:ResearchSnapshot|undefined,locale:Locale,configuration?:NativeTaskConfiguration){
  const en=locale==='en-US',choose=(zh:string,english:string)=>l(locale,zh,english);
  const archived=deriveUsage(retained,false,en);
- const model=display?.model??'—',thinking=display?.thinking??'—';
+ const model=configuration?.groups.find(g=>g.kind==='model')?.currentLabel??display?.model??'—',thinking=configuration?.groups.find(g=>g.kind==='thinking')?.currentLabel??display?.thinking??'—';
  const caps=display?.capabilities;
  const capabilities=caps?[{name:choose('文本','Text'),supported:caps.text},{name:choose('图片','Image'),supported:caps.image},{name:choose('文档','Embedded documents'),supported:caps.embeddedResource},{name:choose('语音','Audio'),supported:caps.audio}]:[];
  // A true model modality is not permission to attach, start the mic, or call any tool.
@@ -77,6 +77,7 @@ export class NativeTaskOwnerService{
  private readonly locale=signal<Locale>('zh-CN');
  private readonly retainedResearch=signal<ResearchSnapshot|undefined>(undefined);
  private readonly usageOpen=signal(false);
+ private readonly configOpen=signal<NativeTaskConfigurationKind|null>(null);
  private readonly capabilityPresentation=signal<CapabilityProjection|undefined>(undefined);
  private capabilitySource?:NativeTaskCapabilityDirectory;
  private localEpoch=0;private highest=0;private consumed=0;private observed?:NativeTaskSnapshot;private destroyed=false;private composing=false;
@@ -90,10 +91,12 @@ export class NativeTaskOwnerService{
   const candidate=this.retainedResearch(),verified=candidate&&state&&same(nativeTaskSelectionFromResearch(candidate),state.selection)?candidate:undefined;
   // Only the exact currently admitted live snapshot supplies model/usage.
   // Retained historical counts are explicitly not live totals.
-  const display=nativeDisplay(current?snapshot?.display:undefined,current?verified:undefined,loc);
+  const configuration=current?snapshot?.configuration:undefined;
+  const display=nativeDisplay(current?snapshot?.display:undefined,current?verified:undefined,loc,configuration);
   const labels={permission:l(loc,'自动授权','Auto authorize'),context:l(loc,'添加上下文','Add context'),attach:l(loc,'添加附件','Add attachment'),voice:l(loc,'语音输入','Voice input'),usage:l(loc,'上下文与统计','Context and statistics'),model:l(loc,'模型','Model'),thinking:l(loc,'思考','Thinking'),unavailable:l(loc,'当前会话未提供该能力','Not reported for this session'),quota:l(loc,'额度','Quota'),balance:l(loc,'余额','Balance')};
   const capabilityProjection=current&&snapshot?.capabilityDirectory?this.capabilityPresentation():undefined;
-  return {locale:loc,...display,capabilityProjection,capabilityScope:capabilityProjection?{owner:capabilityProjection.owner,revision:capabilityProjection.revision}:null,usageOpen:this.usageOpen(),labels,local,scope:state&&p?{...state.local,selection:state.selection,revision:p.revision}:null,
+  return {locale:loc,...display,modelChoice:permitted?configuration?.groups.find(group=>group.kind==='model'):undefined,
+   thinkingChoice:permitted?configuration?.groups.find(group=>group.kind==='thinking'):undefined,configOpen:permitted?this.configOpen():null,capabilityProjection,capabilityScope:capabilityProjection?{owner:capabilityProjection.owner,revision:capabilityProjection.revision}:null,usageOpen:this.usageOpen(),labels,local,scope:state&&p?{...state.local,selection:state.selection,revision:p.revision}:null,
    visible:!!state,readOnly:!state?.inputSeen||!this.enabled()||state.physicalEpoch!==this.transport.epoch(),draft:d.text,busy,canConnect:permitted&&p!.canConnect,canClose:permitted&&p!.canClose,
    canSend:permitted&&p!.canSend&&validNativeTaskInput(d.text,state!.selection.kind),canStop:permitted&&p!.canStop,
    hint:state&&this.uncertain().has(state.local.actor)?l(loc,'操作结果未确认，请核对记录','Outcome unconfirmed; check history'):busy?l(loc,'等待状态更新','Waiting for status'):!p?l(loc,'当前未连接','Not connected'):p.canSend?l(loc,'Ctrl+Enter 发送','Ctrl+Enter Send'):'',
@@ -115,8 +118,17 @@ export class NativeTaskOwnerService{
   const m=raw&&decodeHostMessage({version:1,type:'research.snapshot',snapshot:raw});
   this.retainedResearch.set(m&&m.type==='research.snapshot'?m.snapshot:undefined);
  }
- toggleUsage(expected:LocalScope):void{if(this.selection()&&sameLocal(this.selection()!.local,expected))this.usageOpen.update(v=>!v);}
+ toggleUsage(expected:LocalScope):void{if(this.selection()&&sameLocal(this.selection()!.local,expected)){this.closeConfiguration();this.usageOpen.update(v=>!v);}}
  closeUsage():void{this.usageOpen.set(false);}
+ toggleConfiguration(expected:ActionScope|null,kind:NativeTaskConfigurationKind):void{
+  if(!this.exact(expected)||!this.snapshot()?.configuration?.groups.some(group=>group.kind===kind))return;
+  this.closeUsage();this.configOpen.update(open=>open===kind?null:kind);
+ }
+ closeConfiguration():void{this.configOpen.set(null);}
+ selectConfiguration(expected:ActionScope|null,kind:NativeTaskConfigurationKind,slot:number):Promise<boolean>{
+  if(this.configOpen()!==kind)return Promise.resolve(false);
+  return this.dispatch(expected,kind==='model'?'choose_model':'choose_thinking',slot);
+ }
  epoch():number|undefined{return this.destroyed?undefined:this.transport.epoch();}
  pending():boolean{return !this.destroyed&&(this.transport.pending()||this.selecting()||!!this.pendingAction());}
  captureSelection(hint:NativeTaskSelectionHint):object|undefined{
@@ -129,7 +141,7 @@ export class NativeTaskOwnerService{
  }
  private writeDraft(key:string,draft:Draft):void{this.drafts.update(old=>{const next=new Map(old);next.set(key,draft);while(next.size>128){const first=next.keys().next().value as string;if(first===key)break;next.delete(first);}return next;});}
  private setUncertain(key:string,on:boolean):void{this.uncertain.update(old=>{const next=new Set(old);if(on){next.add(key);while(next.size>128){const first=next.values().next().value as string;if(first===key)break;next.delete(first);}}else next.delete(key);return next;});}
- private newEpoch(){this.localEpoch++;this.composing=false;this.usageOpen.set(false);}
+ private newEpoch(){this.localEpoch++;this.composing=false;this.usageOpen.set(false);this.closeConfiguration();}
  private bind(selection:NativeTaskSelection,physicalEpoch:number,current:()=>boolean):SelectionState{
   const old=this.selection(),key=actor(selection),sameActor=old?.local.actor===key&&old.physicalEpoch===physicalEpoch;
   if(!sameActor)this.newEpoch();
@@ -147,7 +159,7 @@ export class NativeTaskOwnerService{
   // owner/selection/action and directory observation were already checked.
   this.capabilityPresentation.set({owner:prior?.owner??{},revision:(prior?.revision??0)+1,rows:directory.rows});
  }
- private invalidateProjection():void{this.snapshot.set(null);this.clearCapabilityPresentation();}
+ private invalidateProjection():void{this.snapshot.set(null);this.clearCapabilityPresentation();this.closeConfiguration();}
  /** The caller may retire the entire selected lane before changing mode. No
   * physical request in flight is discarded or retried by this operation. */
  unbind():boolean{
@@ -195,7 +207,7 @@ export class NativeTaskOwnerService{
   // The same logical input remains mounted through its later read revisions.
   // Do not replace SelectionState while the transport awaits select receipt.
   if(!state.inputSeen)this.selection.set({...state,inputSeen:true});
-  if(!sameActionRevision){this.stopPoll();if(next.projection.canStop)this.schedulePoll();}
+  if(!sameActionRevision){this.closeConfiguration();this.stopPoll();if(next.projection.canStop)this.schedulePoll();}
   return true;
  }
  private local(expected:LocalScope|null):SelectionState|null{
@@ -211,15 +223,17 @@ export class NativeTaskOwnerService{
  }
  /** Invoke synchronously from the actual click/keyboard event; the exact
   * transport itself verifies trusted top-document gesture before posting. */
- async dispatch(expected:ActionScope|null,operation:NativeTaskOperation):Promise<boolean>{
+ async dispatch(expected:ActionScope|null,operation:NativeTaskOperation,choice?:number):Promise<boolean>{
   const current=this.exact(expected);if(!current)return false;
   const {state,projection:p}=current,draft=this.drafts().get(state.local.actor)??empty;
   let intent:NativeTaskActionIntent;
-  if(operation==='send'&&p.canSend&&!this.composing&&validNativeTaskInput(draft.text,state.selection.kind))intent={version:1,type:'nativeOwner.intent',revision:p.revision,operation,text:draft.text};
-  else if(operation==='connect'&&p.canConnect||operation==='stop'&&p.canStop||operation==='close'&&p.canClose)intent={version:1,type:'nativeOwner.intent',revision:p.revision,operation};
+  if(operation==='send'&&choice===undefined&&p.canSend&&!this.composing&&validNativeTaskInput(draft.text,state.selection.kind))intent={version:1,type:'nativeOwner.intent',revision:p.revision,operation,text:draft.text};
+  else if(choice===undefined&&(operation==='connect'&&p.canConnect||operation==='stop'&&p.canStop||operation==='close'&&p.canClose))intent={version:1,type:'nativeOwner.intent',revision:p.revision,operation};
+  else if((operation==='choose_model'||operation==='choose_thinking')&&this.configOpen()===(operation==='choose_model'?'model':'thinking')&&choice!==undefined&&nativeTaskConfigurationChoice(this.snapshot()??undefined,operation,choice))
+   intent={version:1,type:'nativeOwner.intent',revision:p.revision,operation,choice};
   else return false;
   const ticket:ActionPending={state,revision:p.revision,operation,draft};
-  this.consumed=p.revision;this.pendingAction.set(ticket);this.stopPoll();
+  this.consumed=p.revision;this.pendingAction.set(ticket);this.closeConfiguration();this.stopPoll();
   let result:unknown;try{result=await this.transport.action(intent);}catch{/* uncertain delivery, no replay */}
   if(this.destroyed||this.pendingAction()!==ticket)return false;this.pendingAction.set(null);
   const receipt=decodeNativeTaskReceipt(result),wanted=operation==='send'?'prompt_admitted':operation==='connect'?'review_opened':'requested';

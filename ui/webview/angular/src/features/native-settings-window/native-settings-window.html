@@ -1,8 +1,8 @@
 @let en=owner.locale()==='en-US';
 @if(owner.snapshot();as snapshot){
  @for(epoch of [owner.epoch()];track epoch){
-  <lit-agent-settings-panel [ownerChannel]="true" [nativeFormOwner]="true" [message]="snapshot"
-   (nativeIntent)="owner.request($event.intent,$event.activation,epoch)"/>
+  <lit-agent-settings-panel [ownerChannel]="true" [nativeFormOwner]="true" [message]="snapshot" [reviewEpoch]="reviewEpoch()"
+   (nativeIntent)="nativeIntent($event,epoch)"/>
  }
 }@else {
  <div class="native-settings-window-status" role="status">
@@ -15,3 +15,5 @@
   }
  </div>
 }
+
+<lit-native-profile-defaults-modal (applied)="applyDefaults($event)" (dismissed)="cancelDefaults()"/>

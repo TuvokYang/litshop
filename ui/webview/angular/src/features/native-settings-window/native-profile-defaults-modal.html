@@ -1,0 +1,31 @@
+@if(store.view();as view){
+<lit-modal [open]="true" [title]="view.zh?'编辑配置':'Edit profile'" [size]="'regular'" [closeOnBackdrop]="false" [showCancel]="false" [showApply]="false"
+ [closeLabel]="view.zh?'关闭':'Close'" (closed)="dismissed.emit()">
+ <div class="defaults-form" [attr.lang]="view.lang">
+  <div class="defaults-name">{{view.name}}</div>
+  @if(view.context||view.maxOutput){
+    <div class="defaults-model" [attr.aria-label]="view.zh?'模型信息（只读）':'Model information (read only)'">
+      @if(view.context;as context){<div><span>{{view.zh?'模型上下文窗口':'Model context window'}}</span><span>{{context.value}} tokens @if(context.reference){<small class="defaults-reference">{{view.zh?'资料参考':'Reference'}}</small>}</span></div>}
+      @if(view.maxOutput;as output){<div><span>{{view.ordinaryOutput?(view.zh?'默认最大输出':'Ordinary max output'):(view.zh?'最大输出':'Max output')}}</span><span>{{output.value}} tokens @if(output.reference){<small class="defaults-reference">{{view.zh?'资料参考':'Reference'}}</small>}</span></div>}
+    </div>
+  }
+  <label class="defaults-field"><span>{{view.zh?'本地上下文限制':'Local context limit'}}</span>
+    <input class="defaults-input" type="text" maxlength="32" [ngModel]="store.budget()" (ngModelChange)="store.setBudget($event)" [attr.aria-invalid]="!view.valid" [placeholder]="view.zh?'不另设限制':'No additional limit'">
+    <small class="defaults-help">{{view.zh?'可输入整数、k 或 M。留空表示不另设本地限制，不会改变模型的上下文窗口或最大输出。':'Enter a positive integer, k or M. Blank means no extra local limit; this does not change the model context window or max output.'}}</small>
+  </label>
+  <div class="defaults-roles">
+    <span>{{view.zh?'可用角色':'Eligible roles'}}</span>
+    <div class="defaults-role-grid">
+      @for(role of view.roles;track role.key){
+        <label><input type="checkbox" [checked]="role.checked" [disabled]="role.disabled" (change)="store.setRole(role.key,$event)">{{role.label}}</label>
+      }
+    </div>
+  </div>
+  <small class="defaults-help">{{view.zh?'应用后进入完整原生配置，核对并保存才会生效。':'Apply opens the complete native editor. Changes take effect only after you review and save there.'}}</small>
+ </div>
+ <div modal-actions class="defaults-actions">
+   <button type="button" class="agent-settings-button" (click)="dismissed.emit()">{{view.zh?'取消':'Cancel'}}</button>
+   <button type="button" class="agent-settings-button" [disabled]="!view.valid" (click)="applied.emit($event)">{{view.zh?'应用':'Apply'}}</button>
+ </div>
+</lit-modal>
+}

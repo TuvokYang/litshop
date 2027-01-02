@@ -10,6 +10,8 @@ pub fn valid_settings_binding(s:&str)->bool{s.len()==64&&s.bytes().all(|c|c.is_a
 fn safe_id(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'))}
 fn safe_revision(n:u64)->bool{n>0&&n<=MAX_SAFE}
 fn uuid4(s:&str)->bool{super::native_reader::canonical_uuid(s,true)}
+const ALL_ROLES:[&str;8]=["coordinator","executor","verifier","writer","reviewer","translator","assistant","researcher"];
+fn context_budget(s:&str)->Option<Option<u32>>{if s=="default"{return Some(None)}let n=s.parse::<u32>().ok()?;(n>0&&n.to_string()==s).then_some(Some(n))}
 pub(crate) fn role(s:&str)->bool{matches!(s,"coordinator"|"executor"|"verifier"|"writer"|"reviewer"|"translator"|"assistant"|"researcher")}
 /// Distinct physical settings document, never admitted by main Router.
 pub fn classify_settings_asset<'a>(method:&str,path:&'a str,query:Option<&str>,body:usize)->Option<&'a str>{
@@ -26,6 +28,8 @@ pub enum SettingsCommand{
  EditProfile{profile_id:String,profile_revision:u64},
  DeleteProfile{profile_id:String,profile_revision:u64},
  SetRole{profile_id:String,profile_revision:u64,role:String,enabled:bool},
+ /// Only saved host-local limit and eligibility draft; not a model override, save or grant.
+ ReviewProfileDefaults{profile_id:String,profile_revision:u64,context_budget:Option<u32>,roles:BTreeSet<String>},
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct SettingsReview{pub view_id:String,pub revision:u64,pub request_id:String,pub command:SettingsCommand}
@@ -61,8 +65,8 @@ impl<'a>Parser<'a>{
   }
  }
  fn object(&mut self,depth:usize)->Option<Fields<'a>>{
-  if depth>3{return None}self.take(b'{')?;let mut out=Vec::new();
-  loop{let k=self.text()?;if k.is_empty()||!k.bytes().all(|c|c.is_ascii_alphanumeric())||out.len()>=6||out.iter().any(|(old,_)|*old==k){return None}
+  if depth>4{return None}self.take(b'{')?;let mut out=Vec::new();
+  loop{let k=self.text()?;if k.is_empty()||!k.bytes().all(|c|c.is_ascii_alphanumeric())||out.len()>=8||out.iter().any(|(old,_)|*old==k){return None}
    self.take(b':')?;out.push((k,self.token(depth)?));self.ws();
    match self.b.get(self.p)?{b'}'=>{self.p+=1;return Some(out)},b','=>self.p+=1,_=>return None}
   }
@@ -93,6 +97,12 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
     "set_role" if c.len()==5=>{
      let r=text(&c,"role")?;if !role(r){return None}
      SettingsCommand::SetRole{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?,role:r.into(),enabled:boolean(&c,"enabled")?}
+    },
+    "review_profile_defaults" if c.len()==5=>{
+     let budget=context_budget(text(&c,"contextBudget")?)?;
+     let f=fields(object(&c,"roles")?)?;if f.len()!=ALL_ROLES.len(){return None}
+     let mut roles=BTreeSet::new();for name in ALL_ROLES{if boolean(&f,name)?{roles.insert(name.to_owned());}}
+     SettingsCommand::ReviewProfileDefaults{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?,context_budget:budget,roles}
     },_=>return None,
    };
    Some((SettingsRequest::Review{binding,review:SettingsReview{view_id,revision,request_id:request_id.into(),command}},Some(raw)))
@@ -100,7 +110,7 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
  }
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) roles:BTreeSet<String>}
+pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) context_budget:Option<u32>,pub(crate) roles:BTreeSet<String>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct SettingsCapabilities{pub(crate) add:bool,pub(crate) edit:bool,pub(crate) delete:bool,pub(crate) roles:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -108,7 +118,7 @@ pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revisi
 impl SettingsProjection{
  fn valid(&self)->bool{
   safe_id(&self.view_id)&&safe_revision(self.revision)&&self.profiles.len()<=64&&
-   (!self.capabilities.add||self.profiles.len()<64)&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v)))
+   (!self.capabilities.add||self.profiles.len()<64)&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&p.context_budget.is_none_or(|n|n>0)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v)))
  }
  fn matches(&self,r:&SettingsReview)->bool{
   if self.view_id!=r.view_id||self.revision!=r.revision{return false}
@@ -117,6 +127,10 @@ impl SettingsProjection{
    SettingsCommand::EditProfile{profile_id,profile_revision}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
    SettingsCommand::DeleteProfile{profile_id,profile_revision}=>self.capabilities.delete&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
    SettingsCommand::SetRole{profile_id,profile_revision,role,enabled}=>self.capabilities.roles&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision&&p.roles.contains(role)!=*enabled),
+   SettingsCommand::ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|{
+    let budget_changed=p.context_budget!=*context_budget;let roles_changed=p.roles!=*roles;
+    p.revision==*profile_revision&&(budget_changed||roles_changed)&&(!roles_changed||self.capabilities.roles)&&context_budget.is_none_or(|n|n>0)&&roles.iter().all(|r|role(r))
+   }),
   }
  }
 }
@@ -160,7 +174,7 @@ impl SettingsGate{
  use super::*;
  fn bind()->String{"a".repeat(64)}
  fn request(kind:&str)->String{format!(r#"{{"version":1,"type":"agent.settings.owner.request","binding":"{}","intent":{{"version":1,"type":"agent.settings.review","viewId":"view-a","expectedRevision":3,"requestId":"11111111-1111-4111-8111-111111111111","command":{kind}}}}}"#,bind())}
- fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,roles:BTreeSet::from(["researcher".into()])})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true}}}
+ fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()])})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true}}}
  fn read()->SettingsRequest{SettingsRequest::Read{binding:bind()}}
  #[test]fn asset_namespace_is_exclusive(){
   assert_eq!(classify_settings_asset("GET",SETTINGS_ENTRY,None,0),Some("settings/settings.html"));
@@ -196,4 +210,27 @@ impl SettingsGate{
   let mut v=projection(3);v.capabilities=SettingsCapabilities{add:false,edit:false,delete:false,roles:false};assert!(g.publish(v));
   let (r,_)=parse_settings_request(request(r#"{"kind":"add_profile"}"#).as_bytes()).unwrap();assert!(!g.offer(&r));assert!(!g.offer(&read()));assert!(g.clear(4));assert!(!g.offer(&r));
  }
+ #[test]fn bounded_defaults_are_exact_changed_local_draft_only(){
+  let roles=r#"{"coordinator":false,"executor":false,"verifier":false,"writer":true,"reviewer":false,"translator":false,"assistant":false,"researcher":true}"#;
+  let command=format!(r#"{{"kind":"review_profile_defaults","profileId":"profile-1","profileRevision":7,"contextBudget":"8192","roles":{roles}}}"#);
+  let w=request(&command);let (r,_)=parse_settings_request(w.as_bytes()).unwrap();
+  let SettingsRequest::Review{review,..}=r.clone()else{unreachable!()};
+  let SettingsCommand::ReviewProfileDefaults{context_budget,roles,..}=review.command else{unreachable!()};
+  assert_eq!(context_budget,Some(8192));assert_eq!(roles,BTreeSet::from(["writer".into(),"researcher".into()]));
+  for bad in [w.replace("8192","0"),w.replace("8192","08192"),w.replace("8192","4294967296"),w.replace("8192","8k"),w.replace("\"writer\":true","\"writer\":1"),w.replace(",\"assistant\":false",""),w.replace("\"writer\":true","\"writer\":true,\"writer\":false"),w.replace("\"contextBudget\":","\"maxOutput\":12,\"contextBudget\":")]{
+   assert!(parse_settings_request(bad.as_bytes()).is_none(),"{bad}")
+  }
+  let (reset,_)=parse_settings_request(w.replace("8192","default").as_bytes()).unwrap();
+  let SettingsRequest::Review{review,..}=reset else{unreachable!()};
+  assert!(matches!(review.command,SettingsCommand::ReviewProfileDefaults{context_budget:None,..}));
+  let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());
+  let mut p=projection(3);p.capabilities.roles=false;assert!(g.publish(p));
+  assert!(!g.offer(&r)); // role edit disabled despite profile edit enabled.
+  let same=w.replace("8192","4096").replace("\"writer\":true","\"writer\":false");
+  assert!(!g.offer(&parse_settings_request(same.as_bytes()).unwrap().0)); // no-op not a reviewed draft.
+  let budget_only=w.replace("\"writer\":true","\"writer\":false");
+  assert!(g.offer(&parse_settings_request(budget_only.as_bytes()).unwrap().0));
+  assert!(!g.offer(&r)); // consumed view never rearmed.
+ }
+
 }

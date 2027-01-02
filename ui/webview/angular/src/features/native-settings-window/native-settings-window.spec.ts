@@ -1,5 +1,7 @@
 import {TestBed} from '@angular/core/testing';
-import {describe,it,expect,vi} from 'vitest';
+import {afterEach,describe,it,expect,vi} from 'vitest';
+import {agentRoles} from '../../../../src/agent-settings-contract.js';
+import {matchNativeDefaults,type NativeDefaultsIntent} from './native-profile-defaults';
 import type {SettingsSnapshot,SettingsIntent} from '../../../../src/agent-settings-contract.js';
 import {NATIVE_SETTINGS_WINDOW_OWNER,NativeSettingsWindowOwner,prepareNativeSettingsWindowOwner,NATIVE_SETTINGS_WINDOW_URL} from './native-settings-window-owner';
 import {NativeSettingsWindow} from './native-settings-window';
@@ -27,6 +29,23 @@ function fixture(){
 }
 const unitActualActivation=(owner:NativeSettingsWindowOwner)=>vi.spyOn(owner as unknown as {trusted(e:Event):boolean},'trusted').mockReturnValue(true);
 const click=()=>new MouseEvent('click');
+// The jsdom runtime in this workspace lacks native dialog.showModal/close
+// (same platform boundary as shared ModalComponent tests). Do not substitute
+// native behavior in production. Preserve the actual open-state assertions.
+const restoreModalMethods:Array<()=>void>=[];
+function supplyDialogPlatform(){
+ const prototype=HTMLDialogElement.prototype;
+ for(const [name,fn] of [
+  ['showModal',function(this:HTMLDialogElement){this.open=true;this.querySelector<HTMLInputElement>('input')?.focus()}],
+  ['close',function(this:HTMLDialogElement){this.open=false}],
+ ] as const){
+  const previous=Object.getOwnPropertyDescriptor(prototype,name);
+  if(typeof previous?.value==='function')continue;
+  Object.defineProperty(prototype,name,{configurable:true,value:fn});
+  restoreModalMethods.push(()=>{if(previous)Object.defineProperty(prototype,name,previous);else Reflect.deleteProperty(prototype,name)});
+ }
+}
+afterEach(()=>{restoreModalMethods.splice(0).reverse().forEach(restore=>restore())});
 describe('Dedicated native SettingsWindow exact owner',()=>{
  it('only exact top document binds; first ready before mount produces one read after start, foreign binding ignored',()=>{
   const f=fixture();
@@ -103,4 +122,78 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
   expect(root.querySelectorAll('dialog')).toHaveLength(0); // actual native AgentWindow supplies its own modal
   f.emit(clear());await instance.whenStable();expect(root.querySelector('lit-agent-settings-panel')).toBeNull();instance.destroy();
  });
+ it('bounded native defaults draft permits only actual saved profile, exact local budget/roles and current binding',()=>{
+  const roles=Object.fromEntries(agentRoles.map(r=>[r,r==='researcher'||r==='writer'])) as NativeDefaultsIntent['command']['roles'];
+  const draft:NativeDefaultsIntent={version:1,type:'agent.settings.review',viewId:initial.viewId,expectedRevision:initial.revision,requestId:id(2),
+   command:{kind:'review_profile_defaults',profileId:'saved-profile',profileRevision:3,contextBudget:'8192',roles}};
+  expect(matchNativeDefaults(initial,draft)).toEqual(draft.command);
+  for(const budget of ['0','8192k','08192','4294967296',' 8192','8.2','1e3']){
+   expect(matchNativeDefaults(initial,{...draft,command:{...draft.command,contextBudget:budget}})).toBeUndefined();
+  }
+  for(const key of ['maxOutput','contextWindow','provider','baseUrl','program','configChoices','apiKey','approved','save']){
+   expect(matchNativeDefaults(initial,{...draft,command:{...draft.command,[key]:true}})).toBeUndefined();
+  }
+  const {assistant,...incomplete}=roles;
+  for(const command of [{...draft.command,roles:incomplete},{...draft.command,roles:{...roles,unknown:true}},
+    {...draft.command,profileRevision:4},{...draft.command,profileId:'other'},{...draft.command,contextBudget:'default',roles:{...roles,writer:false}}]){
+   expect(matchNativeDefaults(initial,{...draft,command})).toBeUndefined();
+  }
+  expect(matchNativeDefaults({...initial,capabilities:{...initial.capabilities,editRoles:false}},draft)).toBeUndefined();
+  expect(matchNativeDefaults(initial,{...draft,scope:{projectId:'p',generation:1}})).toBeUndefined();
+  expect(matchNativeDefaults(initial,{...draft,expectedRevision:2})).toBeUndefined();
+  const f=fixture();f.emit(ready());f.owner.start();f.emit(snapshot());unitActualActivation(f.owner);
+  expect(f.owner.request(draft,click(),f.owner.epoch())).toBe(true);
+  expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:draft});
+  expect(f.owner.snapshot()).toBeNull();expect(f.owner.phase()).toBe('handoff');
+  expect(f.owner.request(draft,click(),f.owner.epoch())).toBe(false);f.owner.dispose();
+ });
+ it('renders a genuine compact defaults dialog, exact local draft, cancel and explicit native handoff (no optimistic save)',async()=>{
+  supplyDialogPlatform();
+  const f=fixture();f.emit(ready());unitActualActivation(f.owner);
+  TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});
+  const instance=TestBed.createComponent(NativeSettingsWindow);
+  const settle=async()=>{instance.detectChanges();await instance.whenStable();instance.detectChanges()};
+  await settle();
+  const model={...initial,profiles:[{...initial.profiles![0]!,contextBudget:4096,modelOverview:{source:'catalog_reference' as const,
+    model:'gpt-5',contextWindow:128000,contextSource:'catalog_reference' as const,maxOutputTokens:8192,maxOutputSource:'catalog_reference' as const,capabilities:{},priceInfo:[]}}]};
+  f.emit(snapshot(model));await settle();
+  const root=instance.nativeElement as HTMLElement;
+  // TestBed cannot originate isTrusted=true DOM gestures. Inject the same
+  // admitted panel event at its public component boundary; actual physical
+  // click fence is separately tested above, and the modal controls are real.
+  const component=instance.componentInstance as unknown as {nativeIntent(e:{intent:SettingsIntent;activation:Event},epoch:number):void};
+  const edit=(requestId:string)=>intent(model,requestId,{kind:'edit_profile',profileId:'saved-profile',profileRevision:3});
+  component.nativeIntent({intent:edit(id(2)),activation:click()},f.owner.epoch());await settle();
+  const dialog=root.querySelector<HTMLDialogElement>('dialog')!;expect(dialog.open).toBe(true);
+  expect(dialog.textContent).toContain('Model context window');expect(dialog.textContent).toContain('128,000');
+  expect(dialog.textContent).toContain('Max output');expect(dialog.textContent).toContain('8,192');
+  const field=dialog.querySelector<HTMLInputElement>('.defaults-input')!;expect(field.value).toBe('4096');
+  expect(dialog.querySelectorAll('input[type="text"]')).toHaveLength(1);
+  expect(dialog.querySelectorAll('.defaults-role-grid input')).toHaveLength(8);
+  const button=(title:string)=>Array.from(root.querySelectorAll<HTMLButtonElement>('.defaults-actions button')).find(b=>b.textContent?.trim()===title)!;
+  field.value='0';field.dispatchEvent(new Event('input',{bubbles:true}));await settle();expect(button('Apply').disabled).toBe(true);
+  expect(f.sent).toHaveLength(1);button('Cancel').click();await settle();expect(root.querySelector('dialog')).toBeNull();expect(f.sent).toHaveLength(1);
+  component.nativeIntent({intent:edit(id(3)),activation:click()},f.owner.epoch());await settle();
+  const renewed=root.querySelector<HTMLInputElement>('.defaults-input')!;expect(renewed.value).toBe('4096');renewed.value='8k';renewed.dispatchEvent(new Event('input',{bubbles:true}));
+  const writer=Array.from(root.querySelectorAll<HTMLLabelElement>('.defaults-role-grid label')).find(l=>l.textContent?.trim()==='Writer')!.querySelector<HTMLInputElement>('input')!;
+  writer.click();await settle();expect(button('Apply').disabled).toBe(false);button('Apply').click();await settle();
+  expect(f.sent).toHaveLength(2);
+  expect(f.sent.at(-1)).toMatchObject({version:1,type:'agent.settings.owner.request',binding,intent:{viewId:model.viewId,expectedRevision:1,requestId:id(3),
+    command:{kind:'review_profile_defaults',profileId:'saved-profile',profileRevision:3,contextBudget:'8000',roles:{writer:true,researcher:true,reviewer:false}}}});
+  expect(root.querySelector('dialog')).toBeNull();expect(f.owner.snapshot()).toBeNull();expect(f.owner.phase()).toBe('handoff');
+  expect(model.profiles[0]!.contextBudget).toBe(4096);expect(model.profiles[0]!.roles).toEqual(['researcher']);
+  instance.destroy();
+ });
+ it('an exact physical retirement closes the unsent local defaults dialog without replay or persistence',async()=>{
+  supplyDialogPlatform();
+  const f=fixture();f.emit(ready());
+  TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});
+  const instance=TestBed.createComponent(NativeSettingsWindow);await instance.whenStable();f.emit(snapshot());await instance.whenStable();
+  const component=instance.componentInstance as unknown as {nativeIntent(e:{intent:SettingsIntent;activation:Event},epoch:number):void};
+  component.nativeIntent({intent:intent(initial,id(2),{kind:'edit_profile',profileId:'saved-profile',profileRevision:3}),activation:click()},f.owner.epoch());
+  instance.detectChanges();await instance.whenStable();expect(instance.nativeElement.querySelector('dialog')).not.toBeNull();
+  f.emit(clear());instance.detectChanges();await instance.whenStable();instance.detectChanges();
+  expect(instance.nativeElement.querySelector('dialog')).toBeNull();expect(f.sent).toHaveLength(1);instance.destroy();
+ });
+
 });

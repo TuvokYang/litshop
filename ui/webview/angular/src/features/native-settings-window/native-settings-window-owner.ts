@@ -1,10 +1,12 @@
 import { InjectionToken,signal } from '@angular/core';
+import {matchNativeDefaults,type NativeDefaultsIntent} from './native-profile-defaults';
 import {decodeNativeAgentSettingsOwnerSnapshot,matchSettingsIntent,type SettingsSnapshot,type SettingsIntent} from '../../../../src/agent-settings-contract.js';
 
 export const NATIVE_SETTINGS_WINDOW_URL='https://litshop.localhost/settings/settings.html';
 export type NativeSettingsWindowPhase='waiting'|'reading'|'ready'|'handoff'|'retired'|'unavailable';
 type Read=Readonly<{version:1;type:'agent.settings.owner.read';binding:string}>;
-type Request=Readonly<{version:1;type:'agent.settings.owner.request';binding:string;intent:SettingsIntent}>;
+type WireIntent=Omit<SettingsIntent,'command'|'scope'>&{command:SettingsIntent['command']|NativeDefaultsIntent['command']};
+type Request=Readonly<{version:1;type:'agent.settings.owner.request';binding:string;intent:WireIntent}>;
 interface PhysicalSettingsPort{
  postMessage(message:Read|Request):void;
  addEventListener(type:'message',listener:(event:{data:unknown})=>void):void;
@@ -16,7 +18,7 @@ const bindingToken=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{64}$
 const uuid4=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const revision=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
 const actualActivation=(event:Event):boolean=>event instanceof Event&&event.type==='click'&&event.isTrusted===true;
-const nativeCommands=new Set(['add_profile','edit_profile','delete_profile','set_role']);
+const nativeCommands=new Set(['add_profile','edit_profile','delete_profile','set_role','review_profile_defaults']);
 type Pending=Readonly<{viewId:string;requestId:string;revision:number}>;
 export const NATIVE_SETTINGS_WINDOW_OWNER=new InjectionToken<NativeSettingsWindowOwner>('Private native settings physical owner');
 
@@ -97,14 +99,15 @@ export class NativeSettingsWindowOwner{
   if(!next||!uuid4(next.viewId)||next.viewId===this.lastViewId||next.revision<=this.last){this.retire('unavailable');return false;}
   this.last=next.revision;this.lastViewId=next.viewId;this.resumeAllowed=false;this.localeState.set(next.locale);this.state.set(next);this.phaseState.set('ready');return true;
  }
- request(raw:SettingsIntent,activation:Event,shownEpoch:number):boolean{
+ request(raw:SettingsIntent|NativeDefaultsIntent,activation:Event,shownEpoch:number):boolean{
   const current=this.state(),binding=this.binding;
   if(this.disposed||!this.currentDocument()||!this.trusted(activation)||!binding||!current||this.phaseState()!=='ready'||this.pending||shownEpoch!==this.epoch()||!uuid4(raw?.requestId)||this.seenRequests.has(raw.requestId)||this.seenRequests.size>=256)return false;
-  const command=matchSettingsIntent(current,raw,true);
+  const defaults=matchNativeDefaults(current,raw);
+  const command=defaults??matchSettingsIntent(current,raw,true);
   if(!command||!nativeCommands.has(command.kind)||command.kind==='add_profile'&&(current.profiles?.length??64)>=64)return false;
-  // The serialized native envelope contains only the closed existing form
-  // command. Neither event, scope, raw form values nor authority travels.
-  const intent:SettingsIntent={version:1,type:'agent.settings.review',viewId:current.viewId,expectedRevision:current.revision,requestId:raw.requestId,command:{...command}};
+  // Only the closed native form request or bounded local budget/roles
+  // draft. No provider config, path, event, scope or save authority travels.
+  const intent:WireIntent={version:1,type:'agent.settings.review',viewId:current.viewId,expectedRevision:current.revision,requestId:raw.requestId,command:{...command}};
   this.seenRequests.add(intent.requestId);
   this.pending={viewId:intent.viewId,revision:intent.expectedRevision,requestId:intent.requestId};
   this.state.set(null);this.generation.update(n=>n+1);this.phaseState.set('handoff');
