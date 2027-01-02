@@ -6,7 +6,7 @@ use super::*;
 use std::{cell::{Cell,RefCell},rc::{Rc,Weak},collections::HashMap,sync::atomic::{AtomicBool,Ordering},
     thread::{self,JoinHandle},time::{Duration,Instant}};
 use litshop_native_webview_host_poc::{
-    protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome,NativeNotifyRequest,NativeTaskRequest,NativeTaskSelection,ArtifactOperation,parse_task_selection},
+    protocol::{ReadRoute,NativeMenuRequest,NativeMenuOutcome,NativeNotifyRequest,NativeTaskRequest,NativeTaskSelection,ArtifactOperation,ArtifactPublicationOutcome,ArtifactPublicationAttempt,PendingArtifactPublication,parse_task_selection},
     windows_host::{CapturedOwnerWindow,NativeWebViewHost,OwnerBinding,ReadJob,ReadReply,WebContext,MenuJob,MenuReply,NotifyJob,NotifyReply,ReaderJob,ReaderReply,TaskJob,TaskReply,ArtifactJob,ArtifactReply},
 };
 use crate::notify_bridge::NativeNotifyOwnerLane;
@@ -647,21 +647,42 @@ impl Workbench{
                     if runtime.artifact_read.as_ref().is_some_and(|work|!work.job.current()){
                         runtime.cancel_artifact(&control);
                     }
-                    if runtime.artifact_stage.as_ref().is_some_and(|work|work.join.is_finished()){
+                    let stage_finished=runtime.artifact_stage.as_ref().is_some_and(|work|work.join.is_finished());
+                    if stage_finished{
                         let work=runtime.artifact_stage.take().expect("finished artifact stage");
                         let result=work.join.join().ok().flatten();
                         if work.live.load(Ordering::Acquire){if let Some(stage)=result{
-                            let current=physical.is_some()&&cx.update(|window,app|weak.update(app,|this,cx|
-                                control.artifact.borrow().staged_current(this,window,cx,&control,&stage)))
-                                .ok().and_then(|v|v.ok()).unwrap_or(false);
-                            if current&&runtime.publish_artifact(&stage.wire){
-                                let installed=cx.update(|window,app|weak.update(app,|this,cx|
-                                    control.artifact.borrow_mut().install(this,window,cx,&control,stage)))
-                                    .ok().and_then(|v|v.ok()).unwrap_or(false);
-                                if !installed{runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
-                            }else{runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
+                            runtime.artifact_unposted=Some(ArtifactUnpostedStage{publication:PendingArtifactPublication::new(stage,Instant::now()),live:work.live});
                         }}
-                        control.artifact_work_live.borrow_mut().take();
+                        if runtime.artifact_unposted.is_none(){control.artifact_work_live.borrow_mut().take();}
+                    }
+                    // Completed stage can be held only for a proven no-post
+                    // overlap. A retry cannot consume a user request or
+                    // extend the deadline. Repeat the real scope check at
+                    // each actual publication attempt, including epoch.
+                    if observe||stage_finished{
+                        if let Some(work)=runtime.artifact_unposted.take(){
+                            let live=work.live;
+                            let attempt=work.publication.attempt(Instant::now,|stage|{
+                                live.load(Ordering::Acquire)&&physical.is_some()&&cx.update(|window,app|weak.update(app,|this,cx|
+                                    control.artifact.borrow().staged_current(this,window,cx,&control,stage)))
+                                    .ok().and_then(|v|v.ok()).unwrap_or(false)&&live.load(Ordering::Acquire)
+                            },|stage|runtime.publish_artifact(&stage.wire));
+                            match attempt{
+                                ArtifactPublicationAttempt::Pending(publication)=>runtime.artifact_unposted=Some(ArtifactUnpostedStage{publication,live}),
+                                ArtifactPublicationAttempt::Published(stage)=>{
+                                    let installed=live.load(Ordering::Acquire)&&cx.update(|window,app|weak.update(app,|this,cx|
+                                        control.artifact.borrow_mut().install(this,window,cx,&control,stage)))
+                                        .ok().and_then(|v|v.ok()).unwrap_or(false);
+                                    if !installed{runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
+                                    control.artifact_work_live.borrow_mut().take();
+                                }
+                                ArtifactPublicationAttempt::Retired=>{
+                                    runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();
+                                    control.artifact_work_live.borrow_mut().take();
+                                }
+                            }
+                        }
                     }
                     if runtime.artifact_read.as_ref().is_some_and(|work|work.join.is_finished()){
                         let work=runtime.artifact_read.take().expect("finished artifact read");
@@ -680,7 +701,7 @@ impl Workbench{
                         if !restored{runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
                         control.artifact_work_live.borrow_mut().take();
                     }
-                    if runtime.artifact_stage.is_none()&&runtime.artifact_read.is_none()&&!control.retiring.get()&&control.visible.get(){
+                    if runtime.artifact_stage.is_none()&&runtime.artifact_unposted.is_none()&&runtime.artifact_read.is_none()&&!control.retiring.get()&&control.visible.get(){
                         if let Some(mut job)=runtime.take_artifact(){
                             let current=cx.update(|window,app|weak.update(app,|this,cx|control.artifact.borrow().can_admit(this,window,cx,&control,&job)))
                                 .ok().and_then(|v|v.ok()).unwrap_or(false);
@@ -951,6 +972,7 @@ fn artifact_idle_observation_is_throttled_without_delaying_explicit_jobs(){
     assert!(artifact_observation_due_at(&mut next,base+Duration::from_millis(700)));
 }
 struct ArtifactStageWork{join:JoinHandle<Option<Staged>>,live:Arc<AtomicBool>}
+struct ArtifactUnpostedStage{publication:PendingArtifactPublication<Staged>,live:Arc<AtomicBool>}
 struct ArtifactReadWork{job:ArtifactJob,join:JoinHandle<Option<ReadDone>>,live:Arc<AtomicBool>}
 struct Runtime{
     epoch:Option<Arc<()>>,
@@ -971,12 +993,13 @@ struct Runtime{
     artifact_published:bool,
     next_artifact_observation:Option<Instant>,
     artifact_stage:Option<ArtifactStageWork>,
+    artifact_unposted:Option<ArtifactUnpostedStage>,
     artifact_read:Option<ArtifactReadWork>,
     failure:bool,
     reported:bool,
 }
 impl Runtime{
-    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,notify_enabled:false,notify_clear_pending:false,notify_published:None,task_enabled:false,task_clear_pending:false,task_published:None,pending_task:None,artifact_published:false,next_artifact_observation:None,artifact_stage:None,artifact_read:None,failure:false,reported:false}}
+    fn new()->Self{Self{epoch:None,worker:None,host:None,context:None,profile:None,geometry:None,boot:None,suspended:false,notify_enabled:false,notify_clear_pending:false,notify_published:None,task_enabled:false,task_clear_pending:false,task_published:None,pending_task:None,artifact_published:false,next_artifact_observation:None,artifact_stage:None,artifact_unposted:None,artifact_read:None,failure:false,reported:false}}
     fn update_reader_enabled(&mut self,control:&Control){
         let enabled=!control.retiring.get()&&control.visible.get()&&self.host.as_mut().is_some_and(|host|{
             host.visible()&&host.enable_reader().unwrap_or(false)
@@ -1090,9 +1113,13 @@ impl Runtime{
         self.task_published.as_ref()?;self.host.as_ref()?.current_running_artifact_selection()
     }
     fn artifact_current(&self)->bool{self.host.as_ref().is_some_and(|h|h.artifact_projection_current())}
-    fn publish_artifact(&mut self,bytes:&[u8])->bool{
-        let posted=self.host.as_mut().is_some_and(|h|h.publish_artifact_snapshot(bytes).unwrap_or(false));
-        self.artifact_published=posted;posted
+    fn publish_artifact(&mut self,bytes:&[u8])->ArtifactPublicationOutcome{
+        let outcome=self.host.as_mut().map(|h|h.publish_artifact_snapshot(bytes).unwrap_or(ArtifactPublicationOutcome::Rejected))
+            .unwrap_or(ArtifactPublicationOutcome::Rejected);
+        if outcome!=ArtifactPublicationOutcome::BusyBeforePost{
+            self.artifact_published=outcome==ArtifactPublicationOutcome::Published;
+        }
+        outcome
     }
     fn take_artifact(&mut self)->Option<ArtifactJob>{let host=self.host.as_mut()?;if !host.artifact_action_pending(){return None}host.take_artifact()}
     fn admit_artifact(&mut self,job:&mut ArtifactJob)->bool{self.host.as_mut().is_some_and(|h|h.admit_artifact(job).unwrap_or(false))}
@@ -1102,6 +1129,7 @@ impl Runtime{
     fn cancel_artifact_worker(&mut self,control:&Control){
         if let Some(live)=control.artifact_work_live.borrow_mut().take(){live.store(false,Ordering::Release);}
         if let Some(work)=&self.artifact_stage{work.live.store(false,Ordering::Release);}
+        if let Some(work)=self.artifact_unposted.take(){work.live.store(false,Ordering::Release);}
         if let Some(work)=&self.artifact_read{work.live.store(false,Ordering::Release);}
     }
     fn clear_artifact_display(&mut self){

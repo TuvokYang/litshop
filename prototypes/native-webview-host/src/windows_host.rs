@@ -792,21 +792,25 @@ impl NativeWebViewHost {
     pub fn artifact_action_pending(&self)->bool{self.artifact_busy.get()}
     pub fn artifact_projection_current(&self)->bool{self.menu_view().is_some()&&self.artifact.borrow().publication_current()}
     fn artifact_no_overlap(&self)->bool{!self.reader_busy.get()&&!self.task_busy.get()&&self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
-    pub fn publish_artifact_snapshot(&mut self,bytes:&[u8])->Result<bool>{
-        if !self.artifact_no_overlap(){return Ok(false)}
+    pub fn publish_artifact_snapshot(&mut self,bytes:&[u8])->Result<protocol::ArtifactPublicationOutcome>{
+        use protocol::ArtifactPublicationOutcome::{Published,BusyBeforePost,Rejected};
+        // This is the ONLY retryable return, before parsing/COM or changing
+        // any previously presented stamp. Once an actual host publication
+        // path is entered, even a failed COM/withdrawal is never replayed.
+        if self.artifact_busy.get()||!self.artifact_no_overlap(){return Ok(BusyBeforePost)}
         let serial=self.router.borrow().reader_fence.get();
-        let Some((value,p,expected))=native_artifact::checked_projection(bytes,serial)else{return Ok(false)};
+        let Some((value,p,expected))=native_artifact::checked_projection(bytes,serial)else{return Ok(Rejected)};
         let stamp=native_artifact::PresentationStamp::from_projection(&p);
         if self.artifact_presented.as_ref().is_some_and(|old|old.lineage!=stamp.lineage){
-            self.clear_artifact()?;if self.artifact_presented.is_some(){return Ok(false)}
+            self.clear_artifact()?;if self.artifact_presented.is_some(){return Ok(Rejected)}
         }else if self.artifact_was_posted{
-            self.withdraw_artifact(false)?;if self.artifact_was_posted{return Ok(false)}
+            self.withdraw_artifact(false)?;if self.artifact_was_posted{return Ok(Rejected)}
         }
-        let Some(view)=self.menu_view()else{return Ok(false)};let _call=self.owner.call(false)?;
-        if !native_menu::current_document(view){self.artifact.borrow_mut().invalidate();return Ok(false)}
+        let Some(view)=self.menu_view()else{return Ok(Rejected)};let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.artifact.borrow_mut().invalidate();return Ok(Rejected)}
         let context={self.artifact.borrow().publication_context(&p)};
-        let Some((document,surface,serial))=context else{return Ok(false)};
-        if !native_artifact::post(view,value)?{self.artifact.borrow_mut().invalidate();return Ok(false)}
+        let Some((document,surface,serial))=context else{return Ok(Rejected)};
+        if !native_artifact::post(view,value)?{self.artifact.borrow_mut().invalidate();return Ok(Rejected)}
         let installed=self.artifact.borrow_mut().publish_after_post(p,expected,document,surface,serial);
         let mut needs_clear=true;
         if !installed{
@@ -814,7 +818,7 @@ impl NativeWebViewHost {
             needs_clear=!native_artifact::post(view,stamp.clear_wire()).unwrap_or(false);
         }
         self.artifact_was_posted=needs_clear;
-        self.artifact_presented=needs_clear.then_some(stamp);self.artifact_withdrawn_mode=None;Ok(installed)
+        self.artifact_presented=needs_clear.then_some(stamp);self.artifact_withdrawn_mode=None;Ok(if installed{Published}else{Rejected})
     }
     pub fn take_artifact(&mut self)->Option<ArtifactJob>{
         let Some(view)=self.menu_view()else{self.artifact.borrow_mut().invalidate();return None};

@@ -328,7 +328,7 @@ pub use native_settings::{classify_settings_asset,parse_settings_request,valid_s
 pub(crate) use native_settings::{SettingsGate,SettingsProjection,SettingsProfile,SettingsCapabilities,role as settings_role};
 
 mod native_artifact;
-pub use native_artifact::{ArtifactIntent,ArtifactOperation,parse_artifact_intent,MAX_ARTIFACT_REQUEST};
+pub use native_artifact::{ArtifactIntent,ArtifactOperation,parse_artifact_intent,MAX_ARTIFACT_REQUEST,ArtifactPublicationOutcome,ArtifactPublicationAttempt,PendingArtifactPublication};
 pub(crate) use native_artifact::{ArtifactProjection,ArtifactChoice,ArtifactGate};
 pub(crate) use native_reader::canonical_uuid;
 
