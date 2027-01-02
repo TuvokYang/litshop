@@ -5,8 +5,8 @@ import { NativeReaderStore, type NativeReaderKind } from '../native-reader';
 import { NATIVE_LIBRARY_READS, NativeLibraryReadError, type NativeLibraryCapability, type NativeLibraryPage, type NativeLibraryErrorCode } from './native-library-read';
 
 type Root='library'|'results';
-const icon:Record<NativeReaderKind,string>={pdf:'icons/pdf.svg',publication:'icons/document.svg',epub:'icons/document.svg'};
-const kindLabels:Record<NativeReaderKind,string>={pdf:'PDF',publication:'文档',epub:'EPUB'};
+const icon:Record<NativeReaderKind,string>={pdf:'icons/pdf.svg',publication:'icons/document.svg',epub:'icons/document.svg',rich_note:'icons/note.svg'};
+const kindLabels:Record<NativeReaderKind,string>={pdf:'PDF',publication:'文档',epub:'EPUB',rich_note:'笔记'};
 
 /** Own one native library content surface; attach exact reader witnesses to
  * actual selected details and let existing Angular LibraryPanel own DOM. */
@@ -34,14 +34,15 @@ export class NativeReaderOwnerStore{
  private closed=false;
  private active?:AbortController;
  readonly scopes=computed(()=>[{epoch:this.epoch(),message:this.message()}]);
- readonly status=computed(()=>({busy:this.loading(),error:this.failure(),loaded:!!this.heldPage(),locale:this.currentLocale()}));
+ readonly referenceAvailable=computed(()=>this.reader.connected());
+ readonly status=computed(()=>({busy:this.loading()||this.reader.opening(),error:this.failure(),loaded:!!this.heldPage(),locale:this.currentLocale()}));
  readonly notifications=this.errorOutput.asObservable();
- readonly navigation=computed(()=>({root:this.root(),resultsAvailable:this.cap()?.sealedResults===true,busy:this.loading(),locale:this.currentLocale(),moreUnavailable:!!this.heldPage()?.hasMore&&!this.heldPage()?.nextToken,unverified:this.heldPage()?.unverified}));
+ readonly navigation=computed(()=>({root:this.root(),resultsAvailable:this.cap()?.sealedResults===true,busy:this.loading()||this.reader.opening(),locale:this.currentLocale(),moreUnavailable:!!this.heldPage()?.hasMore&&!this.heldPage()?.nextToken,unverified:this.heldPage()?.unverified}));
  readonly attachments=computed(()=>{
   const view=this.reader.view(),en=this.currentLocale()==='en-US';
-  return view?{serial:view.serial,label:en?'Attachments':'附件',truncated:view.truncated,moreLabel:en?'Showing part of the current attachment choices':'仅显示当前部分附件',
+  return view?{serial:view.serial,label:en?'Attachments and notes':'附件与笔记',truncated:view.truncated,moreLabel:en?'Showing partial attachment and note choices':'仅显示部分附件与笔记',
    choices:view.choices.map(choice=>({handle:choice.handle,title:choice.title,kind:choice.kind,icon:icon[choice.kind],
-     typeLabel:choice.kind==='publication'&&en?'Document':kindLabels[choice.kind],label:(en?'Open attachment: ':'打开附件：')+choice.title}))}:null;
+     typeLabel:en&&choice.kind==='publication'?'Document':en&&choice.kind==='rich_note'?'Note':kindLabels[choice.kind],label:(choice.kind==='rich_note'?(en?'Open note: ':'打开笔记：'):(en?'Open attachment: ':'打开附件：'))+choice.title}))}:null;
  });
  constructor(){
   this.lifetime.onDestroy(()=>{this.closed=true;this.active?.abort();this.reader.invalidateBeforeRead();this.errorOutput.complete();});
@@ -95,10 +96,10 @@ export class NativeReaderOwnerStore{
   if(row)await this.selectRow(row,signal);
   else this.finishReady(ready);
  }
- private async selectRow(row:LibraryItemSummary,signal:AbortSignal):Promise<void>{
+ private async selectRow(row:LibraryItemSummary,signal:AbortSignal,activation?:Event):Promise<void>{
   const s=this.currentSnapshot,page=this.heldPage();if(!s||!page||this.pageReadyEpoch!==this.reader.readinessEpoch())return;
   const intent:LibraryIntent={version:1,type:'library.intent',expectedViewRevision:s.viewRevision,requestId:'native-library-'+s.viewRevision,command:{kind:'select_item',itemId:row.id,expectedRevision:row.revision}};
-  const ticket=this.reader.beginSelection(s,intent);if(!ticket)throw new NativeLibraryReadError('projection');
+  const ticket=this.reader.beginSelection(s,intent,activation);if(!ticket)throw new NativeLibraryReadError('projection');
   const raw=await this.host.select(row,signal);if(!this.current(signal))return;
   const detail=this.reader.completeSelection(ticket,raw);
   if(!detail?.snapshot.detail)throw new NativeLibraryReadError('projection');
@@ -130,14 +131,14 @@ export class NativeReaderOwnerStore{
    if(row)await this.selectRow(row,signal);
   });
  }
- dispatch(intent:LibraryIntent,shownEpoch:number):boolean{
+ dispatch(intent:LibraryIntent,shownEpoch:number,activation?:Event):boolean{
   const s=this.currentSnapshot,page=this.heldPage();
-  if(this.closed||!s||!page||this.loading()||shownEpoch!==this.epoch()||this.pageReadyEpoch!==this.reader.readinessEpoch())return false;
+  if(this.closed||!s||!page||this.loading()||this.reader.opening()||shownEpoch!==this.epoch()||this.pageReadyEpoch!==this.reader.readinessEpoch())return false;
   const command=matchLibraryIntent(s,intent);if(!command)return false;
   if(command.kind==='select_item'){
    const row=page.items.find(r=>r.id===command.itemId&&r.revision===command.expectedRevision);
    if(!row)return false;
-   void this.work(signal=>this.selectRow(row,signal));return true;
+   void this.work(signal=>this.selectRow(row,signal,activation));return true;
   }
   if(command.kind==='load_more'&&page.nextToken){
    void this.work(signal=>this.loadPage(this.root(),page.nextToken,this.depth+1,undefined,true,signal));return true;
@@ -145,11 +146,11 @@ export class NativeReaderOwnerStore{
   return false; // no search/edit or guessed native command in this lane.
  }
  openRoot(root:Root):void{
-  if(this.closed||this.loading()||!this.cap()||(root==='results'&&!this.cap()?.sealedResults))return;
+  if(this.closed||this.loading()||this.reader.opening()||!this.cap()||(root==='results'&&!this.cap()?.sealedResults))return;
   void this.work(signal=>this.loadPage(root,undefined,0,undefined,true,signal));
  }
  retry():void{
-  if(this.closed||this.loading())return;
+  if(this.closed||this.loading()||this.reader.opening())return;
   if(!this.cap()){this.started=false;void this.start();return;}
   this.openRoot(this.root());
  }

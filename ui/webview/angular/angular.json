@@ -124,6 +124,15 @@
               "outputPath": "dist-owners/native-reader-owner",
               "tsConfig": "tsconfig.owners.json"
             },
+            "native-settings-window-owner": {
+              "browser": "src/entries/native-settings-window.ts",
+              "index": {
+                "input": "src/entries/native-settings-window.html",
+                "output": "settings.html"
+              },
+              "outputPath": "dist-owners/native-settings-window-owner",
+              "tsConfig": "tsconfig.owners.json"
+            },
             "native-workbench-owner": {
               "browser": "src/entries/native-workbench.ts",
               "index": {

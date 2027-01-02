@@ -14,7 +14,7 @@
   <div workbench-main class="browser-content angular-workbench-main" [class.angular-inspector-hidden]="!presentation.inspectorVisible()">
     @if(workbench.mode()==='library'){
       @for(scope of workbench.libraryScopes();track scope.epoch){
-        <lit-library-panel [message]="scope.message" [busy]="workbench.busy()" [previousRevision]="workbench.libraryPrevious()" (previous)="workbench.previousLibrary($event,scope.epoch)" (intent)="workbench.libraryIntent($event,scope.epoch)"><lit-native-reader-choices library-inspector-extra [locale]="workbench.locale()" /></lit-library-panel>
+        <lit-library-panel [message]="scope.message" [busy]="workbench.busy()" [nativeReference]="workbench.canOpenReference()" (reference)="workbench.libraryReference($event,scope.epoch)" [previousRevision]="workbench.libraryPrevious()" (previous)="workbench.previousLibrary($event,scope.epoch)" (intent)="workbench.libraryIntent($event,scope.epoch)"><lit-native-reader-choices library-inspector-extra [locale]="workbench.locale()" /></lit-library-panel>
       }
     }@else {
       @switch(workbench.researchView()){

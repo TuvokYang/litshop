@@ -21,8 +21,8 @@
   @if(fact.label!==undefined){<div [class]="fact.cls" [title]="fact.title??''"><span>{{fact.label}}</span><div class="agent-setting-sourced-value"><span>{{fact.value}}</span>@if(fact.source){<small class="agent-model-source">{{fact.source}}</small>}</div></div>}
   @else{<div [class]="fact.cls">{{fact.text}}</div>}
  }
- @if(p.roles.length){<div class="agent-setting-label">{{p.roleLabel}}</div><div class="agent-settings-role-grid">@for(role of p.roles;track role.label){<label class="agent-settings-check"><input type="checkbox" [attr.aria-label]="role.label" [checked]="role.checked" [disabled]="role.disabled" (click)="$event.preventDefault();store.dispatch(role.action)">{{role.label}}</label>}</div>}
+ @if(p.roles.length){<div class="agent-setting-label">{{p.roleLabel}}</div><div class="agent-settings-role-grid">@for(role of p.roles;track role.label){<label class="agent-settings-check"><input type="checkbox" [attr.aria-label]="role.label" [checked]="role.checked" [disabled]="role.disabled" (click)="$event.preventDefault();store.dispatch(role.action,$event)">{{role.label}}</label>}</div>}
  </div>
- @if(p.buttons.length){<div class="agent-settings-actions">@for(button of p.buttons;track button.label){<button type="button" class="agent-settings-button" [disabled]="button.disabled" (click)="store.dispatch(button.action)">{{button.label}}</button>}</div>}
+ @if(p.buttons.length){<div class="agent-settings-actions">@for(button of p.buttons;track button.label){<button type="button" class="agent-settings-button" [disabled]="button.disabled" (click)="store.dispatch(button.action,$event)">{{button.label}}</button>}</div>}
  </div>
 }

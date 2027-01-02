@@ -662,6 +662,8 @@ pub(super) struct AgentWindow{
     conversations:BTreeMap<String,Conversation>,
     active:String,
     config_open:bool,
+    #[cfg(all(windows,feature="native-webview-host"))]
+    native_settings_surface:native_settings_surface::NativeSettingsSurface,
     add_profile_dialog:bool,
     add_receipt:Option<std::rc::Rc<std::cell::Cell<Option<String>>>>,
     add_committed:bool,
@@ -748,6 +750,8 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),native_webview_independent_approval:None,project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
+            #[cfg(all(windows,feature="native-webview-host"))]
+            native_settings_surface:Default::default(),
             config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,research_section_collapsed:false,chats_section_collapsed:false,sidebar_section_resize:Default::default(),error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
@@ -2657,6 +2661,9 @@ mod settings_view;
 mod owner_rules_ui;
 #[path="native_agent_settings_bridge.rs"]
 pub(crate) mod native_agent_settings_bridge;
+#[cfg(all(windows,feature="native-webview-host"))]
+#[path="native_agent_settings_surface.rs"]
+pub(crate) mod native_settings_surface;
 #[path="agent_settings_extensions_ui.rs"]
 mod settings_extensions;
 #[path="agent_catalog_ui.rs"]
@@ -2790,6 +2797,8 @@ fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_op
     },move|window,cx|{
         let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,config_open,window,cx);v.caption_minimizable=caption_minimizable;v.research_control=control;v.research_context=context;v.settings_owner=settings_owner;
             if let Some(owner)=v.settings_owner.as_ref().and_then(|o|o.upgrade()){cx.observe(&owner,|_,_,cx|cx.notify()).detach();}
+            #[cfg(all(windows,feature="native-webview-host"))]
+            v.start_native_settings_surface(window,cx);
             v});
         let closing_view=view.downgrade();
         window.on_window_should_close(cx,move|window,cx|{
@@ -2800,6 +2809,8 @@ fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_op
                 if view.pending_delete.as_ref().is_some_and(|(_,_,busy)|*busy){return false;}
                 if !view.may_close_filed_window(window,cx){return false;}
                 if view.config_open&&!view.confirm_discard_settings(cx){return false;}
+                #[cfg(all(windows,feature="native-webview-host"))]
+                if !view.native_settings_surface.close_may_proceed(){return false;}
                 view.shutdown();true
             }).unwrap_or(true)
         });

@@ -9,7 +9,7 @@ import {NativeReadHost,connectPrivateNativeWorkbench} from './native-read-host';
 const id=(n:number)=>'321e1794-9eeb-4f19-b41a-'+String(n).padStart(12,'0');
 const row={id:id(1),title:'Paper',revision:'18446744073709551615'},row2={id:id(2),title:'Second',revision:'2'};
 const project={id:id(3),name:'Project',generation:'3'},task=id(4),attempt=id(5),conversation=id(6),offer=id(7),owner=id(8),handle=id(9);
-const libraryNext=id(10),projectNext=id(11);
+const libraryNext=id(10),projectNext=id(11),defaultHandle=id(12);
 const caps={version:1,readOnly:true,library:true,researchProgress:true,libraryPagination:true,researchPagination:true,
  sealedResearchResultList:true,researchCoordinatorProgress:true,researchCoordinatorHistory:true,researchTaskHistory:true,researchEvidence:true};
 const base:ResearchSnapshot={projectId:project.id,taskId:project.id,revision:8,taskTitle:project.name,status:'pending',todos:[],messages:[],
@@ -38,7 +38,7 @@ function fixture(changeCaps:Record<string,unknown>={}){
    case 'library':return Response.json({items:[row],hasMore:true,nextToken:libraryNext});
    case 'library/page':return Response.json({items:[row2],hasMore:false});
    case 'library/results':return Response.json({items:[],examined:12,unverified:1,hasMore:true,nextToken:libraryNext});
-   case 'library/select':return Response.json(detail);
+   case 'library/select':return Response.json(changeCaps['libraryTree']===true?{...detail,snapshot:{...detail.snapshot,nativeReader:{...detail.snapshot.nativeReader,defaultHandle}}}:detail);
    case 'research':return Response.json({projects:[project],hasMore:true,nextToken:projectNext});
    case 'research/page':return Response.json({projects:[{...project,id:id(23),name:'Next project'}],hasMore:false});
    case 'research/select':return Response.json(wrap(base),{headers:{'X-Litshop-Task-Offer':offer}});
@@ -72,6 +72,21 @@ describe('Actual private native read adapter, no HTTP owner expansion',()=>{
   await expect(host.library(undefined,undefined,'private query')).rejects.toBeDefined();await expect(host.createIndependentChat(id(30))).rejects.toBeDefined();await expect(host.assetsVersion()).rejects.toBeDefined();
   expect(requests).toHaveLength(length);expect(sent).toHaveLength(0);
   const sealed=await host.sealedResults();expect(sealed).toEqual({items:[],examined:12,unverified:1,hasMore:true,nextToken:libraryNext});
+ });
+ it('uses exact trusted explicit row selection for default alias; auto-select and stale row do not open',async()=>{
+  const {host,reader,requests,sent}=fixture({libraryTree:true});
+  await host.capabilities();const page=await host.library();
+  await host.selectItem(page.items[0]!);expect(sent).toHaveLength(0);
+  // Synthetic DOM events are not genuine activation. The second fixture
+  // stands in for the native trusted-event flag, not a physical HWND test.
+  await expect(host.selectItemFromUser(page.items[0]!,new AbortController().signal,false,new Event('click'))).rejects.toBeDefined();
+  const trusted={isTrusted:true} as Event;
+  await expect(host.selectItemFromUser({...page.items[0]!,revision:'1'},new AbortController().signal,false,trusted)).rejects.toBeDefined();
+  await host.selectItemFromUser(page.items[0]!,new AbortController().signal,false,trusted);
+  expect(sent).toHaveLength(1);expect(sent[0]?.target).toBe(defaultHandle);expect(reader.opening()).toBe(true);
+  const count=requests.length;
+  await expect(host.selectItemFromUser(page.items[0]!,new AbortController().signal,false,trusted)).rejects.toBeDefined();
+  expect(requests).toHaveLength(count);expect(sent).toHaveLength(1);
  });
  it('preserves native project pagination and inherited task, coordinator, history, evidence decoding with exact actual offer header',async()=>{
   const {host,reader,requests}=fixture();const captures:(string|undefined)[]=[];

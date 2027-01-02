@@ -79,6 +79,20 @@ describe('scoped library through its Angular UI', () => {
     await fixture.whenStable();expect(element.querySelector('.library-previous')).toBeNull();
     old.click();expect(intents.at(-1)).toMatchObject({expectedViewRevision:5});
   });
+  it('native reference mode keeps untrusted programmatic clicks metadata-only and emits only a genuine reference event',async()=>{
+    const {fixture,q,intents}=await mounted();const refs:unknown[]=[];
+    fixture.componentInstance.reference.subscribe(value=>refs.push(value));
+    fixture.componentRef.setInput('nativeReference',true);await fixture.whenStable();
+    q<HTMLButtonElement>('.lit-row').click();expect(intents).toHaveLength(1);expect(refs).toEqual([]);
+    const store=fixture.debugElement.injector.get(LibraryStore);
+    const select=store.scopes()[0]!.list!.rows[0]!.select!;
+    // This unit fixture represents only the browser's read-only trusted flag;
+    // synthetic browser clicks above were correctly denied the reference path.
+    const trusted={isTrusted:true} as Event;
+    store.dispatch(select,trusted);expect(refs).toHaveLength(1);expect(intents).toHaveLength(1);
+    fixture.componentInstance.applyHostMessage(wrap({...page,viewRevision:5}));
+    store.dispatch(select,trusted);expect(refs).toHaveLength(1);
+  });
   it('rejects stale commands after clear and reused revisions and removes unavailable actions', async () => {
     const {fixture,q,intents,element} = await mounted();
     const store = fixture.debugElement.injector.get(LibraryStore);

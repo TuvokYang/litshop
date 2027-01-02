@@ -115,20 +115,29 @@ pub(super) fn checked_projection(value:&Value,serial:u64)->Option<ReaderProjecti
  let summary=detail.get("summary")?;
  if summary.get("id")?.as_str()!=Some(row){return None}
  let revision=summary.get("revision")?.as_str()?;
- let count=detail.get("attachments")?.as_u64()?;
+ let attachments=detail.get("attachments")?.as_u64()?;
+ let notes=detail.get("notes").and_then(Value::as_u64).unwrap_or(0);
  let native=snapshot.get("nativeReader")?.as_object()?;
- if native.len()!=6||native.get("itemId")?.as_str()!=Some(row)||native.get("itemRevision")?.as_str()!=Some(revision){return None}
+ let has_default=native.contains_key("defaultHandle");
+ if native.len()!=(if has_default{7}else{6})||native.get("itemId")?.as_str()!=Some(row)||native.get("itemRevision")?.as_str()!=Some(revision){return None}
+ let default=if has_default{Some(native.get("defaultHandle")?.as_str()?.to_owned())}else{None};
  let choices=native.get("choices")?.as_array()?;
  let truncated=native.get("truncated")?.as_bool()?;
- if choices.is_empty()||choices.len()>64||choices.len() as u64>count||truncated&&(choices.len()!=64||choices.len() as u64>=count){return None}
- let mut targets=Vec::with_capacity(choices.len());
+ if choices.is_empty()&&default.is_none()||choices.len()>64||truncated&&(choices.len()!=64||choices.len() as u64>=attachments.saturating_add(notes)){return None}
+ let mut targets=Vec::with_capacity(choices.len());let mut note_count=0u64;let mut attachment_count=0u64;
  for choice in choices{
-  let choice=choice.as_object()?;if choice.len()!=3||!matches!(choice.get("kind")?.as_str()?,"pdf"|"publication"|"epub"){return None}
+  let choice=choice.as_object()?;if choice.len()!=3{return None}
+  match choice.get("kind")?.as_str()?{
+   "pdf"|"publication"|"epub"=>attachment_count+=1,
+   "rich_note"=>note_count+=1,
+   _=>return None,
+  }
   let title=choice.get("title")?.as_str()?;
   if title.trim().is_empty()||matches!(title,"."|"..")||title.len()>512||title.contains(['/','\\'])||title.chars().any(char::is_control){return None}
   targets.push(choice.get("handle")?.as_str()?.to_owned());
  }
- ReaderProjection::checked(serial,row.into(),revision.into(),native.get("owner")?.as_str()?.into(),native.get("viewRevision")?.as_u64()?,targets)
+ if note_count>notes||attachment_count>attachments{return None}
+ ReaderProjection::checked(serial,row.into(),revision.into(),native.get("owner")?.as_str()?.into(),native.get("viewRevision")?.as_u64()?,targets,default)
 }
 /// An unavailable reader affordance does not break the read-only detail.
 pub(super) fn strip_projection(value:&mut Value)->bool{
@@ -153,6 +162,14 @@ pub(super) fn clear_wire()->Value{json!({"version":1,"type":"workbench.reader.cl
    let mut invalid=v.clone();invalid["snapshot"]["nativeReader"][key]=bad;assert!(checked_projection(&invalid,7).is_none());}
   let mut invalid=v.clone();invalid["snapshot"]["nativeReader"]["choices"][0]["title"]=json!("/private/Paper.pdf");assert!(checked_projection(&invalid,7).is_none());
   let mut invalid=v.clone();invalid["snapshot"]["nativeReader"]["choices"][0]["path"]=json!("private");assert!(checked_projection(&invalid,7).is_none());
+  let mut note=v.clone();note["snapshot"]["detail"]["notes"]=json!(1);
+  note["snapshot"]["nativeReader"]["choices"]=json!([{"handle":choice,"title":"Note heading","kind":"rich_note"}]);
+  let default="12345678-aaaa-4bbb-accc-123456789abc";
+  note["snapshot"]["nativeReader"]["defaultHandle"]=json!(default);
+  assert!(checked_projection(&note,8).is_some());
+  note["snapshot"]["detail"]["notes"]=json!(0);assert!(checked_projection(&note,8).is_none());
+  note["snapshot"]["nativeReader"]["choices"]=json!([]);assert!(checked_projection(&note,8).is_some());
+  note["snapshot"]["nativeReader"]["defaultHandle"]=json!("/private");assert!(checked_projection(&note,8).is_none());
   let mut stripped=v.clone();assert!(strip_projection(&mut stripped));assert!(checked_projection(&stripped,7).is_none());assert_eq!(stripped["snapshot"]["detail"],v["snapshot"]["detail"]);
  }
 }

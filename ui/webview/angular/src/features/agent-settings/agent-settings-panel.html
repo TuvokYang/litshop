@@ -9,7 +9,7 @@
  @if(vm.module==='models'){
   @for(profile of vm.profiles;track profile.id){<details litSettingsProfile [profile]="profile"></details>}
   @if(vm.empty){<p class="agent-settings-muted agent-settings-empty">{{vm.empty}}</p>}
-  @if(vm.add;as add){<button litIconButton [iconSrc]="vm.addIcon" iconClass="agent-settings-icon" [label]="add.label" class="agent-settings-button agent-settings-add" [disabled]="add.disabled" (click)="store.dispatch(add.action)"></button>}
+  @if(vm.add;as add){<button litIconButton [iconSrc]="vm.addIcon" iconClass="agent-settings-icon" [label]="add.label" class="agent-settings-button agent-settings-add" [disabled]="add.disabled" (click)="store.dispatch(add.action,$event)"></button>}
   @if(vm.bindings;as bindings){<details class="agent-settings-section"><summary>{{vm.t.roles}}</summary><div class="agent-binding-list">@for(binding of bindings;track binding.id){<div class="agent-binding-row"><span class="agent-role-tag">{{binding.role}}</span><span>{{binding.name}}</span>@if(binding.preferred){<small>{{binding.preferred}}</small>}@if(binding.unavailable){<small class="agent-settings-muted">{{binding.unavailable}}</small>}</div>}</div></details>}
   @if(vm.showPolicy){<details class="agent-settings-section"><summary>{{vm.t.policy}}</summary><div class="agent-policy-body">
     @if(vm.policy;as policy){<table class="agent-policy-table"><thead><tr><th></th><th>{{vm.t.inside}}</th><th>{{vm.t.outside}}</th><th>{{vm.t.mode}}</th></tr></thead><tbody>

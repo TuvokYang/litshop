@@ -32,7 +32,7 @@ describe('scoped private native reader presentation adapter (not physical reader
   expect(disconnected.openDocument(1,pdf,{isTrusted:true})).toBe(false);
  });
  it('strips invalid native extensions without deriving an attachment from counts, notes, paths or filenames',()=>{
-  for(const changes of [{kind:'rich_note'},{handle:'/owner/Paper.pdf'},{title:'C:\\private\\Paper.pdf'},{attachmentId:'actual-attachment'},{path:'workspace/Paper.pdf'}]){
+  for(const changes of [{kind:'unsupported'},{handle:'/owner/Paper.pdf'},{title:'C:\\private\\Paper.pdf'},{attachmentId:'actual-attachment'},{path:'workspace/Paper.pdf'}]){
    const bad={...response,snapshot:{...response.snapshot,nativeReader:{...nativeReader,choices:[{...nativeReader.choices[0],...changes}]}}};
    const reply=decodeNativeReaderReply(bad,item,false);expect(reply?.metadata).toBeDefined();expect(reply?.reader).toBeUndefined();
   }
@@ -50,6 +50,43 @@ describe('scoped private native reader presentation adapter (not physical reader
   const oldEpoch=store.readinessEpoch();edge('ready');expect(store.readinessEpoch()).toBeGreaterThan(oldEpoch);expect(store.view()).toBeNull();
   expect(store.openDocument(current.serial,pdf,{isTrusted:true})).toBe(false);
   expect(sent).toHaveLength(0);
+ });
+ it('validates distinct default and real note aliases, including metadata-only references',()=>{
+  const defaultHandle='321e1794-9eeb-4f19-b41a-1aa1ac00c495',note='321e1794-9eeb-4f19-b41a-1aa1ac00c494';
+  const extended={...response,snapshot:{...response.snapshot,nativeReader:{...nativeReader,defaultHandle,choices:[{handle:note,title:'Real note',kind:'rich_note'}]}}};
+  expect(decodeLibraryHostMessage(extended)).toBeUndefined();
+  expect(decodeNativeReaderReply(extended,item,false)?.reader?.defaultHandle).toBe(defaultHandle);
+  const wrongCount={...extended,snapshot:{...extended.snapshot,detail:{...extended.snapshot.detail,notes:0}}};
+  expect(decodeNativeReaderReply(wrongCount,item,false)?.reader).toBeUndefined();
+  const duplicate={...extended,snapshot:{...extended.snapshot,nativeReader:{...extended.snapshot.nativeReader,defaultHandle:note}}};
+  expect(decodeNativeReaderReply(duplicate,item,false)?.reader).toBeUndefined();
+  const onlyDefault={...extended,snapshot:{...extended.snapshot,detail:{...extended.snapshot.detail,attachments:0,notes:0},
+   nativeReader:{...extended.snapshot.nativeReader,choices:[]}}};
+  expect(decodeNativeReaderReply(onlyDefault,item,false)?.reader?.defaultHandle).toBe(defaultHandle);
+  const {store,edge,sent}=setup();edge('ready');
+  const ticket=store.beginSelection(listing,intent)!;store.completeSelection(ticket,extended);
+  expect(sent).toHaveLength(0);expect(store.view()?.defaultAvailable).toBe(true);
+  expect(store.openDocument(ticket.serial,note,{isTrusted:true})).toBe(true);expect(sent[0]?.target).toBe(note);
+ });
+ it('opens last view exactly once for that same trusted row selection, never an automatic or stale selection',()=>{
+  const defaultHandle='321e1794-9eeb-4f19-b41a-1aa1ac00c495';
+  const extended={...response,snapshot:{...response.snapshot,nativeReader:{...nativeReader,defaultHandle}}};
+  const {store,edge,sent,receive}=setup();edge('ready');
+  const startup=store.beginSelection(listing,intent)!;store.completeSelection(startup,extended);expect(sent).toHaveLength(0);
+  const synthetic=store.beginSelection(listing,intent,new Event('click'))!;store.completeSelection(synthetic,extended);expect(sent).toHaveLength(0);
+  const stale=store.beginSelection(listing,intent,{isTrusted:true})!;
+  const automatic=store.beginSelection(listing,intent)!;
+  expect(store.completeSelection(stale,extended)).toBeUndefined();store.completeSelection(automatic,extended);expect(sent).toHaveLength(0);
+  const gesture=store.beginSelection(listing,intent,{isTrusted:true})!;
+  store.completeSelection(gesture,extended);
+  expect(sent.map(x=>x.target)).toEqual([defaultHandle]);expect(store.opening()).toBe(true);
+  expect(store.beginSelection(listing,intent,{isTrusted:true})).toBeUndefined();
+  expect(store.completeSelection(gesture,extended)).toBeUndefined();expect(sent).toHaveLength(1);
+  receive({version:1,type:'workbench.reader.result',requestId:1,outcome:'rejected'});expect(store.opening()).toBe(false);
+  // A later deliberate same-row click gets a fresh receipt; no retry/reuse.
+  const fresh=store.beginSelection(listing,intent,{isTrusted:true})!;store.completeSelection(fresh,extended);
+  expect(sent.map(x=>x.requestId)).toEqual([1,2]);
+  edge('clear');expect(store.opening()).toBe(false);expect(store.view()).toBeNull();
  });
  it('emits one exact flat native intent per live choice and never claims opening after transport admission',()=>{
   const {store,edge,sent,receive}=setup(true);edge('ready');

@@ -162,7 +162,13 @@ export class NativeReadHost extends BrowserReadHost implements NativeCollectionT
   return {items:page.items,hasMore:page.hasMore,...(page.nextToken?{nextToken:page.nextToken}:{})};
  }
  override async restoreLibrary(_token:string,_signal?:AbortSignal):Promise<LibraryPage>{throw new NativeLibraryReadError('http-unavailable');}
- override async selectItem(item:LibraryItemSummary,signal:AbortSignal=fallbackSignal(),requireSealed=false):Promise<LibraryHostMessage>{
+ override selectItem(item:LibraryItemSummary,signal:AbortSignal=fallbackSignal(),requireSealed=false):Promise<LibraryHostMessage>{
+  return this.selectIssuedItem(item,signal,requireSealed);
+ }
+ async selectItemFromUser(item:LibraryItemSummary,signal:AbortSignal,requireSealed:boolean,event:Event):Promise<LibraryHostMessage>{
+  demand(this.caps?.libraryTree===true&&event.isTrusted);return this.selectIssuedItem(item,signal,requireSealed,event);
+ }
+ private async selectIssuedItem(item:LibraryItemSummary,signal:AbortSignal,requireSealed:boolean,activation?:Event):Promise<LibraryHostMessage>{
   const a=this.heldLibraryPage,serial=this.librarySerial;
   demand(a&&a.page.items.some(row=>sameItem(row,item))&&requireSealed===(a.root==='results'));
   const row=a.page.items.find(row=>sameItem(row,item))!;
@@ -172,7 +178,7 @@ export class NativeReadHost extends BrowserReadHost implements NativeCollectionT
   const snapshot:LibrarySnapshot={viewRevision:++this.viewRevision,locale:'zh-CN',mode:'list_detail',items:a.page.items,
    canSelect:true,canSearch:false,canReviewMetadata:false,hasMore:!!a.page.nextToken,...(requireSealed?{resultListing:true as const}:{pageListing:true as const})};
   const intent:LibraryIntent={version:1,type:'library.intent',expectedViewRevision:snapshot.viewRevision,requestId:'native-read-'+snapshot.viewRevision,command:{kind:'select_item',itemId:row.id,expectedRevision:row.revision}};
-  const ticket=this.readerStore.beginSelection(snapshot,intent);demand(ticket);
+  const ticket=this.readerStore.beginSelection(snapshot,intent,activation);demand(ticket);
   try{
    const raw=await this.libraryReads.select(row,signal);
    demand(!signal.aborted&&this.heldLibraryPage===a&&this.librarySerial===serial);

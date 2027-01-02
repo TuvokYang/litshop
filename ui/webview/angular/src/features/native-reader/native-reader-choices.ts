@@ -2,7 +2,7 @@ import {ChangeDetectionStrategy,Component,computed,effect,inject,input,Injectabl
 import {NativeReaderStore} from './native-reader-store';
 import {ReadOnlyLibraryPort} from '../../core/read-only-library-port';
 import {Icon} from '../../shared/icon/icon';
-const icon={pdf:'icons/pdf.svg',publication:'icons/document.svg',epub:'icons/lit-unit.svg'} as const;
+const icon={pdf:'icons/pdf.svg',publication:'icons/document.svg',epub:'icons/lit-unit.svg',rich_note:'icons/note.svg'} as const;
 @Injectable()
 export class NativeReaderChoicesStore{
  private readonly reader=inject(NativeReaderStore,{optional:true});
@@ -11,10 +11,10 @@ export class NativeReaderChoicesStore{
  private readonly language=signal<'zh-CN'|'en-US'>('zh-CN');
  setLocale(locale:'zh-CN'|'en-US'){this.language.set(locale);}
  readonly busy=computed(()=>this.library.status()==='loading');
- readonly choices=computed(()=>{const view=this.reader?.view(),en=this.language()==='en-US';return view?{...view,label:en?'Attachments':'附件',more:en?'Showing partial attachment choices':'仅显示部分附件',choices:view.choices.map(row=>{
+ readonly choices=computed(()=>{const view=this.reader?.view(),en=this.language()==='en-US';return view?{...view,label:en?'Attachments and notes':'附件与笔记',more:en?'Showing partial attachment and note choices':'仅显示部分附件与笔记',choices:view.choices.map(row=>{
   const suffix=row.kind==='publication'?/\.(html?|md|markdown)$/i.exec(row.title)?.[1]?.toLowerCase():undefined;
-  const typeLabel=row.kind==='pdf'?'PDF':row.kind==='epub'?'EPUB':suffix?.startsWith('htm')?'HTML':suffix?'MD':en?'Document':'文档';
-  return {...row,icon:icon[row.kind],label:(en?'Open attachment: ':'打开附件：')+row.title,typeLabel};
+  const typeLabel=row.kind==='pdf'?'PDF':row.kind==='epub'?'EPUB':row.kind==='rich_note'?(en?'Note':'笔记'):suffix?.startsWith('htm')?'HTML':suffix?'MD':en?'Document':'文档';
+  return {...row,icon:icon[row.kind],label:(row.kind==='rich_note'?(en?'Open note: ':'打开笔记：'):(en?'Open attachment: ':'打开附件：'))+row.title,typeLabel};
  })}:null;});
  constructor(){
   effect(()=>{const epoch=this.reader?.readinessEpoch()??0,ready=this.reader?.connected()??false,status=this.library.status();untracked(()=>{

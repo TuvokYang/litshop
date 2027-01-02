@@ -3,11 +3,11 @@ import { decodeLibraryHostMessage, isItemRevision, matchLibraryIntent, type Libr
 /** Matches the existing feature/native-reader-host-bridge physical lane.
  * These identifiers are one-use owner references, NOT file paths, real
  * attachment IDs, source hashes or claims about physical availability. */
-export type NativeReaderKind='pdf'|'publication'|'epub';
+export type NativeReaderKind='pdf'|'publication'|'epub'|'rich_note';
 export interface NativeReaderChoice {readonly handle:string;readonly title:string;readonly kind:NativeReaderKind}
 export interface NativeReaderProjection {
  readonly owner:string;readonly viewRevision:number;readonly itemId:string;readonly itemRevision:string;
- readonly choices:readonly NativeReaderChoice[];readonly truncated:boolean;
+ readonly choices:readonly NativeReaderChoice[];readonly truncated:boolean;readonly defaultHandle?:string;
 }
 export interface NativeReaderOpen {
  readonly version:1;readonly type:'workbench.reader.intent';readonly requestId:number;
@@ -22,7 +22,7 @@ const record=(x:unknown):x is Record<string,unknown>=>x!==null&&typeof x==='obje
 const exact=(x:Record<string,unknown>,keys:readonly string[])=>Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
 const revision=(n:unknown):n is number=>typeof n==='number'&&Number.isSafeInteger(n)&&n>0;
 const alias=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(x);
-const kind=(x:unknown):x is NativeReaderKind=>x==='pdf'||x==='publication'||x==='epub';
+const kind=(x:unknown):x is NativeReaderKind=>x==='pdf'||x==='publication'||x==='epub'||x==='rich_note';
 const title=(x:unknown):x is string=>typeof x==='string'&&!!x.trim()&&x!=='.'&&x!=='..'&&bytes(x)<=512&&!/[\\/\p{Cc}\p{Cs}]/u.test(x);
 const itemSame=(a:LibraryItemSummary,b:LibraryItemSummary)=>a.id===b.id&&a.revision===b.revision&&a.title===b.title;
 
@@ -44,17 +44,23 @@ export function selectedReaderRow(snapshot:LibrarySnapshot,intent:LibraryIntent)
 }
 function decodeProjection(value:unknown,base:LibrarySnapshot):NativeReaderProjection|undefined{
  const detail=base.detail;
- if(!detail||!record(value)||!exact(value,['owner','viewRevision','itemId','itemRevision','choices','truncated'])||
+ if(!detail||!record(value)||!exact(value,['owner','viewRevision','itemId','itemRevision','choices','truncated',...(Object.hasOwn(value,'defaultHandle')?['defaultHandle']:[])])||
  !alias(value.owner)||!revision(value.viewRevision)||value.itemId!==base.selectedItemId||value.itemId!==detail.summary.id||
  value.itemRevision!==detail.summary.revision||!isItemRevision(value.itemRevision)||typeof value.truncated!=='boolean'||
- !Array.isArray(value.choices)||value.choices.length<1||value.choices.length>64||value.choices.length>detail.attachments||
- value.truncated&&(value.choices.length!==64||value.choices.length>=detail.attachments))return;
+ !Array.isArray(value.choices)||value.choices.length>64||
+ Object.hasOwn(value,'defaultHandle')&&(!alias(value.defaultHandle)||value.defaultHandle===value.owner)||
+ value.choices.length===0&&value.defaultHandle===undefined||
+ value.truncated&&(value.choices.length!==64||value.choices.length>=detail.attachments+detail.notes))return;
  const seen=new Set<string>(),choices:NativeReaderChoice[]=[];
+ let notes=0,attachments=0;
  for(const choice of value.choices){
-  if(!record(choice)||!exact(choice,['handle','title','kind'])||!alias(choice.handle)||choice.handle===value.owner||seen.has(choice.handle)||!title(choice.title)||!kind(choice.kind))return;
+  if(!record(choice)||!exact(choice,['handle','title','kind'])||!alias(choice.handle)||choice.handle===value.owner||choice.handle===value.defaultHandle||seen.has(choice.handle)||!title(choice.title)||!kind(choice.kind))return;
   seen.add(choice.handle);choices.push(Object.freeze({handle:choice.handle,title:choice.title,kind:choice.kind}));
+  if(choice.kind==='rich_note')notes++;else attachments++;
  }
- return Object.freeze({owner:value.owner,viewRevision:value.viewRevision,itemId:detail.summary.id,itemRevision:detail.summary.revision,choices:Object.freeze(choices),truncated:value.truncated});
+ if(notes>detail.notes||attachments>detail.attachments)return;
+ return Object.freeze({owner:value.owner,viewRevision:value.viewRevision,itemId:detail.summary.id,itemRevision:detail.summary.revision,choices:Object.freeze(choices),truncated:value.truncated,
+  ...(alias(value.defaultHandle)?{defaultHandle:value.defaultHandle}:{})});
 }
 /** Unwrap only the exact private native selection reply. Reuse the current
  * ordinary Library decoder on the metadata part, leaving it just as strict:
@@ -75,7 +81,7 @@ export function decodeNativeReaderReply(raw:unknown,row:LibraryItemSummary,requi
 }
 /** A closed wire command minted from an exact presented choice only. */
 export function nativeReaderOpen(reader:NativeReaderProjection,handle:string,requestId:number):NativeReaderOpen|undefined {
- if(!revision(requestId)||!reader.choices.some(c=>c.handle===handle))return;
+ if(!revision(requestId)||(reader.defaultHandle!==handle&&!reader.choices.some(c=>c.handle===handle)))return;
  return {version:1,type:'workbench.reader.intent',requestId,kind:'open_native_document',itemId:reader.itemId,
  expectedRevision:reader.itemRevision,readerOwner:reader.owner,readerViewRevision:reader.viewRevision,target:handle};
 }

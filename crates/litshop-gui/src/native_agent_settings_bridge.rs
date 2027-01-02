@@ -128,7 +128,7 @@ impl NativeAgentSettingsBridge{
     pub(crate) fn retire(&mut self){
         self.revoke_handoff();self.retired=true;self.pending=None;self.presented=None;self.reader=None;
     }
-    fn current(&mut self,owner:&AgentWindow,window:&Window,cx:&App)->bool{
+    pub(super) fn current(&mut self,owner:&AgentWindow,window:&Window,cx:&App)->bool{
         if self.retired||!OwnerScope::capture(owner,window,cx).is_some_and(|s|self.scope.same(&s)){
             self.retire();return false;
         }

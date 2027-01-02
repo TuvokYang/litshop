@@ -35,13 +35,14 @@ function exactModuleGraph(files){
  for(const name of files.keys())if(name.endsWith('.js')&&!seen.has(name))throw Error('Unreachable native Angular JS');
  return seen;
 }
-function verifyHtml(html,modules){
- const scripts=[],styles=[],preloads=[];let mounts=0;
+function verifyHtml(html,modules,owner){
+ const scripts=[],styles=[],preloads=[];let mounts=0;let settingsMounts=0;
  function walk(node){
   const attrs=new Map((node.attrs??[]).map(a=>[a.name,a.value]));
   if([...attrs.keys()].some(k=>/^on/i.test(k)))throw Error('Inline native event handler');
   if(['base','iframe','frame','object','embed','form'].includes(node.tagName))throw Error('Unapproved native entry element');
   if(node.tagName==='main'&&attrs.get('id')==='workspace')mounts++;
+  if(node.tagName==='lit-native-settings-window')settingsMounts++;
   if(node.tagName==='script'){
    if(attrs.get('type')!=='module'||attrs.get('src')!=='main.js'||(node.childNodes??[]).some(c=>c.value?.trim()))throw Error('Unapproved native script');
    scripts.push('main.js');
@@ -56,19 +57,21 @@ function verifyHtml(html,modules){
   for(const child of node.childNodes??[])walk(child);
  }
  walk(parse(html));
- if(mounts!==1||scripts.length!==1||styles.length!==1||new Set(preloads).size!==preloads.length)throw Error('Incomplete native Angular entry');
+ if(mounts!==1||(owner==='settings'?settingsMounts!==1:settingsMounts!==0)||scripts.length!==1||styles.length!==1||new Set(preloads).size!==preloads.length)throw Error('Incomplete native Angular entry');
 }
-export function nativeAngularAssetManifest(root){
+export function nativeAngularAssetManifest(root,owner='workbench'){
+ if(owner!=='workbench'&&owner!=='settings')throw Error('Invalid native asset owner');
+ const entry=owner==='settings'?'settings.html':'browser.html';
  const files=collectAngularOwnerAssets(root),modules=exactModuleGraph(files);
- const file=path.join(root,'browser.html'),meta=lstatSync(file);
+ const file=path.join(root,entry),meta=lstatSync(file);
  if(!meta.isFile()||meta.isSymbolicLink()||realpathSync(file)!==file||meta.size<=0||meta.size>1024*1024)throw Error('Invalid native Angular entry');
  const html=readFileSync(file);if(html.length!==meta.size)throw Error('Changed native entry');
- verifyHtml(html.toString('utf8'),modules);
- files.set('browser.html',html);
+ verifyHtml(html.toString('utf8'),modules,owner);
+ files.set(entry,html);
  if(files.size>160||[...files.values()].reduce((n,b)=>n+b.length,0)>8*1024*1024)throw Error('Native Angular asset bound exceeded');
- return 'LITSHOP-WEBVIEW-ANGULAR-ASSETS-V1\n'+[...files].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([name,bytes])=>createHash('sha256').update(bytes).digest('hex')+' '+bytes.length+' '+name).join('\n')+'\n';
+ return (owner==='settings'?'LITSHOP-WEBVIEW-ANGULAR-SETTINGS-ASSETS-V1\n':'LITSHOP-WEBVIEW-ANGULAR-ASSETS-V1\n')+[...files].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([name,bytes])=>createHash('sha256').update(bytes).digest('hex')+' '+bytes.length+' '+name).join('\n')+'\n';
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
- if(process.argv.length!==3)throw Error('Usage: node package-native-owner.mjs ABSOLUTE_AOT_DIST');
- process.stdout.write(nativeAngularAssetManifest(process.argv[2]));
+ if(process.argv.length!==3&&!(process.argv.length===4&&process.argv[3]==='--settings'))throw Error('Usage: node package-native-owner.mjs ABSOLUTE_AOT_DIST [--settings]');
+ process.stdout.write(nativeAngularAssetManifest(process.argv[2],process.argv[3]==='--settings'?'settings':'workbench'));
 }

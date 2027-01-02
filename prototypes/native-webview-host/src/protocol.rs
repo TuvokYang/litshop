@@ -322,3 +322,7 @@ pub(crate) use native_reader::{ReaderProjection,ReaderProjectionGate};
 mod native_task;
 pub use native_task::{NativeTaskSelection,NativeTaskOperation,NativeTaskRequest,parse_task_selection,parse_native_task_request,MAX_TASK_TEXT,MAX_TASK_WIRE};
 pub(crate) use native_task::{TaskProjection,TaskProjectionGate,TaskDisplay,TaskDisplayContext,TaskDisplayCapabilities,valid_task_offer_id};
+
+mod native_settings;
+pub use native_settings::{classify_settings_asset,parse_settings_request,valid_settings_binding,SettingsCommand,SettingsRequest,SettingsReview,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT,SETTINGS_ENTRY};
+pub(crate) use native_settings::{SettingsGate,SettingsProjection,SettingsProfile,SettingsCapabilities,role as settings_role};

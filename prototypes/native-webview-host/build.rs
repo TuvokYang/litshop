@@ -9,21 +9,41 @@ use asset_catalog::{ROLE_MEDIA,role_media_icon,angular_chunk_name};
 const ICONS:&[&str]=&["icons/app-mark.svg","icons/mic.svg","icons/chain.svg","icons/send.svg","icons/code-file.svg","icons/shield.svg","icons/grid.svg","icons/info.svg","icons/folder.svg","icons/lit-unit.svg","icons/chart.svg","icons/agent-researcher.svg","icons/document.svg","icons/clock.svg","icons/more.svg","icons/at-sign.svg","icons/agent.svg","icons/add.svg","icons/agent-reviewer.svg","icons/bell.svg","icons/library.svg","icons/agent-verifier.svg","icons/agent-writer.svg","icons/quick-assistant.svg","icons/agent-coordinator.svg","icons/attachment.svg","icons/trash.svg","icons/search.svg","icons/agent-executor.svg","icons/compose.svg","icons/region.svg","icons/research.svg","icons/stop.svg","icons/list.svg","icons/close.svg","icons/highlight.svg","icons/model-add.svg","icons/check.svg","icons/chevron-right.svg","icons/refresh.svg","icons/copy.svg","icons/settings.svg","icons/chat.svg","icons/bell-off.svg","icons/chevron-down.svg","icons/note.svg","icons/pdf.svg"];
 fn css(name:&str)->bool{name=="styles.css"}
 fn script(name:&str)->bool{name=="main.js"||angular_chunk_name(name)}
-fn allows(name:&str)->bool{
-    name=="browser.html"||css(name)||ICONS.contains(&name)||script(name)||role_media_icon(name).is_some()
+fn allows(name:&str,entry:&str)->bool{
+    name==entry||css(name)||ICONS.contains(&name)||script(name)||role_media_icon(name).is_some()
 }
-fn complete(seen:&BTreeSet<&str>)->bool{
-    seen.contains("browser.html")&&seen.contains("main.js")&&seen.contains("styles.css")
+fn complete(seen:&BTreeSet<&str>,entry:&str)->bool{
+    seen.contains(entry)&&seen.contains("main.js")&&seen.contains("styles.css")
         &&ICONS.iter().all(|n|seen.contains(n))&&ROLE_MEDIA.iter().all(|(media,_)|seen.contains(media))
 }
 fn main(){
-    println!("cargo:rerun-if-env-changed=LITSHOP_APPROVED_WEBVIEW_DIST");
-    println!("cargo:rerun-if-env-changed=LITSHOP_APPROVED_WEBVIEW_MANIFEST");
+    for name in ["LITSHOP_APPROVED_WEBVIEW_DIST","LITSHOP_APPROVED_WEBVIEW_MANIFEST","LITSHOP_APPROVED_SETTINGS_DIST","LITSHOP_APPROVED_SETTINGS_MANIFEST"]{
+        println!("cargo:rerun-if-env-changed={name}");
+    }
     if env::var_os("CARGO_FEATURE_WINDOWS_HOST").is_none()
         ||env::var("CARGO_CFG_TARGET_OS").ok().as_deref()!=Some("windows"){return}
-    let path=PathBuf::from(env::var_os("LITSHOP_APPROVED_WEBVIEW_DIST").expect("explicit approved WebView dist required"));
+    let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let assets=out.join("approved-assets");fs::create_dir_all(&assets).unwrap();
+    let mut code=String::from("static ASSETS: &[(&str,&str,&[u8])] = &[\n");
+    let version=append_owner(&assets,&mut code,
+        env::var_os("LITSHOP_APPROVED_WEBVIEW_DIST").expect("explicit approved WebView dist required"),
+        env::var_os("LITSHOP_APPROVED_WEBVIEW_MANIFEST").expect("exact Angular owner manifest required"),
+        "browser.html","LITSHOP-WEBVIEW-ANGULAR-ASSETS-V1","","");
+    match (env::var_os("LITSHOP_APPROVED_SETTINGS_DIST"),env::var_os("LITSHOP_APPROVED_SETTINGS_MANIFEST")){
+        (None,None)=>{},
+        (Some(dist),Some(manifest))=>{append_owner(&assets,&mut code,dist,manifest,
+            "settings.html","LITSHOP-WEBVIEW-ANGULAR-SETTINGS-ASSETS-V1","settings/","settings-");},
+        _=>panic!("dedicated settings owner requires both approved dist and manifest"),
+    }
+    code.push_str("];\n");
+    writeln!(code,"const ASSET_VERSION: &str = {version:?};").unwrap();
+    fs::write(out.join("approved_assets.rs"),code).unwrap();
+}
+fn append_owner(assets:&Path,code:&mut String,dist:std::ffi::OsString,manifest_path:std::ffi::OsString,
+                entry:&str,header:&str,prefix:&str,slot_prefix:&str)->String{
+    let path=PathBuf::from(dist);
     assert!(path.is_absolute());let root=path.canonicalize().expect("approved dist missing");
-    let manifest=PathBuf::from(env::var_os("LITSHOP_APPROVED_WEBVIEW_MANIFEST").expect("exact Angular asset manifest required; run ui/webview/angular/package-native-owner.mjs first"));
+    let manifest=PathBuf::from(manifest_path);
     assert!(manifest.is_absolute());
     assert!(fs::symlink_metadata(&manifest).is_ok_and(|m|m.is_file()&&!m.file_type().is_symlink()&&m.len()<=64*1024));
     let manifest=manifest.canonicalize().expect("canonical approved manifest");
@@ -31,13 +51,10 @@ fn main(){
     let manifest=fs::read_to_string(manifest).expect("approved asset manifest");
     assert!(manifest.len()<=64*1024&&manifest.ends_with('\n'));
     let mut lines=manifest.lines();
-    assert_eq!(lines.next(),Some("LITSHOP-WEBVIEW-ANGULAR-ASSETS-V1"),"the private native host accepts only the Angular owner manifest");
-    let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let assets=out.join("approved-assets");fs::create_dir_all(&assets).unwrap();
+    assert_eq!(lines.next(),Some(header),"the private native host accepts only the Angular owner manifest");
     let mut css_hash=Sha256::new();let mut js_hash=Sha256::new();let mut total=0usize;
     let mut seen=BTreeSet::new();let mut prev="";
     let mut role_icons:BTreeMap<&str,Vec<u8>>=BTreeMap::new();
-    let mut code=String::from("static ASSETS: &[(&str,&str,&[u8])] = &[\n");
     for (i,line) in lines.enumerate(){
         assert!(i<160);
         let mut parts=line.split(' ');let digest=parts.next().expect("hash");let size=parts.next().expect("size");let name=parts.next().expect("name");
@@ -45,7 +62,7 @@ fn main(){
         let n:usize=size.parse().expect("asset size");
         assert!(n<=1024*1024&&n.to_string()==size);
         assert!(name>prev&&seen.insert(name));prev=name;
-        assert!(allows(name),"unapproved asset name");
+        assert!(allows(name,entry),"unapproved asset name");
         let path=root.join(name);
         println!("cargo:rerun-if-changed={}",path.display());
         assert!(plain_file(&root,&path)&&fs::metadata(&path).unwrap().len()==n as u64,"asset witness changed");
@@ -64,16 +81,16 @@ fn main(){
         let hash=if css(name){&mut css_hash}else{&mut js_hash};
         hash.update((name.len() as u64).to_be_bytes());hash.update(name.as_bytes());
         hash.update((n as u64).to_be_bytes());hash.update(&bytes);
-        fs::write(assets.join(i.to_string()),bytes).unwrap();
+        let slot=format!("{slot_prefix}{i}");
+        fs::write(assets.join(&slot),bytes).unwrap();
+        let served=format!("{prefix}{name}");
         let mime=if script(name){"text/javascript; charset=utf-8"}else if css(name){"text/css; charset=utf-8"}
             else if ICONS.contains(&name)||role_media_icon(name).is_some(){"image/svg+xml"}else{"text/html; charset=utf-8"};
-        writeln!(code,"({name:?},{mime:?},include_bytes!(concat!(env!(\"OUT_DIR\"),\"/approved-assets/{i}\"))),").unwrap();
+        writeln!(code,"({served:?},{mime:?},include_bytes!(concat!(env!(\"OUT_DIR\"),\"/approved-assets/{slot}\"))),").unwrap();
     }
-    assert!(complete(&seen),"incomplete approved entry/catalog");
-    code.push_str("];\n");
+    assert!(complete(&seen,entry),"incomplete approved entry/catalog");
     let version=format!("{{\"version\":1,\"cssRevision\":\"{:x}\",\"jsRevision\":\"{:x}\"}}",css_hash.finalize(),js_hash.finalize());
-    writeln!(code,"const ASSET_VERSION: &str = {version:?};").unwrap();
-    fs::write(out.join("approved_assets.rs"),code).unwrap();
+    version
 }
 fn plain_file(root:&Path,path:&Path)->bool{
     fs::symlink_metadata(path).map(|m|m.is_file()&&!m.file_type().is_symlink()).unwrap_or(false)

@@ -19,7 +19,8 @@ export interface LibraryItemDetail {summary:LibraryItemSummary;creators:string[]
  * admission references, not paths, attachment IDs or proof by themselves. */
 export interface NativeLibraryReader {
   owner:string;viewRevision:number;itemId:string;itemRevision:string;
-  choices:{handle:string;title:string;kind:'pdf'|'publication'|'epub'}[];
+  choices:{handle:string;title:string;kind:'pdf'|'publication'|'epub'|'rich_note'}[];
+  defaultHandle?:string;
   truncated:boolean;
 }
 export interface LibrarySnapshot {
@@ -78,21 +79,25 @@ function validNativeReader(x:unknown,s:LibrarySnapshot):x is NativeLibraryReader
  // closed presentation contract. A detail-only reply may carry this
  // transport projection into the enclosing list-detail host; only that
  // actual visible list-detail can issue an open. Never derive from count.
- if(!record(x)||Object.keys(x).some(k=>!['owner','viewRevision','itemId','itemRevision','choices','truncated'].includes(k))
+ if(!record(x)||Object.keys(x).some(k=>!['owner','viewRevision','itemId','itemRevision','choices','truncated','defaultHandle'].includes(k))
   ||s.mode==='list_detail'&&!s.canSelect||!s.detail||!s.selectedItemId||s.canReviewMetadata||s.detail.editable!==undefined||s.detail.manifestSha256!==undefined
   ||!readerAlias(x.owner)||!uint(x.viewRevision)||x.viewRevision===0
   ||x.itemId!==s.selectedItemId||x.itemId!==s.detail.summary.id||x.itemRevision!==s.detail.summary.revision
-  ||!bool(x.truncated)||!Array.isArray(x.choices)||x.choices.length<1||x.choices.length>64
-  ||x.choices.length>s.detail.attachments||x.truncated&&(x.choices.length!==64||x.choices.length>=s.detail.attachments))return false;
- const seen=new Set<string>();
+  ||!bool(x.truncated)||!Array.isArray(x.choices)||x.choices.length>64
+  ||Object.hasOwn(x,'defaultHandle')&&(!readerAlias(x.defaultHandle)||x.defaultHandle===x.owner)
+  ||x.choices.length===0&&x.defaultHandle===undefined
+  ||x.truncated&&(x.choices.length!==64||x.choices.length>=s.detail.attachments+s.detail.notes))return false;
+ const seen=new Set<string>(),defaultHandle=x.defaultHandle;
+ let notes=0,attachments=0;
  for(const choice of x.choices){
   if(!record(choice)||Object.keys(choice).some(k=>!['handle','title','kind'].includes(k))
-   ||!readerAlias(choice.handle)||choice.handle===x.owner||seen.has(choice.handle)
+   ||!readerAlias(choice.handle)||choice.handle===x.owner||choice.handle===defaultHandle||seen.has(choice.handle)
    ||!text(choice.title,512)||!choice.title.trim()||choice.title==='.'||choice.title==='..'||/[\\/\p{Cc}\p{Cs}]/u.test(choice.title)
-   ||!['pdf','publication','epub'].includes(choice.kind as string))return false;
+   ||!['pdf','publication','epub','rich_note'].includes(choice.kind as string))return false;
   seen.add(choice.handle);
+  if(choice.kind==='rich_note')notes++;else attachments++;
  }
- return true;
+ return notes<=s.detail.notes&&attachments<=s.detail.attachments;
 }
 const isLocale=(x:unknown)=>x==='zh-CN'||x==='en-US';
 export function decodeLibraryHostMessage(value:unknown,allowNativeReader=false):LibraryHostMessage|undefined{
@@ -168,7 +173,7 @@ export function matchLibraryIntent(s:LibrarySnapshot,raw:unknown,allowNativeRead
     ||Object.keys(c).some(k=>!['kind','itemId','expectedRevision','readerOwner','readerViewRevision','target'].includes(k))
     ||c.itemId!==r.itemId||c.expectedRevision!==r.itemRevision||c.readerOwner!==r.owner||c.readerViewRevision!==r.viewRevision)return undefined;
   const choice=r.choices.find(row=>row.handle===c.target);
-  if(choice)return {kind:c.kind,itemId:r.itemId,expectedRevision:r.itemRevision,readerOwner:r.owner,readerViewRevision:r.viewRevision,target:choice.handle};
+  if(choice||r.defaultHandle!==undefined&&c.target===r.defaultHandle)return {kind:c.kind,itemId:r.itemId,expectedRevision:r.itemRevision,readerOwner:r.owner,readerViewRevision:r.viewRevision,target:choice?.handle??r.defaultHandle!};
  }
  if(c.kind==='review_field'&&s.detail&&s.selectedItemId===c.itemId&&s.detail.summary.id===c.itemId&&s.detail.summary.revision===c.expectedRevision&&s.detail.manifestSha256===c.expectedManifestSha256){
    const allowed=writableFields(s).find(f=>f.field===c.field&&f.action===c.action);

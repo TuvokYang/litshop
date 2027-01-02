@@ -10,7 +10,7 @@ export interface NativeReaderOwnerPort {
 }
 export const NATIVE_READER_OWNER_PORT=new InjectionToken<NativeReaderOwnerPort>('Dedicated private native reader owner');
 export interface ReaderSelectionTicket {
- readonly serial:number;readonly ownerEpoch:number;readonly row:LibraryItemSummary;readonly requireSealed:boolean;
+ readonly serial:number;readonly ownerEpoch:number;readonly row:LibraryItemSummary;readonly requireSealed:boolean;readonly defaultRequested:boolean;
 }
 type Presented={readonly ticket:ReaderSelectionTicket;readonly reader:NativeReaderProjection};
 export type ReaderAdmission='admitted'|'rejected'|'unavailable';
@@ -23,6 +23,7 @@ export class NativeReaderStore {
  private readonly ready=signal(false);
  private readonly ownerEpoch=signal(0);
  private readonly lastAdmission=signal<ReaderAdmission|null>(null);
+ private readonly openingState=signal(false);
  private serial=0;
  private requests=0;
  private read?:ReaderSelectionTicket;
@@ -32,11 +33,12 @@ export class NativeReaderStore {
  readonly connected=this.ready.asReadonly();
  readonly readinessEpoch=this.ownerEpoch.asReadonly();
  readonly admission=this.lastAdmission.asReadonly();
+ readonly opening=this.openingState.asReadonly();
  /** Presentation-only. Do not show or persist opaque ticket coordinates,
   * manifest paths, actual attachment IDs or an inferred Open success. */
  readonly view=computed(()=>{
   const p=this.state();
-  return p?{serial:p.ticket.serial,choices:p.reader.choices,truncated:p.reader.truncated}:null;
+  return p?{serial:p.ticket.serial,choices:p.reader.choices,truncated:p.reader.truncated,defaultAvailable:p.reader.defaultHandle!==undefined}:null;
  });
  constructor(){
   if(this.port){const close=this.port.subscribe(raw=>this.receive(raw));this.lifetime.onDestroy(close);}
@@ -47,12 +49,12 @@ export class NativeReaderStore {
   const edge=decodeNativeReaderEdge(raw);if(!edge)return;
   if(edge.type==='workbench.reader.result'){
    if(this.pending!==edge.requestId)return;
-   this.pending=undefined;
+   this.pending=undefined;this.openingState.set(false);
    // "admitted" only means the owner consumed the native open request. It is
    // not a verified loaded PDF/HTML page, nor permission to reopen.
    this.lastAdmission.set(edge.outcome);return;
   }
-  this.state.set(null);this.pending=undefined;this.lastAdmission.set(null);
+  this.state.set(null);this.pending=undefined;this.openingState.set(false);this.lastAdmission.set(null);
   if(this.ownerEpoch()===Number.MAX_SAFE_INTEGER){this.ready.set(false);this.read=undefined;return;}
   this.ownerEpoch.update(n=>n+1);this.ready.set(edge.type==='workbench.reader.ready');
  }
@@ -60,16 +62,16 @@ export class NativeReaderStore {
   * read (including navigation, pagination and failed selection), as the
   * native physical read route retires the prior reader admission. */
  invalidateBeforeRead():void{
-  this.read=undefined;this.state.set(null);this.pending=undefined;this.lastAdmission.set(null);
+  this.read=undefined;this.state.set(null);this.pending=undefined;this.openingState.set(false);this.lastAdmission.set(null);
  }
  /** Bind the real list select intent before the embedding owner starts I/O.
   * Even when reader is unavailable the ordinary metadata selection can
   * proceed with a ticket; no open choices can be presented without ready. */
- beginSelection(snapshot:LibrarySnapshot,intent:LibraryIntent):ReaderSelectionTicket|undefined{
-  if(this.disposed||!this.port)return;
+ beginSelection(snapshot:LibrarySnapshot,intent:LibraryIntent,userActivation?:Pick<Event,'isTrusted'>):ReaderSelectionTicket|undefined{
+  if(this.disposed||!this.port||this.pending!==undefined)return;
   this.invalidateBeforeRead();
   const row=selectedReaderRow(snapshot,intent);if(!row||this.serial>=Number.MAX_SAFE_INTEGER)return;
-  const ticket=Object.freeze({serial:++this.serial,ownerEpoch:this.ready()?this.ownerEpoch():-1,row:Object.freeze({...row}),requireSealed:snapshot.resultListing===true});
+  const ticket=Object.freeze({serial:++this.serial,ownerEpoch:this.ready()?this.ownerEpoch():-1,row:Object.freeze({...row}),requireSealed:snapshot.resultListing===true,defaultRequested:this.ready()&&userActivation?.isTrusted===true});
   this.read=ticket;return ticket;
  }
  /** An aborted/failed native read may retire only its own ticket. A late
@@ -85,7 +87,14 @@ export class NativeReaderStore {
   this.read=undefined;
   const decoded=decodeNativeReaderReply(raw,ticket.row,ticket.requireSealed);
   if(!decoded)return;
-  if(decoded.reader&&this.ready()&&ticket.ownerEpoch===this.ownerEpoch())this.state.set({ticket,reader:decoded.reader});
+  if(decoded.reader&&this.ready()&&ticket.ownerEpoch===this.ownerEpoch()){
+   const presented={ticket,reader:decoded.reader};
+   this.state.set(presented);
+   // Only the actual explicit row gesture captured before I/O may invoke
+   // the default alias returned by that same exact receipt. Never on initial
+   // load, refresh, programmatic reselect or a different owner/read.
+   if(ticket.defaultRequested&&decoded.reader.defaultHandle)this.issue(presented,decoded.reader.defaultHandle);
+  }
   return decoded.metadata;
  }
  /** Forward only genuine user activation from a presented attachment row.
@@ -94,10 +103,19 @@ export class NativeReaderStore {
   * never "opened": transport failure/result absence do not restore choices. */
  openDocument(serial:number,handle:string,event:Pick<Event,'isTrusted'>):boolean{
   const p=this.state();
-  if(this.disposed||!this.port||!event.isTrusted||!p||!this.ready()||p.ticket.ownerEpoch!==this.ownerEpoch()||
-   serial!==p.ticket.serial||this.pending!==undefined||this.requests>=Number.MAX_SAFE_INTEGER)return false;
+  if(!event.isTrusted||!p||serial!==p.ticket.serial)return false;
+  return this.issue(p,handle);
+ }
+ openDefault(serial:number,event:Pick<Event,'isTrusted'>):boolean{
+  const p=this.state();
+  if(!event.isTrusted||!p||serial!==p.ticket.serial||p.reader.defaultHandle===undefined)return false;
+  return this.issue(p,p.reader.defaultHandle);
+ }
+ private issue(p:Presented,handle:string):boolean{
+  if(this.disposed||!this.port||this.state()!==p||!this.ready()||p.ticket.ownerEpoch!==this.ownerEpoch()||
+   this.pending!==undefined||this.requests>=Number.MAX_SAFE_INTEGER)return false;
   const wire=nativeReaderOpen(p.reader,handle,this.requests+1);if(!wire)return false;
-  this.requests++;this.state.set(null);this.pending=wire.requestId;this.lastAdmission.set(null);
+  this.requests++;this.state.set(null);this.pending=wire.requestId;this.openingState.set(true);this.lastAdmission.set(null);
   try{this.port.postMessage(wire);}catch{/* uncertain admission, never retry */}
   return true;
  }

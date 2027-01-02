@@ -1,0 +1,199 @@
+//! Dedicated device settings presentation protocol. No generic IPC, profile
+//! configuration, permission decision, path, secret, or persistence command.
+//! A consumed receipt requests an existing native FORM, never a save.
+use std::collections::{BTreeMap,BTreeSet};
+pub const SETTINGS_ENTRY:&str="/settings/settings.html";
+pub const MAX_SETTINGS_REQUEST:usize=2048;
+pub const MAX_SETTINGS_SNAPSHOT:usize=512*1024;
+const MAX_SAFE:u64=9_007_199_254_740_991;
+pub fn valid_settings_binding(s:&str)->bool{s.len()==64&&s.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))&&s.bytes().any(|c|c!=b'0')}
+fn safe_id(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'))}
+fn safe_revision(n:u64)->bool{n>0&&n<=MAX_SAFE}
+fn uuid4(s:&str)->bool{super::native_reader::canonical_uuid(s,true)}
+pub(crate) fn role(s:&str)->bool{matches!(s,"coordinator"|"executor"|"verifier"|"writer"|"reviewer"|"translator"|"assistant"|"researcher")}
+/// Distinct physical settings document, never admitted by main Router.
+pub fn classify_settings_asset<'a>(method:&str,path:&'a str,query:Option<&str>,body:usize)->Option<&'a str>{
+ if method!="GET"||body!=0||query.is_some(){return None}
+ let leaf=path.strip_prefix("/settings/")?;
+ let admitted=matches!(leaf,"settings.html"|"main.js"|"styles.css")||super::asset_catalog::angular_chunk_name(leaf)||
+  if let Some(icon)=leaf.strip_prefix("icons/"){icon.strip_suffix(".svg").is_some_and(|s|!s.is_empty()&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-'))}
+  else{super::asset_catalog::role_media_icon(leaf).is_some()};
+ admitted.then(||&path[1..])
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum SettingsCommand{
+ AddProfile,
+ EditProfile{profile_id:String,profile_revision:u64},
+ DeleteProfile{profile_id:String,profile_revision:u64},
+ SetRole{profile_id:String,profile_revision:u64,role:String,enabled:bool},
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct SettingsReview{pub view_id:String,pub revision:u64,pub request_id:String,pub command:SettingsCommand}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum SettingsRequest{Read{binding:String},Review{binding:String,review:SettingsReview}}
+impl SettingsRequest{
+ pub fn binding(&self)->&str{match self{Self::Read{binding}|Self::Review{binding,..}=>binding}}
+}
+#[derive(Clone,Copy)]enum Token<'a>{Text(&'a str),Int(u64),Bool(bool),Object(&'a[u8])}
+type Fields<'a>=Vec<(&'a str,Token<'a>)>;
+struct Parser<'a>{b:&'a[u8],p:usize}
+impl<'a>Parser<'a>{
+ fn ws(&mut self){while self.b.get(self.p).is_some_and(|c|matches!(c,b' '|b'\t'|b'\n'|b'\r')){self.p+=1}}
+ fn take(&mut self,c:u8)->Option<()>{self.ws();if self.b.get(self.p)!=Some(&c){return None}self.p+=1;Some(())}
+ // All permitted values are exact bounded ASCII identifiers, keywords or
+ // booleans. Escaped names/strings, duplicate keys and arbitrary JSON never
+ // cross this lane, including in the nested native handoff payload.
+ fn text(&mut self)->Option<&'a str>{
+  self.take(b'"')?;let start=self.p;
+  while let Some(&c)=self.b.get(self.p){
+   self.p+=1;match c{b'"'=>return std::str::from_utf8(&self.b[start..self.p-1]).ok(),b'\\'|0..=31|128..=255=>return None,_=>{}}
+  }None
+ }
+ fn token(&mut self,depth:usize)->Option<Token<'a>>{
+  self.ws();match self.b.get(self.p).copied()?{
+   b'"'=>self.text().map(Token::Text),
+   b'{'=>{let start=self.p;self.object(depth+1)?;Some(Token::Object(&self.b[start..self.p]))},
+   b'1'..=b'9'=>{let start=self.p;while self.b.get(self.p).is_some_and(u8::is_ascii_digit){self.p+=1}
+     let n=std::str::from_utf8(&self.b[start..self.p]).ok()?.parse().ok()?;safe_revision(n).then_some(Token::Int(n))},
+   b't' if self.b.get(self.p..self.p+4)==Some(b"true")=>{self.p+=4;Some(Token::Bool(true))},
+   b'f' if self.b.get(self.p..self.p+5)==Some(b"false")=>{self.p+=5;Some(Token::Bool(false))},
+   _=>None,
+  }
+ }
+ fn object(&mut self,depth:usize)->Option<Fields<'a>>{
+  if depth>3{return None}self.take(b'{')?;let mut out=Vec::new();
+  loop{let k=self.text()?;if k.is_empty()||!k.bytes().all(|c|c.is_ascii_alphanumeric())||out.len()>=6||out.iter().any(|(old,_)|*old==k){return None}
+   self.take(b':')?;out.push((k,self.token(depth)?));self.ws();
+   match self.b.get(self.p)?{b'}'=>{self.p+=1;return Some(out)},b','=>self.p+=1,_=>return None}
+  }
+ }
+}
+fn fields(bytes:&[u8])->Option<Fields<'_>>{if bytes.len()>MAX_SETTINGS_REQUEST{return None}let mut p=Parser{b:bytes,p:0};let f=p.object(1)?;p.ws();(p.p==bytes.len()).then_some(f)}
+fn get<'a>(f:&Fields<'a>,k:&str)->Option<Token<'a>>{f.iter().find(|(key,_)|*key==k).map(|(_,v)|*v)}
+fn text<'a>(f:&Fields<'a>,k:&str)->Option<&'a str>{if let Token::Text(x)=get(f,k)?{Some(x)}else{None}}
+fn number(f:&Fields<'_>,k:&str)->Option<u64>{if let Token::Int(x)=get(f,k)?{Some(x)}else{None}}
+fn boolean(f:&Fields<'_>,k:&str)->Option<bool>{if let Token::Bool(x)=get(f,k)?{Some(x)}else{None}}
+fn object<'a>(f:&Fields<'a>,k:&str)->Option<&'a[u8]>{if let Token::Object(x)=get(f,k)?{Some(x)}else{None}}
+fn id(f:&Fields<'_>,k:&str)->Option<String>{let s=text(f,k)?;safe_id(s).then(||s.into())}
+pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]>)>{
+ let top=fields(bytes)?;if number(&top,"version")?!=1{return None}
+ let binding=text(&top,"binding")?;if !valid_settings_binding(binding){return None}let binding=binding.into();
+ match text(&top,"type")?{
+  "agent.settings.owner.read" if top.len()==3=>Some((SettingsRequest::Read{binding},None)),
+  "agent.settings.owner.request" if top.len()==4=>{
+   let raw=object(&top,"intent")?;let f=fields(raw)?;
+   if f.len()!=6||number(&f,"version")?!=1||text(&f,"type")?!="agent.settings.review"{return None}
+   let view_id=id(&f,"viewId")?;let revision=number(&f,"expectedRevision")?;
+   let request_id=text(&f,"requestId")?;if !uuid4(request_id){return None}
+   let c=fields(object(&f,"command")?)?;
+   let command=match text(&c,"kind")?{
+    "add_profile" if c.len()==1=>SettingsCommand::AddProfile,
+    "edit_profile" if c.len()==3=>SettingsCommand::EditProfile{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?},
+    "delete_profile" if c.len()==3=>SettingsCommand::DeleteProfile{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?},
+    "set_role" if c.len()==5=>{
+     let r=text(&c,"role")?;if !role(r){return None}
+     SettingsCommand::SetRole{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?,role:r.into(),enabled:boolean(&c,"enabled")?}
+    },_=>return None,
+   };
+   Some((SettingsRequest::Review{binding,review:SettingsReview{view_id,revision,request_id:request_id.into(),command}},Some(raw)))
+  },_=>None,
+ }
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) roles:BTreeSet<String>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct SettingsCapabilities{pub(crate) add:bool,pub(crate) edit:bool,pub(crate) delete:bool,pub(crate) roles:bool}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revision:u64,pub(crate) profiles:BTreeMap<String,SettingsProfile>,pub(crate) capabilities:SettingsCapabilities}
+impl SettingsProjection{
+ fn valid(&self)->bool{
+  safe_id(&self.view_id)&&safe_revision(self.revision)&&self.profiles.len()<=64&&
+   (!self.capabilities.add||self.profiles.len()<64)&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v)))
+ }
+ fn matches(&self,r:&SettingsReview)->bool{
+  if self.view_id!=r.view_id||self.revision!=r.revision{return false}
+  match &r.command{
+   SettingsCommand::AddProfile=>self.capabilities.add,
+   SettingsCommand::EditProfile{profile_id,profile_revision}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
+   SettingsCommand::DeleteProfile{profile_id,profile_revision}=>self.capabilities.delete&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
+   SettingsCommand::SetRole{profile_id,profile_revision,role,enabled}=>self.capabilities.roles&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision&&p.roles.contains(role)!=*enabled),
+  }
+ }
+}
+/// One physical document, one binding, one outstanding operation. Clear or
+/// retirement cannot rearm a consumed view; only a strictly newer real
+/// snapshot after explicit host read/return may grant FORM handoff controls.
+pub(crate) struct SettingsGate{
+ binding:String,ready:bool,retired:bool,read_offered:bool,reading:bool,last:u64,projection:Option<SettingsProjection>,review:Option<SettingsReview>,seen:BTreeSet<String>,
+}
+impl SettingsGate{
+ pub(crate) fn new(binding:String)->Option<Self>{valid_settings_binding(&binding).then(||Self{binding,ready:false,retired:false,read_offered:false,reading:false,last:0,projection:None,review:None,seen:BTreeSet::new()})}
+ pub(crate) fn binding(&self)->&str{&self.binding}
+ pub(crate) fn ready(&mut self)->bool{if self.retired||self.ready{return false}self.ready=true;true}
+ pub(crate) fn retired(&self)->bool{self.retired}
+ pub(crate) fn last(&self)->u64{self.last}
+ pub(crate) fn offer(&mut self,r:&SettingsRequest)->bool{
+  if self.retired||!self.ready||r.binding()!=self.binding||self.reading||self.review.is_some(){return false}
+  match r{
+   SettingsRequest::Read{..}=>{if self.read_offered{return false}self.read_offered=true;self.projection=None;self.reading=true;true},
+   SettingsRequest::Review{review,..}=>{
+    if self.seen.len()>=256||self.seen.contains(&review.request_id)||!self.projection.as_ref().is_some_and(|p|p.matches(review)){return false}
+    self.projection=None;self.seen.insert(review.request_id.clone());self.review=Some(review.clone());true
+   }
+  }
+ }
+ pub(crate) fn can_publish(&self,p:&SettingsProjection)->bool{!self.retired&&self.ready&&self.reading&&self.review.is_none()&&p.valid()&&p.revision>self.last}
+ pub(crate) fn publish(&mut self,p:SettingsProjection)->bool{
+  if !self.can_publish(&p){return false}self.reading=false;self.last=p.revision;self.projection=Some(p);true
+ }
+ pub(crate) fn review_current(&self,r:&SettingsReview)->bool{!self.retired&&self.review.as_ref()==Some(r)}
+ pub(crate) fn review_ended(&mut self,r:&SettingsReview)->bool{
+  if !self.review_current(r){return false}self.review=None;self.reading=true;true
+ }
+ pub(crate) fn clear(&mut self,revision:u64)->bool{
+  if self.retired||!safe_revision(revision)||revision<self.last{return false}
+  self.last=revision;self.projection=None;self.reading=false;self.review=None;true
+ }
+ pub(crate) fn retire(&mut self){self.retired=true;self.ready=false;self.reading=false;self.projection=None;self.review=None}
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ fn bind()->String{"a".repeat(64)}
+ fn request(kind:&str)->String{format!(r#"{{"version":1,"type":"agent.settings.owner.request","binding":"{}","intent":{{"version":1,"type":"agent.settings.review","viewId":"view-a","expectedRevision":3,"requestId":"11111111-1111-4111-8111-111111111111","command":{kind}}}}}"#,bind())}
+ fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,roles:BTreeSet::from(["researcher".into()])})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true}}}
+ fn read()->SettingsRequest{SettingsRequest::Read{binding:bind()}}
+ #[test]fn asset_namespace_is_exclusive(){
+  assert_eq!(classify_settings_asset("GET",SETTINGS_ENTRY,None,0),Some("settings/settings.html"));
+  for path in ["/browser.html","/settings/browser.html","/settings/../main.js","/settings/chunk-a12345.js","/settings/icons/../x.svg","/settings/api/preview/agent/settings","/settings/settings/settings.html"]{assert!(classify_settings_asset("GET",path,None,0).is_none(),"{path}")}
+  assert!(classify_settings_asset("POST",SETTINGS_ENTRY,None,0).is_none());assert!(classify_settings_asset("GET",SETTINGS_ENTRY,Some("x"),0).is_none());
+  assert!(super::super::classify("GET",SETTINGS_ENTRY,None,false,false,0).is_none());
+  assert_eq!(classify_settings_asset("GET","/settings/chunk-ABCDEFGH.js",None,0),Some("settings/chunk-ABCDEFGH.js"));
+ }
+ #[test]fn exact_wire_rejects_duplicate_extra_paths_and_generic_commands(){
+  for c in [r#"{"kind":"add_profile"}"#,r#"{"kind":"edit_profile","profileId":"profile-1","profileRevision":7}"#,r#"{"kind":"delete_profile","profileId":"profile-1","profileRevision":7}"#,r#"{"kind":"set_role","profileId":"profile-1","profileRevision":7,"role":"researcher","enabled":false}"#]{
+   let w=request(c);let (_,raw)=parse_settings_request(w.as_bytes()).unwrap();assert!(raw.unwrap().ends_with(b"}"));
+  }
+  for c in [r#"{"kind":"add_profile","kind":"add_profile"}"#,r#"{"kind":"edit_profile","profileId":"../x","profileRevision":7}"#,r#"{"kind":"add_profile","program":"/private"}"#,r#"{"kind":"set_role","profileId":"profile-1","profileRevision":7,"role":"researcher","enabled":false,"approved":true}"#,r#"{"kind":"answer_permission","reviewId":"x"}"#,r#"{"kind":"set_resource","resourceId":"x"}"#,r#"{"kind":"edit_profile","profileId":"profile-1","profileRevision":9007199254740992}"#]{assert!(parse_settings_request(request(c).as_bytes()).is_none(),"{c}")}
+  let w=request(r#"{"kind":"add_profile"}"#);
+  for bad in [w.replace("viewId",r"view\u0049d"),w.replace("expectedRevision\":3","expectedRevision\":03"),w.replace("4111","1111"),w.replace(&bind(),&"0".repeat(64)),w.replace("\"intent\":","\"scope\":\"x\",\"intent\":"),w.replace("agent.settings.review","agent.settings.commit")]{assert!(parse_settings_request(bad.as_bytes()).is_none(),"{bad}")}
+ }
+ #[test]fn current_binding_revision_role_and_unique_view_consumption(){
+  let mut g=SettingsGate::new(bind()).unwrap();assert!(!g.offer(&read()));assert!(g.ready());assert!(!g.ready());
+  assert!(!g.offer(&SettingsRequest::Read{binding:"b".repeat(64)}));assert!(g.offer(&read()));assert!(!g.offer(&read()));assert!(g.publish(projection(3)));
+  let valid=request(r#"{"kind":"set_role","profileId":"profile-1","profileRevision":7,"role":"researcher","enabled":false}"#);
+  let (r,_)=parse_settings_request(valid.as_bytes()).unwrap();
+  for bad in [valid.replace("expectedRevision\":3","expectedRevision\":2"),valid.replace("profileRevision\":7","profileRevision\":8"),valid.replace("false","true"),valid.replace("view-a","view-b"),valid.replace(&bind(),&"c".repeat(64))]{
+   assert!(!g.offer(&parse_settings_request(bad.as_bytes()).unwrap().0));
+  }
+  assert!(g.offer(&r));assert!(!g.offer(&r));assert!(!g.offer(&read()));assert!(!g.publish(projection(4)));
+  let SettingsRequest::Review{review,..}=r.clone()else{unreachable!()};
+  let mut other=review.clone();other.request_id="22222222-2222-4222-8222-222222222222".into();assert!(!g.review_ended(&other));assert!(g.review_ended(&review));assert!(!g.review_ended(&review));
+  assert!(!g.publish(projection(3)));assert!(g.publish(projection(4)));assert!(!g.offer(&r));
+  assert!(g.clear(4));assert!(!g.offer(&r));assert!(!g.offer(&read()));assert!(!g.publish(projection(4)));g.retire();assert!(g.retired());assert!(!g.ready());assert!(!g.offer(&read()));assert!(!g.publish(projection(5)));
+ }
+ #[test]fn read_only_and_unavailable_are_never_edit_authority(){
+  let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());
+  let mut v=projection(3);v.capabilities=SettingsCapabilities{add:false,edit:false,delete:false,roles:false};assert!(g.publish(v));
+  let (r,_)=parse_settings_request(request(r#"{"kind":"add_profile"}"#).as_bytes()).unwrap();assert!(!g.offer(&r));assert!(!g.offer(&read()));assert!(g.clear(4));assert!(!g.offer(&r));
+ }
+}

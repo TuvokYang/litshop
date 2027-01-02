@@ -9,6 +9,7 @@ use litshop_rpc::native_webview_library::{NativeLibrarySelectionReceipt,Admitted
 pub(crate) struct NativePresentedReaderSnapshot{
     owner:String,view_revision:u64,item_id:String,item_revision:String,
     choices:Vec<ReaderHostDocument>,truncated:bool,
+    #[serde(skip_serializing_if="Option::is_none")]default_handle:Option<String>,
 }
 #[derive(Clone,Copy,Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -32,26 +33,54 @@ impl NativePresentedReaderRequest{
         Ok(request)
     }
 }
-fn exact_projection(lib:&Library,receipt:&NativeLibrarySelectionReceipt)->Result<(Vec<(Location,ReaderSourceWitness)>,bool)>{
+fn selected_manifest(lib:&Library,receipt:&NativeLibrarySelectionReceipt)->Result<UnitManifest>{
     receipt.verify_current(lib.root())?;
-    let manifest=lib.load(receipt.item_id())?;
-    ensure!(!manifest.deleted&&manifest.id==receipt.item_id()&&manifest.revision==receipt.item_revision()
-        &&manifest.attachments.len()==receipt.attachment_count() as usize,"Presented library source changed");
+    let m=lib.load(receipt.item_id())?;
+    ensure!(!m.deleted&&m.id==receipt.item_id()&&m.revision==receipt.item_revision()
+        &&m.attachments.len()==receipt.attachment_count() as usize,"Presented library source changed");
+    receipt.verify_current(lib.root())?;Ok(m)
+}
+fn safe_label(label:&str)->bool{
+    !label.trim().is_empty()&&label!="."&&label!=".."&&!label.contains(['/','\\'])
+        &&!label.chars().any(char::is_control)&&label.len()<=512
+}
+fn document_choices(manifest:&UnitManifest)->(Vec<(Location,ReaderSourceWitness)>,bool){
     let mut targets=vec![];let mut truncated=false;
     for attachment in &manifest.attachments{
-        let Some(location)=initial_location(&manifest,attachment)else{continue};
-        // Do not treat a count or a title as the source. Capture the actual
-        // exact manifest attachment. No body hash is claimed at this point:
-        // existing native open does its real physical verification on demand.
-        let Ok(witness)=ReaderSourceWitness::capture(&manifest,&location)else{continue};
-        let label=display_untrusted(&location.title,120);
-        if label.trim().is_empty()||label=="."||label==".."||label.contains(['/','\\'])
-            ||label.chars().any(char::is_control)||label.len()>512{continue}
+        let Some(location)=initial_location(manifest,attachment)else{continue};
+        let Ok(witness)=ReaderSourceWitness::capture(manifest,&location)else{continue};
+        if !safe_label(&display_untrusted(&location.title,120)){continue}
         if targets.len()==MAX_DOCUMENT_CHOICES{truncated=true;break}
         targets.push((location,witness));
     }
-    receipt.verify_current(lib.root())?;
-    Ok((targets,truncated))
+    (targets,truncated)
+}
+#[cfg(test)]
+fn exact_projection(lib:&Library,receipt:&NativeLibrarySelectionReceipt)->Result<(Vec<(Location,ReaderSourceWitness)>,bool)>{
+    let m=selected_manifest(lib,receipt)?;
+    Ok(document_choices(&m))
+}
+/// Ordinary plain/rich notes use the existing native editor. Evidence and
+/// reader-assistant notes have dedicated specialized paths and are not
+/// admitted through a generic note editor target.
+fn presented_note_targets(m:&UnitManifest)->impl Iterator<Item=(String,NoteWitness)>+'_{
+    m.notes.iter().filter(|n|n.evidence.is_none()&&n.reader_assistant.is_none()).map(|note|{
+        let heading=note.text.lines().find(|s|!s.trim().is_empty()).unwrap_or("Note");
+        let bounded: String=heading.chars().take(120).collect();
+        let label=display_untrusted(&bounded.replace(['/','\\']," "),100);
+        let label=if safe_label(&label){label}else{"Note".into()};
+        (label,NoteWitness{unit:m.id.clone(),revision:m.revision,note:note.clone()})
+    })
+}
+/// Uniform guard of all target variants both before and after the physical
+/// one-use takeover. No wire value can identify an actual source by path.
+fn verify_target(target:&Target,m:&UnitManifest)->Result<()>{
+    match target{
+        Target::Reference(witness)=>witness.verify(m),
+        Target::Document{location,witness}=>witness.verify_location(m,location),
+        Target::Note(witness)=>witness.verify(m),
+        _=>anyhow::bail!("Native literature target unavailable"),
+    }
 }
 
 /// Augment only the actual corresponding detail transport response; the
@@ -77,6 +106,10 @@ fn bind_projection_to_reply(receipt:&NativeLibrarySelectionReceipt,projection:&N
         &&detail.pointer("/summary/revision").and_then(|v|v.as_str())==Some(revision.as_str())
         &&detail.get("attachments").and_then(|v|v.as_u64())==Some(u64::from(receipt.attachment_count())),
         "Native reader response changed");
+    let note_count=detail.get("notes").and_then(|v|v.as_u64()).context("Native note count unavailable")?;
+    let notes=projection.choices.iter().filter(|c|c.kind==ReaderKind::RichNote).count() as u64;
+    ensure!(notes<=note_count&&(projection.choices.len() as u64-notes)<=u64::from(receipt.attachment_count()),
+        "Native reader children changed");
     snapshot.insert("nativeReader".into(),serde_json::to_value(projection)?);
     ensure!(serde_json::to_vec(&serde_json::Value::Object(snapshot.clone()))?.len()<=MAX_SNAPSHOT,"Native reader view exceeds bound");
     let bytes=serde_json::to_vec(&message)?;
@@ -95,18 +128,28 @@ impl NativePresentedReader{
         let mut host=NativeReaderHost::attach(w,window,cx)?;
         let state=ReaderState::observe(w,window,cx);
         if !state.available()||state.dirty()||state.saving(){return Ok(None)}
-        let (sources,truncated)=exact_projection(w.lib()?,&receipt)?;
-        if sources.is_empty(){return Ok(None)}
+        let m=selected_manifest(w.lib()?,&receipt)?;
+        let (sources,mut truncated)=document_choices(&m);
         let mut targets=BTreeMap::new();let mut aliases=BTreeMap::new();let mut choices=vec![];
         for (location,witness) in sources{
             let alias=host.ledger.alias(&mut aliases,format!("presented:{}:{}",receipt.read_view_revision(),location.key()));
             choices.push(ReaderHostDocument{handle:alias.to_string(),title:display_untrusted(&location.title,120),kind:location_kind(&location)});
             ensure!(targets.insert(alias,Target::Document{location,witness}).is_none(),"Ambiguous native attachment choice");
         }
+        if w.rich_note.is_none(){
+            for (label,note) in presented_note_targets(&m){
+                if choices.len()==MAX_DOCUMENT_CHOICES{truncated=true;break}
+                let alias=host.ledger.alias(&mut aliases,format!("presented-note:{}:{}",receipt.read_view_revision(),note.note.id));
+                choices.push(ReaderHostDocument{handle:alias.to_string(),title:label,kind:ReaderKind::RichNote});
+                ensure!(targets.insert(alias,Target::Note(note)).is_none(),"Ambiguous native note choice");
+            }
+        }
+        let default=host.ledger.alias(&mut aliases,format!("presented-default:{}:{}",receipt.read_view_revision(),m.id));
+        ensure!(targets.insert(default,Target::Reference(DefaultReferenceWitness::capture(&m))).is_none(),"Ambiguous native literature reference");
         receipt.verify_current(&w.root)?;
         let revision=host.ledger.publish(state,targets,aliases)?;
         let snapshot=NativePresentedReaderSnapshot{owner:host.ledger.owner.to_string(),view_revision:revision,
-            item_id:receipt.item_id().into(),item_revision:receipt.item_revision().to_string(),choices,truncated};
+            item_id:receipt.item_id().into(),item_revision:receipt.item_revision().to_string(),choices,truncated,default_handle:Some(default.to_string())};
         Ok(Some((Self{host,receipt},snapshot)))
     }
     /// Before posting the exact read reply to the same current native
@@ -140,20 +183,19 @@ impl NativePresentedReader{
             command:ReaderHostCommand::Open{target:request.target.clone()}};
         let mut held=self.host.ledger.take(&ledger_request,&state)?;
         let target=canonical_uuid(&request.target).and_then(|id|held.targets.remove(&id)).context("Native attachment choice retired")?;
-        let Target::Document{location,witness}=target else{anyhow::bail!("Native attachment choice unavailable")};
-        let manifest=w.lib()?.load(&location.unit)?;
-        witness.verify_location(&manifest,&location)?;
+        let manifest=w.lib()?.load(self.receipt.item_id())?;
+        verify_target(&target,&manifest)?;
         ensure!(manifest.id==self.receipt.item_id()&&manifest.revision==self.receipt.item_revision()
             &&manifest.attachments.len()==self.receipt.attachment_count() as usize,"Presented library source changed");
         self.receipt.verify_current(&w.root)?;
-        Ok(PreparedPresentedReaderOpen{host:self.host,receipt:self.receipt,state,location,witness})
+        Ok(PreparedPresentedReaderOpen{host:self.host,receipt:self.receipt,state,target})
     }
 }
 /// Exact reviewed native input awaiting the enclosing host's *actual*
 /// one-use physical surface admission. This is not an IPC/owner permit.
 pub(crate) struct PreparedPresentedReaderOpen{
     host:NativeReaderHost,receipt:NativeLibrarySelectionReceipt,state:ReaderState,
-    location:Location,witness:ReaderSourceWitness,
+    target:Target,
 }
 impl PreparedPresentedReaderOpen{
     /// Immediately after the real transport admits the same surface job,
@@ -166,10 +208,10 @@ impl PreparedPresentedReaderOpen{
             "Native attachment owner inactive");
         let state=ReaderState::observe(w,window,cx);
         ensure!(state==self.state&&state.available()&&!state.dirty()&&!state.saving(),"Native attachment owner changed");
-        let manifest=w.lib()?.load(&self.location.unit)?;
-        self.witness.verify_location(&manifest,&self.location)?;
+        let manifest=w.lib()?.load(self.receipt.item_id())?;
+        verify_target(&self.target,&manifest)?;
         let selection=self.receipt.claim(&w.root)?;
-        Ok(AdmittedPresentedReaderOpen{host:self.host,selection,state,location:self.location,witness:self.witness})
+        Ok(AdmittedPresentedReaderOpen{host:self.host,selection,state,target:self.target})
     }
 }
 /// Move-only native admission. The actual physical host still owns conceal
@@ -177,7 +219,7 @@ impl PreparedPresentedReaderOpen{
 /// file. The physical host must not issue it on the ordinary Browser path.
 pub(crate) struct AdmittedPresentedReaderOpen{
     host:NativeReaderHost,selection:AdmittedNativeLibrarySelection,state:ReaderState,
-    location:Location,witness:ReaderSourceWitness,
+    target:Target,
 }
 impl AdmittedPresentedReaderOpen{
     /// Trusted future physical host call only, following successful real
@@ -191,13 +233,22 @@ impl AdmittedPresentedReaderOpen{
         let now=ReaderState::observe(w,window,cx);
         ensure!(now==self.state&&now.available()&&!now.dirty()&&!now.saving(),"Native attachment owner changed");
         self.selection.verify_library(&w.root)?;
-        let manifest=w.lib()?.load(&self.location.unit)?;
-        self.witness.verify_location(&manifest,&self.location)?;
+        let manifest=w.lib()?.load(self.selection.item_id())?;
+        verify_target(&self.target,&manifest)?;
         ensure!(manifest.id==self.selection.item_id()&&manifest.revision==self.selection.item_revision()
             &&manifest.attachments.len()==self.selection.attachment_count() as usize,"Presented library source changed");
-        // There is no intent-selected local path, file ID or default
-        // attachment. Real native loader chooses only the held exact one.
-        w.navigate_location_host_checked(self.location,self.witness,cx)
+        // Every target is selected through its exact owner alias. The native
+        // last-view/default routine is the only code choosing a default
+        // attachment (and the existing loader revalidates actual bytes).
+        match self.target{
+            Target::Reference(_)=>w.open_literature_last_view(manifest,cx),
+            Target::Document{location,witness}=>w.navigate_location_host_checked(location,witness,cx),
+            Target::Note(note)=>{
+                ensure!(w.guard_switch(cx)&&w.rich_note.is_none(),"Native note requires owner action");
+                w.open_compact_note(manifest,note.note,window,cx)
+            },
+            _=>anyhow::bail!("Native literature target unavailable"),
+        }
     }
 }
 
@@ -242,6 +293,27 @@ mod tests{
         Ok(())
     }
     #[test]
+    fn real_reference_and_note_witnesses_are_exact_and_metadata_fallback_is_valid()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().canonicalize()?.join("library");let mut lib=Library::open(&root)?;
+        let id=lib.create("Reference with no readable attachment")?;
+        lib.add_note(&id,"A plain note / label")?;
+        let m=lib.load(&id)?;
+        let reference=Target::Reference(DefaultReferenceWitness::capture(&m));
+        // A literature reference exists even without a readable attachment:
+        // native open_literature_last_view supplies the metadata fallback.
+        assert!(document_choices(&m).0.is_empty());verify_target(&reference,&m)?;
+        let choices:Vec<_>=presented_note_targets(&m).collect();assert_eq!(choices.len(),1);
+        assert!(safe_label(&choices[0].0));
+        let note=Target::Note(choices[0].1.clone());verify_target(&note,&m)?;
+        let mut changed=m.clone();changed.notes[0].sha256="0".repeat(64);
+        assert!(verify_target(&note,&changed).is_err());
+        let path=t.path().join("later.md");std::fs::write(&path,b"# Later")?;lib.add_attachment(&id,&path)?;
+        let latest=lib.load(&id)?;assert!(verify_target(&reference,&latest).is_err());assert!(verify_target(&note,&latest).is_err());
+        let reference=Target::Reference(DefaultReferenceWitness::capture(&latest));verify_target(&reference,&latest)?;
+        let mut forged=latest.clone();forged.attachments[0].sha256="0".repeat(64);
+        assert!(verify_target(&reference,&forged).is_err());Ok(())
+    }
+    #[test]
     fn exact_native_reader_projection_only_augments_its_actual_selected_read_reply()->Result<()>{
         let t=tempfile::tempdir()?;let root=t.path().canonicalize()?.join("library");let mut lib=Library::open(&root)?;
         let item=lib.create("Exact receipt")?;
@@ -256,7 +328,7 @@ mod tests{
         let (sources,truncated)=exact_projection(&lib,&receipt)?;
         let projection=NativePresentedReaderSnapshot{owner:Uuid::new_v4().to_string(),view_revision:1,
             item_id:item.clone(),item_revision:revision.to_string(),choices:sources.iter().map(|(location,_)|
-                ReaderHostDocument{handle:Uuid::new_v4().to_string(),title:location.title.clone(),kind:location_kind(location)}).collect(),truncated};
+                ReaderHostDocument{handle:Uuid::new_v4().to_string(),title:location.title.clone(),kind:location_kind(location)}).collect(),truncated,default_handle:None};
         let augmented=bind_projection_to_reply(&receipt,&projection,&serde_json::to_vec(&reply)?)?;
         let mut received:serde_json::Value=serde_json::from_slice(&augmented)?;
         assert_eq!(received["snapshot"]["nativeReader"]["itemId"],item);

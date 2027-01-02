@@ -17,6 +17,8 @@ import type { CoordinatorHistorySnapshot, TaskHistorySnapshot } from '../../../.
 import { appendStandaloneHistory, type StandaloneHistory } from '../../../../src/chat-history-assembly.js';
 import { matchHandoffNavigation, matchHandoffDetail, type HandoffHistory, type HandoffQuery, type HandoffNavigation, type HandoffDetailQuery } from '../../../../src/handoff-presentation.js';
 import type { NotificationCategory, NotificationSource } from '../../../../src/browser-notifications.js';
+import {NativeReaderStore} from '../native-reader';
+import type {LibraryReferenceActivation} from '../library/library-store';
 
 type ProjectIndexPage=ProjectPage&{readonly nextToken?:string};
 type NativeProjectRead=BrowserCapabilities&{readonly researchPagination?:true};
@@ -38,6 +40,7 @@ const selectionKey='litshop-preview-selection-v1';
 export class BrowserWorkbenchStore {
  private readonly backend=inject(BROWSER_READ_HOST);
  private readonly nativeTask=inject(NATIVE_TASK_OWNER,{optional:true});
+ private readonly nativeReader=inject(NativeReaderStore,{optional:true});
  private readonly nativeRefresh=inject(NativeTaskRefreshBus,{optional:true});
  private refreshWanted=false;
  private refreshTimer?:ReturnType<typeof setTimeout>;
@@ -80,7 +83,9 @@ export class BrowserWorkbenchStore {
 
  readonly mode=this.liveMode.asReadonly();
  readonly caps=this.capabilities.asReadonly();
- readonly busy=computed(()=>!!this.settingsLease()||this.requestBusy()||!!this.nativeTask?.pending()||this.mode()==='library'&&this.library.status()==='loading');
+ readonly busy=computed(()=>!!this.settingsLease()||this.requestBusy()||!!this.nativeTask?.pending()||this.mode()==='library'&&(this.library.status()==='loading'||!!this.nativeReader?.opening()));
+ readonly canOpenReference=computed(()=>this.mode()==='library'&&this.caps()?.libraryTree===true&&
+  this.nativeReader?.connected()===true&&typeof (this.backend as {selectItemFromUser?:unknown}).selectItemFromUser==='function');
  readonly locale=this.currentLocale.asReadonly();
  readonly libraryScopes=computed(()=>[{epoch:this.libraryEpoch(),message:this.libraryProjection()}]);
  readonly libraryStatus=this.library.status;
@@ -259,7 +264,7 @@ export class BrowserWorkbenchStore {
  }
  async start():Promise<void>{if(this.started||this.closed)return;this.started=true;const saved=this.savedSelection();await this.switchMode(saved?.mode??'library',saved);}
  async switchMode(mode:BrowserMode,restore?:PreviewSelection,restoreDepth=0):Promise<void>{
-  if(this.closed||this.settingsLease()||this.nativeTask?.pending()||this.nativeTask&&!this.nativeTask.unbind())return;
+  if(this.closed||this.settingsLease()||this.nativeTask?.pending()||this.nativeReader?.opening()||this.nativeTask&&!this.nativeTask.unbind())return;
   const previous=this.openedMode;this.openedMode=mode;
   this.stopBoardPoll();this.active?.abort();this.library.suspend();this.libraryEpoch.update(n=>n+1);this.libraryProjection.set(null);
   this.retireResearch();this.projectPage.set(null);this.projectDepth.set(0);this.projectPageAuthority=false;this.chatPage.set(null);this.capabilities.set(null);this.liveMode.set(mode);
@@ -298,6 +303,14 @@ export class BrowserWorkbenchStore {
   if(this.closed||this.settingsLease()||this.mode()!=='library'||shownEpoch!==this.libraryEpoch()||message?.type!=='library.snapshot'||this.busy())return false;
   const command=matchLibraryIntent(message.snapshot,intent);if(!command||command.kind==='review_field')return false;
   this.library.send(intent);return true;
+ }
+ libraryReference(activation:LibraryReferenceActivation,shownEpoch:number):boolean{
+  const message=this.libraryProjection();
+  if(this.closed||this.settingsLease()||!this.canOpenReference()||!activation.event.isTrusted||
+    shownEpoch!==this.libraryEpoch()||message?.type!=='library.snapshot'||this.busy())return false;
+  const command=matchLibraryIntent(message.snapshot,activation.intent);
+  if(command?.kind!=='select_item')return false;
+  this.library.send(activation.intent,activation.event);return true;
  }
  previousLibrary(expectedRevision:number,shownEpoch:number):boolean{
   return !this.closed&&this.mode()==='library'&&!this.busy()&&shownEpoch===this.libraryEpoch()

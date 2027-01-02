@@ -13,6 +13,7 @@ const iconNames = ['search', 'research', 'lit-unit', 'add', 'compose', 'attachme
 type IconName = typeof iconNames[number];
 type IconUrls = Readonly<Record<IconName, string>>;
 
+export interface LibraryReferenceActivation {readonly intent:LibraryIntent;readonly event:Event}
 export interface LibraryRow {
   key: string;
   id: string;
@@ -96,6 +97,10 @@ export class LibraryStore {
   private readonly scopeEpoch = signal(0);
   private readonly iconBase = signal(defaultIconBase);
   private readonly sent = new Subject<LibraryIntent>();
+  private readonly referenceSent = new Subject<LibraryReferenceActivation>();
+  private readonly nativeReferenceMode = signal(false);
+  readonly references = this.referenceSent.asObservable();
+  setNativeReferenceMode(value:boolean):void{this.nativeReferenceMode.set(value);}
   private readonly menu = signal(false);
   private readonly busyState = signal(false);
   private readonly previousRevision = signal<number|null>(null);
@@ -164,7 +169,7 @@ export class LibraryStore {
 
   closeMenu(): void { this.menu.set(false); }
 
-  dispatch(action: PresentedLibraryCommand): void {
+  dispatch(action: PresentedLibraryCommand,event?:Event): void {
     // Reject even an old detached control with a reused revision after library.clear.
     if (this.busy() || this.state() !== action.from) return;
     const intent: LibraryIntent = {
@@ -173,6 +178,11 @@ export class LibraryStore {
     };
     if (!matchLibraryIntent(action.from, intent)) return;
     this.closeMenu();
-    this.sent.next(intent);
+    // A native reference activation is local, not a serialized LibraryIntent
+    // extension. Ordinary hosts and synthetic/programmatic selection keep
+    // the existing metadata-only intent. Do not emit both paths.
+    if(intent.command.kind==='select_item'&&this.nativeReferenceMode()&&event?.isTrusted===true)
+      this.referenceSent.next({intent,event});
+    else this.sent.next(intent);
   }
 }

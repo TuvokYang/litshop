@@ -21,7 +21,7 @@
       <button type="button" class="lit-row" role="option" [class.selected]="item.selected"
               [attr.aria-selected]="item.selected" [title]="item.title" [attr.aria-disabled]="store.busy()"
               [attr.data-library-item]="item.id" [attr.data-library-revision]="item.revision"
-              (click)="store.dispatch(select)"><ng-container [ngTemplateOutlet]="rowTitle" /></button>
+              (click)="store.dispatch(select,$event)"><ng-container [ngTemplateOutlet]="rowTitle" /></button>
     } @else {
       <div class="lit-row" role="option" [class.selected]="item.selected"
            [attr.aria-selected]="item.selected" [title]="item.title"

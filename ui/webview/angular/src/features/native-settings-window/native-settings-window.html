@@ -1,0 +1,17 @@
+@let en=owner.locale()==='en-US';
+@if(owner.snapshot();as snapshot){
+ @for(epoch of [owner.epoch()];track epoch){
+  <lit-agent-settings-panel [ownerChannel]="true" [nativeFormOwner]="true" [message]="snapshot"
+   (nativeIntent)="owner.request($event.intent,$event.activation,epoch)"/>
+ }
+}@else {
+ <div class="native-settings-window-status" role="status">
+  @switch(owner.phase()){
+   @case('waiting'){ {{en?'Waiting for settings…':'等待配置…'}} }
+   @case('reading'){ {{en?'Loading settings…':'加载配置中…'}} }
+   @case('handoff'){ {{en?'Opening the native form…':'正在打开原生配置…'}} }
+   @case('retired'){ {{en?'Settings view closed':'配置视图已关闭'}} }
+   @default { {{en?'Settings unavailable':'配置暂不可用'}} }
+  }
+ </div>
+}

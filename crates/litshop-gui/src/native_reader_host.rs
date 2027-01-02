@@ -23,7 +23,7 @@ fn canonical_uuid(value:&str)->Option<Uuid>{
 #[serde(rename_all="snake_case")]
 enum ReaderKind{Pdf,Publication,Epub,Media,RichNote,EditableText}
 fn attachment_kind(a:&litshop_core::Attachment)->Option<ReaderKind>{
-    if a.media_type=="application/pdf"{Some(ReaderKind::Pdf)}
+    if crate::reader_view_memory::pdf_candidate(a){Some(ReaderKind::Pdf)}
     else if crate::html_attachment::is_html(&a.media_type,&a.file_name)||crate::publication_ui::is_markdown(&a.media_type,&a.file_name){Some(ReaderKind::Publication)}
     else if a.media_type=="application/epub+zip"||a.file_name.to_ascii_lowercase().ends_with(".epub"){Some(ReaderKind::Epub)}
     else{None}
@@ -133,8 +133,24 @@ pub(super) struct ReaderHostSnapshot{
     version:u8,owner:String,view_revision:u64,available:bool,
     tabs:Vec<ReaderHostTab>,documents:Vec<ReaderHostDocument>,documents_truncated:bool,can_pick_editable_text:bool,
 }
+/// The exact selected literature row, not a guessed first attachment. The
+/// native reader's device-local saved view and verified fallback policy
+/// choose the actual readable attachment only after physical takeover.
+#[derive(Clone)]
+struct DefaultReferenceWitness{unit:String,revision:u64,attachments:Vec<litshop_core::Attachment>,deltas:Vec<litshop_core::Delta>}
+impl DefaultReferenceWitness{
+    fn capture(m:&UnitManifest)->Self{
+        Self{unit:m.id.clone(),revision:m.revision,attachments:m.attachments.clone(),deltas:m.deltas.clone()}
+    }
+    fn verify(&self,m:&UnitManifest)->Result<()>{
+        ensure!(!m.deleted&&m.id==self.unit&&m.revision==self.revision
+            &&m.attachments==self.attachments&&m.deltas==self.deltas,"Native literature reference changed");
+        Ok(())
+    }
+}
 #[derive(Clone)]
 enum Target{
+    Reference(DefaultReferenceWitness),
     Document{location:Location,witness:ReaderSourceWitness},
     Note(NoteWitness),
     Tab{location:Location,witness:Option<ReaderSourceWitness>},

@@ -55,7 +55,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     this.listener = listener;
     return () => this.close();
   }
-  send(message: LibraryIntent | { version: 1; type: 'library.ready' }): void {
+  send(message: LibraryIntent | { version: 1; type: 'library.ready' },activation?:Event): void {
     if (this.closed || !this.listener) return;
     if (message.type === 'library.ready') {
       if (this.started) return;
@@ -81,7 +81,7 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
       }
       case 'select_item': {
         const row = this.snapshot.items.find(item => item.id === command.itemId && item.revision === command.expectedRevision);
-        if (row) void this.work(signal => this.select(signal, row));
+        if (row) void this.work(signal => this.select(signal, row,activation));
         break;
       }
       // Existing preview has no metadata writer.
@@ -270,8 +270,13 @@ export class ReadOnlyLibraryPort implements LibraryOwnerPort {
     else this.project();
     if (this.current(signal) && itemId && !item) this.errorState.set('library-reload-reset');
   }
-  private async select(signal: AbortSignal, row: LibraryItemSummary): Promise<void> {
-    const response = await this.backend.selectItem(row, signal, this.resultState().root);
+  /** A trusted DOM Event remains a local object. It is never forwarded in
+   * an HTTP/RPC body, persisted or reused for automatic page selection. */
+  private async select(signal: AbortSignal, row: LibraryItemSummary,activation?:Event): Promise<void> {
+    const host=this.backend as BrowserReadHost&{selectItemFromUser?: (row:LibraryItemSummary,signal:AbortSignal,requireSealed:boolean,event:Event)=>Promise<LibraryHostMessage>};
+    const response = this.caps?.libraryTree===true&&activation?.isTrusted===true&&typeof host.selectItemFromUser==='function'
+      ?await host.selectItemFromUser(row,signal,this.resultState().root,activation)
+      :await this.backend.selectItem(row, signal, this.resultState().root);
     if (!this.current(signal)) return;
     if (response.type !== 'library.snapshot' || !response.snapshot.detail) throw Error('Missing owner detail');
     this.project(response.snapshot.detail, response.snapshot.locale);
