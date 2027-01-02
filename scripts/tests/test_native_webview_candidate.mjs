@@ -23,16 +23,18 @@ test('native Windows x64 build only, prepare-only platform-independent',()=>{
  assert.throws(()=>validatePlatform('build','linux','x64'),/prepare-only/);
  assert.throws(()=>validatePlatform('build','win32','arm64'),/Windows x64/);
 });
-test('fixed three AOT owners, distinct UTF-8 closure manifests, no cargo in preparation plan',()=>{
+test('fixed five AOT owners, distinct UTF-8 closure manifests, no cargo in preparation plan',()=>{
  const plan=planCandidate(root,candidate,parseArgs(['--prepare-only']),'node-fixture');
  assert.equal(plan.node,'node-fixture');assert.equal(plan.cargoArgs,undefined);assert.equal(plan.checker,undefined);
- assert.deepEqual(plan.owners.map(x=>x.configuration),['production,native-workbench-owner','production,native-settings-window-owner','production,native-reader-assistant-owner']);
- assert.deepEqual(plan.owners.map(x=>x.manifestArgs.at(-1)),[path.join(plan.owners[0].output,'browser'),'--settings','--reader-assistant']);
- assert.equal(new Set(plan.owners.map(x=>x.manifest)).size,3);
+ assert.deepEqual(plan.owners.map(x=>x.configuration),['production,native-workbench-owner','production,native-settings-window-owner','production,native-archived-task-owner','production,native-reader-assistant-owner','production,native-add-agent-owner']);
+ assert.deepEqual(plan.owners.map(x=>x.manifestArgs.at(-1)),[path.join(plan.owners[0].output,'browser'),'--settings','--archived-task','--reader-assistant','--add-agent']);
+ assert.equal(new Set(plan.owners.map(x=>x.manifest)).size,5);
  for(const owner of plan.owners){assert(owner.dist.startsWith(candidate+path.sep));assert(owner.manifest.startsWith(candidate+path.sep));assert.equal(owner.buildArgs.at(-1),owner.output);}
- assert.equal(Object.keys(plan.env).length,6);assert.equal(plan.env.LITSHOP_APPROVED_WEBVIEW_DIST,plan.owners[0].dist);
+ assert.equal(Object.keys(plan.env).length,10);assert.equal(plan.env.LITSHOP_APPROVED_WEBVIEW_DIST,plan.owners[0].dist);
  assert.equal(plan.env.LITSHOP_APPROVED_SETTINGS_MANIFEST,plan.owners[1].manifest);
- assert.equal(plan.env.LITSHOP_APPROVED_READER_ASSISTANT_MANIFEST,plan.owners[2].manifest);
+ assert.equal(plan.env.LITSHOP_APPROVED_ARCHIVED_TASK_MANIFEST,plan.owners[2].manifest);
+ assert.equal(plan.env.LITSHOP_APPROVED_READER_ASSISTANT_MANIFEST,plan.owners[3].manifest);
+ assert.equal(plan.env.LITSHOP_APPROVED_ADD_AGENT_MANIFEST,plan.owners[4].manifest);
 });
 test('exact existing Cargo feature with isolated target, both locked/offline controls and no ambient stale manifests',()=>{
  for(const profile of ['debug','release']){

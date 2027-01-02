@@ -558,3 +558,47 @@ describe('Dedicated native global Rules Apply',()=>{
   instance.destroy();
  });
 });
+
+describe('Actual native MCP presentation and guarded form handoff',()=>{
+ const state:SettingsSnapshot={...initial,nativeMcpManager:true,nativeMcpPanel:{presets:'available',rows:[
+  {alias:id(80),name:'Index',kind:'preset',status:'saved'},{alias:id(81),name:'Index',kind:'preset',status:'saved'},
+  {alias:id(82),name:'Index',kind:'connection',status:'ready'},{alias:id(83),name:'Connection 2',kind:'connection',status:'busy'}]}};
+ const target=()=>intent(state,id(85),{kind:'open_mcp_row',row:id(81),action:'delete'});
+ it('admits only actual native row alias and operation; does not expose endpoint or claim success',()=>{
+  expect(decodeAgentSettings(state,true)).toBeUndefined();expect(decodeNativeAgentSettingsOwnerSnapshot(state)).toEqual(state);
+  expect(decodeNativeAgentSettingsReadOnlySnapshot(state)).toBeUndefined();
+  expect(decodeNativeAgentSettingsOwnerSnapshot({...state,nativeMcpManager:undefined})).toBeUndefined();
+  const rows=state.nativeMcpPanel!.rows;
+  for(const extra of [{endpoint:'http://127.0.0.1/private'},{serverId:'internal'},{token:'secret'},{alias:rows[1]!.alias},{name:'sk-private'}]){
+   expect(decodeNativeAgentSettingsOwnerSnapshot({...state,nativeMcpPanel:{presets:'available',rows:[{...rows[0],...extra},...rows.slice(1)]}})).toBeUndefined();
+  }
+  expect(matchSettingsIntent(state,target(),true)).toBeUndefined();
+  expect(matchSettingsIntent(state,{...target(),command:{kind:'open_mcp_row',row:id(83),action:'disconnect'}},true,true)).toBeUndefined();
+  expect(matchSettingsIntent(state,{...target(),command:{...target().command,approved:true}},true,true)).toBeUndefined();
+  const f=fixture();f.emit(ready());f.owner.start();f.emit(snapshot(state));unitActualActivation(f.owner);const epoch=f.owner.epoch();
+  expect(f.owner.request(target(),click(),epoch)).toBe(true);expect(f.owner.phase()).toBe('handoff');expect(f.owner.snapshot()).toBeNull();expect(f.owner.result()).toBeNull();
+  expect(f.owner.request(target(),click(),epoch)).toBe(false);
+  f.emit(ended(state.viewId,id(85)));expect(f.owner.phase()).toBe('retired');
+  const next:SettingsSnapshot={...state,viewId:id(86),revision:2,nativeMcpPanel:{presets:'available',rows:[{alias:id(87),name:'Index',kind:'preset',status:'saved'}]}};
+  f.emit(snapshot(next));expect(f.owner.snapshot()).toEqual(next);expect(f.owner.result()).toBeNull();expect(f.owner.request(target(),click(),epoch)).toBe(false);
+  f.owner.dispose();
+ });
+ it('actual Angular MCP list opens locally; cancel is inert, duplicate labels retain distinct exact action rows',async()=>{
+  supplyDialogPlatform();const f=fixture();f.emit(ready());unitActualActivation(f.owner);
+  TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});
+  const component=TestBed.createComponent(NativeSettingsWindow);const draw=async()=>{component.detectChanges();await component.whenStable();component.detectChanges()};await draw();f.emit(snapshot(state));await draw();
+  const root:HTMLElement=component.nativeElement;
+  Array.from(root.querySelectorAll<HTMLButtonElement>('.agent-settings-nav button')).find(b=>b.textContent?.trim()==='MCP')!.click();await draw();
+  const control=component.componentInstance as unknown as {nativeIntent(e:{intent:SettingsIntent;activation:Event},epoch:number):void};
+  const open=()=>control.nativeIntent({intent:intent(state,id(84),{kind:'open_mcp_manager'}),activation:click()},f.owner.epoch());
+  const dialog=()=>root.querySelector<HTMLDialogElement>('lit-native-mcp-manager-modal dialog');
+  open();await draw();expect(dialog()?.open).toBe(true);expect(f.sent).toHaveLength(1);
+  expect(dialog()?.querySelectorAll('.mcp-manager-row')).toHaveLength(4);
+  expect(dialog()?.textContent).toContain('Ready (local)');expect(dialog()?.textContent).not.toContain(id(80));
+  const cancel=new Event('cancel',{cancelable:true});dialog()!.dispatchEvent(cancel);await draw();expect(dialog()).toBeNull();expect(f.sent).toHaveLength(1);
+  open();await draw();const deletes=Array.from(dialog()!.querySelectorAll<HTMLButtonElement>('button')).filter(b=>b.textContent?.trim()==='Delete');expect(deletes).toHaveLength(2);
+  deletes[1]!.click();await draw();expect(dialog()).toBeNull();expect(f.owner.phase()).toBe('handoff');expect(f.sent).toHaveLength(2);
+  expect(f.sent.at(-1)).toMatchObject({version:1,type:'agent.settings.owner.request',binding,intent:{viewId:state.viewId,expectedRevision:1,command:{kind:'open_mcp_row',row:id(81),action:'delete'}}});
+  expect(f.owner.result()).toBeNull();component.destroy();
+ });
+});

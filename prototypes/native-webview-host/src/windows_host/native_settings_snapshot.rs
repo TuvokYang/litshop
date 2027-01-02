@@ -32,11 +32,27 @@ fn safe_probe_label(kind:&str,value:&str)->bool{
 pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
  if bytes.is_empty()||bytes.len()>MAX_SETTINGS_SNAPSHOT-2048{return None}
  let v:Value=serde_json::from_slice(bytes).ok()?;
- if !fields(&v,&["version","viewId","revision","locale","profiles","capabilities","resources","ownerRules","mcpPresets","addAgentChoices","nativeMcpManager","nativeGlobalBuiltin","nativeGlobalRules"])||
+ if !fields(&v,&["version","viewId","revision","locale","profiles","capabilities","resources","ownerRules","mcpPresets","addAgentChoices","nativeMcpManager","nativeMcpPanel","nativeGlobalBuiltin","nativeGlobalRules"])||
   v.get("version")?.as_u64()?!=1||!matches!(v.get("locale")?.as_str()?,"zh-CN"|"en-US"){return None}
  let c=v.get("capabilities")?;if !fields(c,&["addProfile","editProfile","deleteProfile","editRoles","editResource","editWorkspacePolicy","reviewPending"])||
   c.as_object()?.len()!=7||c.get("editResource")?.as_bool()?||c.get("editWorkspacePolicy")?.as_bool()?||c.get("reviewPending")?.as_bool()?{return None}
  let mcp_manager=match v.get("nativeMcpManager"){None=>false,Some(Value::Bool(true))=>true,_=>return None};
+ let mcp_rows=if let Some(panel)=v.get("nativeMcpPanel"){
+  if !mcp_manager||!fields(panel,&["presets","rows"])||panel.as_object()?.len()!=2{return None}
+  let mode=panel.get("presets")?.as_str()?;if !matches!(mode,"available"|"unavailable"){return None}
+  let rows=panel.get("rows")?.as_array()?;if rows.len()>128{return None}
+  let mut result=BTreeMap::new();let mut saved=0;let mut connected=0;
+  for row in rows{
+   if !fields(row,&["alias","name","kind","status"])||row.as_object()?.len()!=4{return None}
+   let alias=row.get("alias")?.as_str()?;if !crate::protocol::canonical_uuid(alias,true){return None}
+   let name=row.get("name")?.as_str()?;
+   if name.is_empty()||name.len()>128||name.trim()!=name||name.contains(['/','\\'])||name.chars().any(|c|c.is_control()||matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')){return None}
+   let kind=row.get("kind")?.as_str()?;let status=row.get("status")?.as_str()?;
+   match kind{"preset" if mode=="available"&&status=="saved"=>saved+=1,"connection" if matches!(status,"ready"|"busy"|"revoked")=>connected+=1,_=>return None}
+   if saved>64||connected>64||result.insert(alias.into(),(kind.into(),status.into())).is_some(){return None}
+  }
+  Some(result)
+ }else{None};
  let global_builtin=match v.get("nativeGlobalBuiltin"){None=>false,Some(Value::Bool(true))=>true,_=>return None};
  let capabilities=SettingsCapabilities{add:c.get("addProfile")?.as_bool()?,edit:c.get("editProfile")?.as_bool()?,delete:c.get("deleteProfile")?.as_bool()?,roles:c.get("editRoles")?.as_bool()?,mcp_manager,global_builtin};
  let rows=v.get("profiles")?.as_array()?;if rows.len()>64{return None}
@@ -104,7 +120,7 @@ pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
    if !add_presets.insert(preset.to_owned()){return None}
   }
  }
- let projection=SettingsProjection{view_id:v.get("viewId")?.as_str()?.into(),revision:v.get("revision")?.as_u64()?,profiles,capabilities,add_presets,global_builtins,global_rules};
+ let projection=SettingsProjection{view_id:v.get("viewId")?.as_str()?.into(),revision:v.get("revision")?.as_u64()?,profiles,capabilities,add_presets,global_builtins,global_rules,mcp_rows};
  Some((v,projection))
 }
 #[cfg(test)]mod tests{

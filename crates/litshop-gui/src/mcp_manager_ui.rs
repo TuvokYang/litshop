@@ -26,6 +26,8 @@ use litshop_plugins::{
 };
 use serde_json::{Value, json};
 
+mod native_selection;
+pub(crate) use native_selection::{McpStart,NativeMcpPresentation};
 const MAX_EXACT_REVIEW: usize = 1024 * 1024;
 const MAX_RESULT_DISPLAY: usize = 4 * 1024 * 1024;
 const CONNECT_DEADLINE: Duration = Duration::from_secs(30);
@@ -42,17 +44,18 @@ pub(crate) fn shared_manager(cx: &mut App) -> McpConnectionManager {
 }
 pub(crate) fn open_for<T: 'static>(window: &mut Window, cx: &mut Context<T>) -> Result<()> {
     let manager = shared_manager(cx);
+    open_for_start(manager,McpStart::Normal,window,cx)
+}
+/// Same actual owned manager, optional exact presented row only. The
+/// physical settings adapter has already concealed its child and consumed
+/// the single-use view. This does not approve any network or saved change.
+pub(crate) fn open_for_start<T:'static>(manager:McpConnectionManager,start:McpStart,window:&mut Window,cx:&mut Context<T>)->Result<()>{
     owned_dialog::open(
-        window,
-        cx,
-        DialogSpec::new(i18n::text("outmcp.connections"), 980., 670.).min_size(760., 530.),
-        move |owner, window, cx| {
-            McpManagerDialog::new(
-                manager,
-                Box::new(move |cx| owner.is_current(cx)),
-                window,
-                cx,
-            )
+        window,cx,DialogSpec::new(i18n::text("outmcp.connections"),980.,670.).min_size(760.,530.),
+        move |owner,window,cx| {
+            let mut dialog=McpManagerDialog::new(manager,Box::new(move |cx|owner.is_current(cx)),window,cx);
+            dialog.enter_presented(start,window,cx);
+            dialog
         },
     )?;
     Ok(())
@@ -317,6 +320,8 @@ struct McpManagerDialog {
     preset_store: Option<McpPresetStore>,
     preset_load: Option<mpsc::Receiver<Result<McpPresetStore>>>,
     preset_error: Option<String>,
+    initial_preset_review:Option<(McpPreset,String)>,
+    initial_disconnect:Option<ConnectionSnapshot>,
     selected_preset: Option<McpPreset>,
     preset_name: Entity<InputState>,
     server_id: Entity<InputState>,
@@ -394,7 +399,7 @@ impl McpManagerDialog {
                         this.cancel_pending();
                         return false;
                     }
-                    let changed = this.poll_presets() | this.poll(cx);
+                    let changed = this.poll_presets() | this.poll(cx) | this.prepare_initial_review(cx);
                     let enable = this.phase == Phase::Review
                         && this.document.as_mut().is_some_and(|d| {
                             if d.all_seen() && !d.notified {
@@ -430,6 +435,8 @@ impl McpManagerDialog {
             preset_store: None,
             preset_load: Some(preset_rx),
             preset_error: None,
+            initial_preset_review:None,
+            initial_disconnect:None,
             selected_preset: None,
             preset_name,
             server_id,
@@ -449,6 +456,54 @@ impl McpManagerDialog {
             notice: None,
             error: None,
         }
+    }
+    fn enter_presented(&mut self,start:McpStart,window:&mut Window,cx:&mut Context<Self>){
+        match start{
+            McpStart::Normal=>{},
+            McpStart::New=>self.new_connection(window,cx),
+            McpStart::Preset(preset,action)=>{
+                self.choose_preset(preset.clone(),window,cx);
+                if matches!(action.as_str(),"reconnect"|"delete"){self.initial_preset_review=Some((preset,action));}
+            }
+            McpStart::Connection(snapshot,action)=>{
+                self.refresh();
+                if !self.connections.iter().any(|c|same_connection(c,&snapshot)){
+                    self.error=Some(i18n::text("outmcp.stale").into());return
+                }
+                self.choose_connection(snapshot.id,window,cx);
+                if !self.selected().is_some_and(|c|same_connection(c,&snapshot)){
+                    self.error=Some(i18n::text("outmcp.stale").into());return
+                }
+                if action=="disconnect" {
+                    // Original prepare/approve lane retains its independent
+                    // exact snapshot and one-use native document review.
+                    self.initial_disconnect=Some(snapshot);
+                }
+            }
+        }
+    }
+    fn prepare_initial_review(&mut self,cx:&mut Context<Self>)->bool{
+        // DialogOwner becomes current only AFTER the initial GPUI factory.
+        // No network or mutation may run from its constructor.
+        if let Some(snapshot)=self.initial_disconnect.take(){
+            let result=(||{
+                self.current(cx)?;
+                anyhow::ensure!(self.phase==Phase::Dashboard&&!self.busy()&&snapshot.status!=ConnectionStatus::Busy,i18n::text("outmcp.stale"));
+                self.refresh();
+                anyhow::ensure!(self.selected().is_some_and(|c|same_connection(c,&snapshot)),i18n::text("outmcp.stale"));
+                self.generation=self.generation.wrapping_add(1);
+                self.set_review(Reviewed::Disconnect(snapshot))
+            })();
+            self.report(result,cx);return true
+        }
+        if self.preset_load.is_some(){return false}
+        let Some((preset,action))=self.initial_preset_review.take()else{return false};
+        // A user who changes selection, inputs or begins a different review
+        // before local read completion must not trigger the old request.
+        let result=if self.phase==Phase::New&&!self.busy()&&self.selected_preset.as_ref().is_some_and(|p|same_preset(p,&preset))&&self.preset_draft_matches(cx){
+            if action=="reconnect"{self.prepare_connect(cx)}else{self.prepare_preset_change(true,cx)}
+        }else{Err(anyhow!(i18n::text("outmcp.preset.stale")))};
+        self.report(result,cx);true
     }
     fn busy(&self) -> bool {
         self.pending.is_some()
@@ -499,6 +554,8 @@ impl McpManagerDialog {
             .find(|entry| entry[kind_identity(self.kind)].as_str() == Some(identity))
     }
     fn reset_review(&mut self) {
+        self.initial_preset_review=None;
+        self.initial_disconnect=None;
         self.reviewed = None;
         self.document = None;
         self.error = None;

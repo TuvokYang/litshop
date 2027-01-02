@@ -334,3 +334,9 @@ pub(crate) use native_reader::canonical_uuid;
 
 mod native_reader_assistant;
 pub use native_reader_assistant::{classify_reader_assistant_asset,parse_reader_assistant_request,valid_reader_assistant_scope,ReaderAssistantRequest,READER_ASSISTANT_ENTRY,MAX_READER_ASSISTANT_REQUEST,MAX_READER_ASSISTANT_SNAPSHOT};
+
+mod native_archived_task;
+pub use native_archived_task::{ArchivedTaskCommand,ArchivedTaskRequest,parse_archived_task_request,classify_archived_task_asset,valid_archived_task_view,ARCHIVED_TASK_ENTRY,MAX_ARCHIVED_TASK_REQUEST,MAX_ARCHIVED_TASK_SNAPSHOT};
+
+mod native_add_agent;
+pub use native_add_agent::{classify_add_agent_asset,parse_add_agent_request,valid_add_agent_scope,AddAgentRequest,ADD_AGENT_ENTRY,MAX_ADD_AGENT_REQUEST,MAX_ADD_AGENT_SNAPSHOT};

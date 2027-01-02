@@ -37,6 +37,8 @@
       <div class="artifact-static-preview" [attr.aria-label]="store.copy().static">
        @if(preview.kind==='svgRaster'){
         <canvas [litArtifactRaster]="preview" role="img" [attr.aria-label]="store.copy().svg"></canvas>
+       }@else if(doc.declarative;as disclosure){
+        <lit-declarative-artifact-view [projection]="disclosure" [locale]="locale()"></lit-declarative-artifact-view>
        }@else{
         <small class="artifact-static-status">{{store.copy().staticHtml}}</small>
         @if(!preview.blocks.length){<p>{{store.copy().emptyStaticHtml}}</p>}

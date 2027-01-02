@@ -10,10 +10,12 @@ const TARGET='x86_64-pc-windows-msvc';
 const OWNERS=Object.freeze([
  {name:'workbench',configuration:'production,native-workbench-owner',header:'LITSHOP-WEBVIEW-ANGULAR-ASSETS-V1',slot:'WEBVIEW'},
  {name:'settings',configuration:'production,native-settings-window-owner',flag:'--settings',header:'LITSHOP-WEBVIEW-ANGULAR-SETTINGS-ASSETS-V1',slot:'SETTINGS'},
+ {name:'archived-task',configuration:'production,native-archived-task-owner',flag:'--archived-task',header:'LITSHOP-WEBVIEW-ANGULAR-ARCHIVED-TASK-ASSETS-V1',slot:'ARCHIVED_TASK'},
  {name:'reader-assistant',configuration:'production,native-reader-assistant-owner',flag:'--reader-assistant',header:'LITSHOP-WEBVIEW-ANGULAR-READER-ASSISTANT-ASSETS-V1',slot:'READER_ASSISTANT'},
+ {name:'add-agent',configuration:'production,native-add-agent-owner',flag:'--add-agent',header:'LITSHOP-WEBVIEW-ANGULAR-ADD-AGENT-ASSETS-V1',slot:'ADD_AGENT'},
 ]);
 export const usage='Usage: node scripts/build-native-webview-candidate.mjs --prepare-only | --build [--debug | --release] [--artifact-test]\n'+
- '--prepare-only  Build the three private Angular owners and UTF-8 manifests; no Cargo.\n'+
+ '--prepare-only  Build the four private Angular owners and UTF-8 manifests; no Cargo.\n'+
  '--build         Also build their isolated Windows x64 MSVC test candidate (already prepared offline dependencies and SDK).\n'+
  '--artifact-test Explicitly include the debug-only native artifact acceptance feature; requires --build --debug.\n';
 export function parseArgs(args){
@@ -179,7 +181,7 @@ function main(args){
  // Preserve the six exact path variables as structured data for a later
  // reviewed operator step; never install/export them to the environment.
  writeFileSync(path.join(candidate,'approved-owner-inputs.json'),JSON.stringify({...receipt,environment:plan.env},null,2)+'\n',{flag:'wx'});
- if(options.mode==='prepare-only'){console.log('Prepared all three private owner manifests; no Cargo build or runtime launch.');return;}
+ if(options.mode==='prepare-only'){console.log('Prepared all four private owner manifests; no Cargo build or runtime launch.');return;}
  const buildEnv=cargoEnvironment(env,plan);
  logged('cargo',plan.cargoArgs,root,buildEnv,path.join(candidate,'cargo.log'),'Build explicit Windows native-WebView test candidate');
  logged('rustc',['--edition=2021','--target',TARGET,path.join(root,'scripts','windows-pe-subsystem.rs'),'-o',plan.checker],root,buildEnv,path.join(candidate,'pe-checker.log'),'Compile existing PE checker');

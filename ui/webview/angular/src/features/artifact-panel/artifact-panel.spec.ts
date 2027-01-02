@@ -81,6 +81,19 @@ describe('owner-verified artifact tabs',()=>{
   t.fixture.componentRef.setInput('snapshot',{...s,revision:20});await t.fixture.whenStable();
   expect(t.fixture.componentInstance.available()).toBe(false);expect(t.root.querySelector('h2')).toBeNull();
  });
+ it('uses the verified safe disclosure in the existing artifact panel and preserves its actual open state across equivalent owner polls',async()=>{
+  const source='<details><summary>实验细节</summary><p>记录</p></details>',a=await artifact('html',source),s=snapshot([a]),t=await setup(s);
+  const rendered={kind:'htmlDocument',omittedResources:0,blocks:[{kind:'text',style:'paragraph',text:'实验细节 记录'}]};
+  expect(await t.accept(raw(s,a,source,{rendered}))).toBe(true);
+  const detail=t.root.querySelector<HTMLDetailsElement>('details')!;
+  expect(detail.querySelector('summary')?.textContent).toBe('实验细节');expect(detail.open).toBe(false);
+  detail.querySelector('summary')!.click();await t.fixture.whenStable();
+  expect(detail.open).toBe(true);
+  t.fixture.componentRef.setInput('snapshot',{...s});await t.fixture.whenStable();
+  expect(t.root.querySelector('details')).toBe(detail);expect(detail.open).toBe(true);
+  t.fixture.componentRef.setInput('snapshot',{...s,artifactCapabilities:{html:['open']}});await t.fixture.whenStable();
+  expect(t.root.querySelector('details')).toBeNull();expect(t.root.querySelector('pre')?.textContent).toBe(source);
+ });
  it('rejects a real asynchronous owner digest after the snapshot changed',async()=>{
   const source='source',a=await artifact('source',source),s=snapshot([a]),t=await setup(s);
   const pending=t.fixture.componentInstance.applyArtifactDocument(raw(s,a,source));

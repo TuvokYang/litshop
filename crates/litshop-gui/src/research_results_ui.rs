@@ -22,6 +22,8 @@ use litshop_research::{
 };
 
 mod task_artifacts;
+#[cfg(all(windows,feature="native-webview-host"))]
+mod archived_task_surface;
 
 const RESULT_PAGE: usize = litshop_core::MAX_RESEARCH_RESULT_CANDIDATES;
 const RESULT_BACK_PAGES:usize=128;
@@ -687,25 +689,31 @@ impl Dialog {
     /// Explicit result-detail task choice. The controller, not the widget,
     /// owns exact archive identities, opaque aliases and one-use read work.
     fn select_archived_task_artifacts(&mut self,intent:task_artifacts::Intent,cx:&mut Context<Self>){
-        if self.busy()||self.screen!=Screen::Detail||!self.current_library(cx){return}
-        let Some(detail)=self.detail.as_ref()else{return};
+        let _=self.select_archived_task_artifacts_guarded(intent,||true,cx);
+    }
+    fn select_archived_task_artifacts_guarded(&mut self,intent:task_artifacts::Intent,physical:impl Fn()->bool+Send+Sync+'static,cx:&mut Context<Self>)->bool{
+        if self.busy()||self.screen!=Screen::Detail||!self.current_library(cx)||!physical(){return false}
+        let Some(detail)=self.detail.as_ref()else{return false};
         let root=self.publication_target.as_ref().filter(|target|target.id==detail.summary.project_id).map(|target|target.root.clone());
-        let Some(work)=self.task_artifacts.select(detail,intent)else{return};
+        let Some(work)=self.task_artifacts.select(detail,intent)else{return false};
         let guard=self.lifetime.guard();
         if !self.writer("result.verifying",move|lib,control|{
-            let reply=work.run(lib,root,&||guard.current()&&!control.cancelled());
+            let reply=work.run(lib,root,&||guard.current()&&!control.cancelled()&&physical());
             Ok((Reply::TaskArtifactsPrepared(reply),jobs::Outcome{skip_refresh:true,..Default::default()}))
-        },cx){self.task_artifacts.fail_pending();cx.notify();}
+        },cx){self.task_artifacts.fail_pending();cx.notify();return false}true
     }
     fn read_archived_task_artifact(&mut self,intent:task_artifacts::Intent,cx:&mut Context<Self>){
-        if self.busy()||self.screen!=Screen::Detail||!self.current_library(cx){return}
-        let Some(detail)=self.detail.as_ref()else{return};
-        let Some(work)=self.task_artifacts.take_read(detail,intent)else{return};
+        let _=self.read_archived_task_artifact_guarded(intent,||true,cx);
+    }
+    fn read_archived_task_artifact_guarded(&mut self,intent:task_artifacts::Intent,physical:impl Fn()->bool+Send+Sync+'static,cx:&mut Context<Self>)->bool{
+        if self.busy()||self.screen!=Screen::Detail||!self.current_library(cx)||!physical(){return false}
+        let Some(detail)=self.detail.as_ref()else{return false};
+        let Some(work)=self.task_artifacts.take_read(detail,intent)else{return false};
         let guard=self.lifetime.guard();
         if !self.writer("result.verifying",move|lib,control|{
-            let reply=work.run(lib,&||guard.current()&&!control.cancelled());
+            let reply=work.run(lib,&||guard.current()&&!control.cancelled()&&physical());
             Ok((Reply::TaskArtifactRead(reply),jobs::Outcome{skip_refresh:true,..Default::default()}))
-        },cx){self.task_artifacts.fail_pending();cx.notify();}
+        },cx){self.task_artifacts.fail_pending();cx.notify();return false}true
     }
     fn open_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.screen != Screen::Detail||!self.current_library(cx) {
@@ -1425,6 +1433,15 @@ impl Dialog {
                     ),
             )
     }
+    #[cfg(all(windows,feature="native-webview-host"))]
+    fn archived_task_artifacts_view(&self,cx:&mut Context<Self>)->Div{
+        div().flex().items_center().justify_between()
+            .child(heading(local_result("归档任务成果","Archived task artifacts")))
+            .child(Button::new("open-archived-task-artifacts").small().label(local_result("查看","View"))
+                .disabled(self.busy()||self.detail.is_none())
+                .on_click(cx.listener(|this,_,window,cx|this.open_archived_task_surface(window,cx))))
+    }
+    #[cfg(not(all(windows,feature="native-webview-host")))]
     fn archived_task_artifacts_view(&self,cx:&mut Context<Self>)->Div{
         use task_artifacts::{Availability,InertPreview,Intent,TASK_PAGE};
         let Some(detail)=&self.detail else{return div()};

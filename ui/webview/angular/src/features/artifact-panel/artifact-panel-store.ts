@@ -1,14 +1,16 @@
 import {computed, Injectable, signal,type OnDestroy} from '@angular/core';
 import {decodeOwnerArtifactDocument,type VerifiedArtifactDocument,type StaticArtifactDocument,type StaticHtmlBlock} from '../../../../src/artifact-document.js';
 import {matchArtifactIntent,type ArtifactAction,type ArtifactRef,type ResearchSnapshot} from '../../../../src/contracts.js';
+import {projectDeclarativeArtifact} from './declarative-html/declarative-html-artifact.js';
+import type {RichProjection} from '../../shared/message-content/rich/rich-projection.js';
 
 type Mode='source'|'render';
 type TextBlock=Extract<StaticHtmlBlock,{kind:'text'}>;
 type TableRow=Extract<StaticHtmlBlock,{kind:'tableRow'}>;
 type HtmlBlock=TextBlock|{kind:'divider'}|{kind:'table';rows:TableRow[]};
 type Preview={kind:'svgRaster';width:number;height:number;rgba:Uint8ClampedArray}|{kind:'htmlDocument';blocks:HtmlBlock[]};
-interface DocumentState{doc:VerifiedArtifactDocument;allowSource:boolean;allowRender:boolean;preview?:Preview}
-export interface ArtifactTabView {id:string;name:string;relativePath:string;active:boolean;allowSource:boolean;allowRender:boolean;preview?:Preview;sourceText?:string;unavailable:boolean}
+interface DocumentState{doc:VerifiedArtifactDocument;allowSource:boolean;allowRender:boolean;preview?:Preview;declarative?:RichProjection}
+export interface ArtifactTabView {id:string;name:string;relativePath:string;active:boolean;allowSource:boolean;allowRender:boolean;preview?:Preview;declarative?:RichProjection;sourceText?:string;unavailable:boolean}
 const labels={
  'zh-CN':{panel:'预览',fold:'折叠预览',unfold:'展开预览',close:'关闭 ',source:'源码',render:'渲染',file:'源文件',static:'静态预览',staticHtml:'静态 · 未运行 JS/CSS',emptyStaticHtml:'无静态文档内容。',svg:'SVG 预览',unavailable:'预览不可用'},
  'en-US':{panel:'Preview',fold:'Collapse preview',unfold:'Expand preview',close:'Close ',source:'Source',render:'Render',file:'Source file',static:'Static preview',staticHtml:'Static · JS/CSS not run',emptyStaticHtml:'No static document content.',svg:'SVG preview',unavailable:'Preview unavailable'},
@@ -31,7 +33,7 @@ function documentState(doc:VerifiedArtifactDocument,snapshot:ResearchSnapshot):D
  const allowSource=hasAction(snapshot,doc.artifact,'open'),canPreview=hasAction(snapshot,doc.artifact,'preview');
  const allowRender=canPreview&&!!doc.rendered;
  if(!allowSource&&!allowRender&&!(canPreview&&doc.previewUnavailable))return;
- return {doc,allowSource,allowRender,preview:allowRender?projectPreview(doc.rendered):undefined};
+ return {doc,allowSource,allowRender,preview:allowRender?projectPreview(doc.rendered):undefined,declarative:allowRender?projectDeclarativeArtifact(doc):undefined};
 }
 /** The exact opaque receipt, native owner ticket, and UTF-8 SHA-256 decoder
  * are the sole presentation source. Never read a filesystem path or URL.
@@ -52,9 +54,9 @@ export class ArtifactPanelStore implements OnDestroy{
  readonly available=computed(()=>this.documents().length>0);
  readonly collapsed=this.folded.asReadonly();
  readonly focusRequest=this.focus.asReadonly();
- readonly tabs=computed<readonly ArtifactTabView[]>(()=>this.documents().map(({doc,allowSource,allowRender,preview})=>{
+ readonly tabs=computed<readonly ArtifactTabView[]>(()=>this.documents().map(({doc,allowSource,allowRender,preview,declarative})=>{
   const relativePath=doc.artifact.file.relativePath,id=doc.artifact.receiptId;
-  return {id,name:relativePath.split('/').at(-1)??relativePath,relativePath,active:this.selected()===id,allowSource,allowRender,preview,
+  return {id,name:relativePath.split('/').at(-1)??relativePath,relativePath,active:this.selected()===id,allowSource,allowRender,preview,declarative,
    // In a preview-only grant the source string is never exposed to template.
    ...(allowSource?{sourceText:doc.sourceText}:{}),unavailable:!!doc.previewUnavailable};
  }));

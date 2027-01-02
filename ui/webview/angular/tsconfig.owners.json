@@ -13,7 +13,9 @@
     "src/entries/native-reader.ts",
     "src/entries/native-workbench.ts",
     "src/entries/native-settings-window.ts",
-    "src/entries/native-reader-assistant.ts"
+    "src/entries/native-reader-assistant.ts",
+    "src/entries/native-archived-task.ts",
+    "src/entries/native-add-agent.ts"
   ],
   "include": [
     "src/**/*.d.ts"

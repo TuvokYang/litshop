@@ -35,6 +35,8 @@ pub enum SettingsCommand{
  AddProfile,
  AddProfilePreset{preset:String},
  OpenMcpManager,
+ OpenMcpNew,
+ OpenMcpRow{row:String,action:String},
  ApplyGlobalBuiltin{resource_id:String,resource_revision:u64,enabled:bool},
  ApplyGlobalRules{saved_revision:u64,rules:Vec<String>},
  EditProfile{profile_id:String,profile_revision:u64},
@@ -182,6 +184,12 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
    let command=match text(&c,"kind")?{
     "add_profile" if c.len()==1=>SettingsCommand::AddProfile,
     "open_mcp_manager" if c.len()==1=>SettingsCommand::OpenMcpManager,
+    "open_mcp_new" if c.len()==1=>SettingsCommand::OpenMcpNew,
+    "open_mcp_row" if c.len()==3=>{
+     let row=text(&c,"row")?;let action=text(&c,"action")?;
+     if !uuid4(row)||!matches!(action,"edit"|"reconnect"|"delete"|"inspect"|"disconnect"){return None}
+     SettingsCommand::OpenMcpRow{row:row.into(),action:action.into()}
+    },
     "apply_global_rules" if c.len()==3=>SettingsCommand::ApplyGlobalRules{saved_revision:owner_rule_revision(text(&c,"savedRevision")?)?,rules:decode_rules(&c,"rules")?},
     "apply_global_builtin" if c.len()==4=>{
      let resource_id=text(&c,"resourceId")?;if !builtin_id(resource_id){return None}
@@ -228,10 +236,14 @@ pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) name:String
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct SettingsCapabilities{pub(crate) add:bool,pub(crate) edit:bool,pub(crate) delete:bool,pub(crate) roles:bool,pub(crate) mcp_manager:bool,pub(crate) global_builtin:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revision:u64,pub(crate) profiles:BTreeMap<String,SettingsProfile>,pub(crate) capabilities:SettingsCapabilities,pub(crate) add_presets:BTreeSet<String>,pub(crate) global_builtins:BTreeMap<String,(u64,bool)>,pub(crate) global_rules:Option<(u64,Vec<String>)>}
+pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revision:u64,pub(crate) profiles:BTreeMap<String,SettingsProfile>,pub(crate) capabilities:SettingsCapabilities,pub(crate) add_presets:BTreeSet<String>,pub(crate) global_builtins:BTreeMap<String,(u64,bool)>,pub(crate) global_rules:Option<(u64,Vec<String>)>,pub(crate) mcp_rows:Option<BTreeMap<String,(String,String)>>}
+fn mcp_allowed(kind:&str,status:&str,action:&str)->bool{
+ match kind{"preset"=>status=="saved"&&matches!(action,"edit"|"reconnect"|"delete"),"connection"=>matches!(status,"ready"|"busy"|"revoked")&&(action=="inspect"||action=="disconnect"&&status!="busy"),_=>false}
+}
 impl SettingsProjection{
  fn valid(&self)->bool{
   safe_id(&self.view_id)&&safe_revision(self.revision)&&self.profiles.len()<=64&&
+   self.mcp_rows.as_ref().is_none_or(|rows|self.capabilities.mcp_manager&&rows.len()<=128&&rows.iter().all(|(alias,(kind,status))|uuid4(alias)&&(mcp_allowed(kind,status,"edit")||mcp_allowed(kind,status,"inspect"))))&&
    self.global_rules.as_ref().is_none_or(|(revision,rows)|(*revision>0||rows.is_empty())&&owner_rule_rows(rows))&&
    (if self.capabilities.global_builtin{!self.global_builtins.is_empty()&&self.global_builtins.len()<=16&&self.global_builtins.iter().all(|(id,(revision,_))|builtin_id(id)&&*revision==self.revision)}else{self.global_builtins.is_empty()})&&
    (!self.capabilities.add||self.profiles.len()<64)&&(self.add_presets.is_empty()||self.capabilities.add&&self.add_presets.len()==5&&self.add_presets.iter().all(|p|add_preset(p)))&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&!p.name.trim().is_empty()&&p.name.len()<=256&&p.timeout_seconds.is_none_or(|n|(1..=3600).contains(&n))&&p.context_budget.is_none_or(|n|n>0)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v))&&p.probe_choices.iter().all(|(k,(selected,max))|matches!(k.as_str(),"model"|"thinking")&&*selected>=1&&*selected<=*max&&(2..=65).contains(max)))
@@ -241,6 +253,8 @@ impl SettingsProjection{
   match &r.command{
    SettingsCommand::AddProfile=>self.capabilities.add,
    SettingsCommand::OpenMcpManager=>self.capabilities.mcp_manager,
+   SettingsCommand::OpenMcpNew=>self.capabilities.mcp_manager&&self.mcp_rows.is_some(),
+   SettingsCommand::OpenMcpRow{row,action}=>self.capabilities.mcp_manager&&self.mcp_rows.as_ref().and_then(|rows|rows.get(row)).is_some_and(|(kind,status)|mcp_allowed(kind,status,action)),
    SettingsCommand::ApplyGlobalRules{saved_revision,rules}=>self.global_rules.as_ref().is_some_and(|(revision,previous)|revision==saved_revision&&previous!=rules&&owner_rule_rows(rules)),
    SettingsCommand::ApplyGlobalBuiltin{resource_id,resource_revision,enabled}=>self.capabilities.global_builtin&&
      self.global_builtins.get(resource_id).is_some_and(|(revision,selected)|revision==resource_revision&&selected!=enabled),
@@ -337,7 +351,7 @@ impl SettingsGate{
  use super::*;
  fn bind()->String{"a".repeat(64)}
  fn request(kind:&str)->String{format!(r#"{{"version":1,"type":"agent.settings.owner.request","binding":"{}","intent":{{"version":1,"type":"agent.settings.review","viewId":"view-a","expectedRevision":3,"requestId":"11111111-1111-4111-8111-111111111111","command":{kind}}}}}"#,bind())}
- fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,name:"Saved".into(),enabled:true,timeout_seconds:Some(180),context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()]),probe_choices:BTreeMap::new()})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true,mcp_manager:false,global_builtin:false},add_presets:BTreeSet::new(),global_builtins:BTreeMap::new(),global_rules:None}}
+ fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,name:"Saved".into(),enabled:true,timeout_seconds:Some(180),context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()]),probe_choices:BTreeMap::new()})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true,mcp_manager:false,global_builtin:false},add_presets:BTreeSet::new(),global_builtins:BTreeMap::new(),global_rules:None,mcp_rows:None}}
  fn read()->SettingsRequest{SettingsRequest::Read{binding:bind()}}
  #[test]fn mcp_manager_is_a_distinct_current_one_use_form_not_apply(){
   let wire=request(r#"{"kind":"open_mcp_manager"}"#);let(r,_)=parse_settings_request(wire.as_bytes()).unwrap();
@@ -347,6 +361,22 @@ impl SettingsGate{
   let mut v=projection(3);v.capabilities.mcp_manager=true;let mut g=SettingsGate::new(bind()).unwrap();assert!(g.ready());assert!(g.offer(&read()));assert!(g.publish(v));
   for wrong in [wire.replace("expectedRevision\":3","expectedRevision\":2"),wire.replace("view-a","view-b"),wire.replace(&bind(),&"b".repeat(64))]{assert!(!g.offer(&parse_settings_request(wrong.as_bytes()).unwrap().0));}
   assert!(!SettingsDefaultsResult::Rejected.matches(review));assert!(g.offer(&r));assert!(!g.offer(&r));assert!(g.review_ended(review));assert!(!g.review_ended(review));g.retire();assert!(!g.offer(&r));
+ }
+ #[test]fn mcp_row_alias_never_accepts_raw_endpoint_or_second_review(){
+  let alias="33333333-3333-4333-8333-333333333333";
+  let good=format!(r#"{{"kind":"open_mcp_row","row":"{alias}","action":"delete"}}"#);
+  let (request_ok,_)=parse_settings_request(request(&good).as_bytes()).unwrap();
+  for invalid in [
+   format!(r#"{{"kind":"open_mcp_row","row":"{alias}","action":"delete","endpoint":"hidden"}}"#),
+   format!(r#"{{"kind":"open_mcp_row","row":"{alias}","action":"delete","approved":true}}"#),
+   good.replace("delete","apply"),good.replace(alias,"server-1")
+  ]{assert!(parse_settings_request(request(&invalid).as_bytes()).is_none())}
+  let mut p=projection(3);p.capabilities.mcp_manager=true;p.mcp_rows=Some(BTreeMap::from([(alias.into(),("preset".into(),"saved".into()))]));
+  let (wrong,_)=parse_settings_request(request(&good.replace("delete","disconnect")).as_bytes()).unwrap();
+  let mut gate=SettingsGate::new(bind()).unwrap();assert!(gate.ready());assert!(gate.offer(&read()));assert!(gate.publish(p));
+  assert!(!gate.offer(&wrong));assert!(gate.offer(&request_ok));assert!(!gate.offer(&request_ok));
+  let SettingsRequest::Review{review,..}=&request_ok else{panic!()};
+  assert!(!SettingsDefaultsResult::Rejected.matches(review));assert!(gate.review_ended(review));assert!(!gate.review_ended(review));
  }
  #[test]fn preset_requires_exact_issued_view_and_closed_choice(){
   let text=request(r#"{"kind":"add_profile_preset","preset":"gemini"}"#);

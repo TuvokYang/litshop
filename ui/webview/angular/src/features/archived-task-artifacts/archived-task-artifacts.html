@@ -1,0 +1,64 @@
+@if(owner;as o){
+ @if(o.view();as view){
+  <section class="archive-tasks" aria-label="归档任务成果">
+   <header class="archive-heading"><span>归档任务成果</span>
+    @if(view.p;as p){<span class="archive-count">{{p.total}}</span>}
+   </header>
+   @if(view.unavailable){
+    <p class="archive-status" role="status">成果已不可用，请重新打开结果。</p>
+   }@else if(view.p;as p){
+    @if(p.total===0){<p class="archive-status">没有归档任务。</p>}
+    <div class="archive-task-list" [attr.aria-busy]="view.busy">
+     @for(row of p.tasks;track row.id){
+      <button class="archive-row" type="button" [disabled]="view.busy||!row.selectable"
+       [class.selected]="o.selectedChoice()===row.id" [attr.aria-pressed]="o.selectedChoice()===row.id"
+       (click)="o.select(row,$event,p)">
+       <span class="archive-name">{{row.title}}</span><span class="archive-meta">{{o.labels[row.status]}}</span>
+      </button>
+     }
+    </div>
+    @if(view.previous||view.next){
+     <nav class="archive-pages" aria-label="任务分页">
+      <button type="button" [disabled]="view.busy||!view.previous" (click)="o.page(-1,$event,p)">上一页</button>
+      <span>{{view.pageLabel}}</span>
+      <button type="button" [disabled]="view.busy||!view.next" (click)="o.page(1,$event,p)">下一页</button>
+     </nav>
+    }
+    @if(view.phase==='select'){<p class="archive-status" role="status">正在核对归档任务的成果记录…</p>}
+    @if(view.attempt;as a){
+     <div class="archive-attempt">
+      <header class="archive-heading"><span class="archive-name">{{a.title}}</span></header>
+      @if(a.availability==='unavailable'){
+       <p class="archive-status" role="status">无法确认该任务的归档成果。</p>
+      }@else{
+       @if(a.captureComplete===false){<p class="archive-status">仅展示已经确认归属的文件。</p>}
+       <div class="archive-files" aria-label="已确认的任务成果" [attr.aria-busy]="view.busy">
+        @for(file of a.files;track file.id){
+         <button class="archive-row" type="button" [disabled]="view.busy||!file.canRead" (click)="o.read(a,file,$event,p)">
+          <span class="archive-name">{{file.relativePath}}</span><span class="archive-meta">{{o.fileMeta(file)}}</span>
+         </button>
+        }
+       </div>
+       @if(view.phase==='read'){<p class="archive-status" role="status">正在读取归档文件…</p>}
+       @if(view.showPreview){
+        @if(a.preview;as preview){
+        <div class="archive-preview" aria-label="任务成果预览">
+         <div class="archive-heading"><span class="archive-name">{{preview.relativePath}}</span></div>
+         @if(preview.content.kind==='text'){
+          <pre>{{preview.content.text}}</pre>
+          @if(preview.content.truncated){<p class="archive-status">仅展示文件开头。</p>}
+         }@else{
+          <p class="archive-status">二进制文件（{{preview.content.size}} B）</p>
+         }
+        </div>
+        }
+       }
+      }
+     </div>
+    }
+   }@else{
+    <p class="archive-status" role="status">正在读取归档任务…</p>
+   }
+  </section>
+ }
+}

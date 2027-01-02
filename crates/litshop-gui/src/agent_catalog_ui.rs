@@ -850,6 +850,13 @@ impl AgentWindow{
                     let result=this.save_profile(cx);
                     let saved=result.is_ok();this.report(result,cx);if saved{this.request_add_owned_close(window,cx);}
                 }))));
+        #[cfg(all(windows,feature="native-webview-host"))]
+        let controls=controls.children(self.native_add_surface.details_visible().then(||{
+            let label=match i18n::locale(){i18n::Locale::ZhCn=>"返回配置",i18n::Locale::EnUs=>"Back to setup"};
+            Button::new("add-agent-return-form").small().label(label).on_click(cx.listener(|this,_,_,cx|{
+                this.native_add_surface.return_from_details();cx.notify();
+            }))
+        }));
         div().size_full().flex().flex_col().min_w_0().min_h_0().bg(rgb(ds::SURFACE)).child(body).child(controls)
     }
     pub(super) fn render_catalog_dialog(&self,cx:&mut Context<Self>)->Div{
@@ -1267,3 +1274,6 @@ mod picker_path_identification_tests{
         #[cfg(windows)]assert!(!picker_local_path(Path::new(r"\\host\share\unknown.exe")));
     }
 }
+
+#[path="native_add_agent_draft.rs"]
+pub(super) mod native_add_agent_draft;

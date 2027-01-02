@@ -115,7 +115,7 @@ impl Controller{
             tasks:self.tasks.iter().skip(page*TASK_PAGE).take(TASK_PAGE).map(|t|t.option.clone()).collect(),
             attempt:self.selected.as_ref().map(|s|s.view.clone())})
     }
-    fn witness(&self,detail:&ResultSelection,result_view:&str)->bool{
+    pub(super) fn witness(&self,detail:&ResultSelection,result_view:&str)->bool{
         self.result.as_ref().is_some_and(|r|same_result(r,detail))&&self.result_view.as_deref()==Some(result_view)
     }
     pub(super) fn select(&mut self,detail:&ResultSelection,intent:Intent)->Option<PrepareWork>{

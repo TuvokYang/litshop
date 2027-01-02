@@ -1,0 +1,4 @@
+:root{color-scheme:light dark;--surface:#fff;--ink:#252525;--muted:#6b6b70;--line:#dddde1;--hover:#eeeeef}
+@media(prefers-color-scheme:dark){:root{--surface:#202124;--ink:#e6e6e6;--muted:#aaaab0;--line:#424247;--hover:#34353a}}
+html,body{margin:0;width:100%;height:100%;min-width:0;min-height:0;overflow:hidden;font-family:system-ui,sans-serif;background:var(--surface);color:var(--ink)}
+main#workspace{display:block;width:100%;height:100%;min-width:0;min-height:0}

@@ -1,0 +1,43 @@
+@if(store.view();as vm){
+ <section class="add-agent-form" aria-label="添加 Agent">
+  <div class="add-agent-content">
+   <div class="add-agent-heading"><span>{{vm.preset}}</span><small>{{vm.status}}</small></div>
+   @if(vm.manual){
+    <label class="add-agent-field">名称
+     <input type="text" maxlength="256" [value]="store.name()" (input)="store.name.set($any($event.target).value)" [disabled]="store.recognition()!==''" aria-label="名称" autocomplete="off">
+    </label>
+   }
+   <div class="add-agent-field">程序
+    <div class="add-agent-path">
+     <span class="add-agent-selection">{{vm.path}}</span>
+     <button litIconButton iconSrc="icons/document.svg" iconClass="add-agent-icon" label="浏览文件" [disabled]="!vm.commands.browseFile" (click)="store.submit('browse_file',vm.source,$event)"></button>
+     <button litIconButton iconSrc="icons/folder.svg" iconClass="add-agent-icon" label="浏览目录" [disabled]="!vm.commands.browseFolder" (click)="store.submit('browse_folder',vm.source,$event)"></button>
+    </div>
+   </div>
+   @if(vm.manual&&vm.recognized.length){
+    <label class="add-agent-field">识别类型
+     <select [value]="store.recognition()" (change)="store.recognition.set($any($event.target).value)" aria-label="识别类型">
+      <option value="">手动配置</option>
+      @for(row of vm.recognized;track row.id){<option [value]="row.id">{{row.label}}</option>}
+     </select>
+    </label>
+   }
+   <div class="add-agent-parameters">
+    <span>参数 {{vm.argumentCount}}</span>
+    <button type="button" [disabled]="!vm.commands.nativeDetails" (click)="store.submit('native_details',vm.source,$event)">路径与参数</button>
+   </div>
+  </div>
+  <footer class="add-agent-actions">
+   <button type="button" [disabled]="!vm.commands.cancel" (click)="store.submit('cancel',vm.source,$event)">取消</button>
+   <button type="button" [disabled]="!vm.apply" (click)="store.submit('apply',vm.source,$event)">应用</button>
+  </footer>
+ </section>
+}@else{
+ <div class="add-agent-status" role="status">
+  @switch(store.phase()){
+   @case('handoff'){正在打开本机配置…}
+   @case('unavailable'){配置暂不可用，请关闭后重新打开。}
+   @default{加载配置中…}
+  }
+ </div>
+}

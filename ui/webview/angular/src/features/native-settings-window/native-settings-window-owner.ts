@@ -20,7 +20,7 @@ const bindingToken=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{64}$
 const uuid4=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const revision=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
 const actualActivation=(event:Event):boolean=>event instanceof Event&&event.type==='click'&&event.isTrusted===true;
-const nativeCommands=new Set(['add_profile','add_profile_preset','open_mcp_manager','edit_profile','delete_profile','set_role','apply_profile_defaults','apply_profile_configuration','review_profile_probe','apply_global_builtin','apply_global_rules']);
+const nativeCommands=new Set(['add_profile','add_profile_preset','open_mcp_manager','open_mcp_new','open_mcp_row','edit_profile','delete_profile','set_role','apply_profile_defaults','apply_profile_configuration','review_profile_probe','apply_global_builtin','apply_global_rules']);
 type Pending=Readonly<{viewId:string;requestId:string;revision:number}> & (
  {kind:'form'}|{kind:'defaults';profileRevision:number}|{kind:'builtin'}|{kind:'rules'}
 );

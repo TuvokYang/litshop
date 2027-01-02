@@ -3,9 +3,10 @@ import type {ResearchSnapshot} from '../../../../src/contracts.js';
 import {Icon,IconButton} from '../../shared/icon/icon.js';
 import {ArtifactPanelStore,type ArtifactTabView} from './artifact-panel-store.js';
 import {ArtifactRaster} from './artifact-raster.js';
+import {DeclarativeArtifactView} from './declarative-html/declarative-html-artifact-view.js';
 
 @Component({
- selector:'lit-artifact-panel',standalone:true,imports:[Icon,IconButton,ArtifactRaster],providers:[ArtifactPanelStore],
+ selector:'lit-artifact-panel',standalone:true,imports:[Icon,IconButton,ArtifactRaster,DeclarativeArtifactView],providers:[ArtifactPanelStore],
  changeDetection:ChangeDetectionStrategy.OnPush,templateUrl:'./artifact-panel.html',
  styles:'.artifact-view-toggle{display:grid;place-items:center;width:24px;height:24px;padding:0;flex:none}.artifact-view-toggle svg{width:16px;height:16px;display:block}.artifact-static-status{display:block;font-size:11px;color:var(--muted);margin-bottom:6px}',
  host:{'class':'artifact-tab-panel','role':'complementary','[hidden]':'!available()','[class.collapsed]':'collapsed()','[attr.aria-label]':'store.copy().panel'},

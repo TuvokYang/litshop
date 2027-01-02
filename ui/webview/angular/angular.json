@@ -141,7 +141,9 @@
               },
               "outputPath": "dist-owners/native-reader-assistant-owner",
               "tsConfig": "tsconfig.owners.json",
-              "styles": ["src/entries/native-reader-assistant.css"]
+              "styles": [
+                "src/entries/native-reader-assistant.css"
+              ]
             },
             "native-workbench-owner": {
               "browser": "src/entries/native-workbench.ts",
@@ -169,6 +171,28 @@
               },
               "outputPath": "dist-owners/independent-fixture",
               "tsConfig": "tsconfig.fixtures.json"
+            },
+            "native-add-agent-owner": {
+              "browser": "src/entries/native-add-agent.ts",
+              "index": {
+                "input": "src/entries/native-add-agent.html",
+                "output": "add.html"
+              },
+              "outputPath": "dist-owners/native-add-agent-owner",
+              "tsConfig": "tsconfig.owners.json",
+              "styles": ["src/entries/native-add-agent.css"]
+            },
+            "native-archived-task-owner": {
+              "browser": "src/entries/native-archived-task.ts",
+              "index": {
+                "input": "src/entries/native-archived-task.html",
+                "output": "artifacts.html"
+              },
+              "outputPath": "dist-owners/native-archived-task-owner",
+              "tsConfig": "tsconfig.owners.json",
+              "styles": [
+                "src/entries/native-archived-task.css"
+              ]
             }
           },
           "defaultConfiguration": "production"

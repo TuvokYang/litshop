@@ -6,6 +6,7 @@
  //! bounded read job off the UI lane, and conceal its WebView before native
  //! form handoff. No new platform IPC route is registered here.
 use super::*;
+use crate::mcp_manager_ui::{McpStart,NativeMcpPresentation};
 use litshop_rpc::native_agent_settings_view::{NativeAgentSettingsRead,NativeAgentSettingsSnapshot,NativeProbeChoices,NativeGlobalBuiltinPublication,NativeGlobalRulesPublication};
 use litshop_plugins::execution_result_guard::ResultGuard;
 use serde::Deserialize;
@@ -51,9 +52,10 @@ fn can_handoff(owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>)->bool
 pub(crate) enum NativeSettingsPresentation{ReadOnly,NativeFormHandoff}
 pub(crate) struct NativeSettingsReadJob{
     ticket:Arc<()>,reader:Option<Arc<NativeAgentSettingsRead>>,guard:ResultGuard,view_id:String,revision:u64,locale:String,
+    mcp:Option<litshop_plugins::mcp_runtime::McpConnectionManager>,
 }
 pub(crate) struct NativeSettingsReadCompletion{
-    ticket:Arc<()>,result:Result<(Arc<NativeAgentSettingsRead>,NativeAgentSettingsSnapshot)>,
+    ticket:Arc<()>,result:Result<(Arc<NativeAgentSettingsRead>,NativeAgentSettingsSnapshot,Option<NativeMcpPresentation>)>,
 }
 impl NativeSettingsReadJob{
     /// Called on a background lane, not during GPUI render/borrow or WebView
@@ -63,7 +65,9 @@ impl NativeSettingsReadJob{
         let result=(||{
             let read=match self.reader{Some(r)=>r,None=>Arc::new(NativeAgentSettingsRead::open_device()?)};
             let snapshot=read.read(&self.locale,&self.view_id,self.revision,&self.guard)?;
-            Ok((read,snapshot))
+            let mcp=self.mcp.as_ref().and_then(|manager|NativeMcpPresentation::capture(manager,snapshot.value().get("mcpPresets"),&self.locale,&self.guard));
+            read.verify_device_path()?;
+            Ok((read,snapshot,mcp))
         })();
         NativeSettingsReadCompletion{ticket:self.ticket,result}
     }
@@ -133,6 +137,8 @@ enum NativeSettingsCommand{
     AddProfile{},
     AddProfilePreset{preset:String},
     OpenMcpManager{},
+    OpenMcpNew{},
+    OpenMcpRow{row:String,action:String},
     ApplyGlobalRules{#[serde(rename="savedRevision",deserialize_with="canonical_rule_revision")] saved_revision:u64,rules:Vec<String>},
     ApplyGlobalBuiltin{#[serde(rename="resourceId")] resource_id:String,#[serde(rename="resourceRevision")] resource_revision:u64,enabled:bool},
     EditProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
@@ -147,9 +153,11 @@ enum NativeSettingsCommand{
         #[serde(default)] choices:BTreeMap<String,u8>},
 }
 impl NativeSettingsCommand{
-    fn matches(&self,snapshot:&NativeAgentSettingsSnapshot,probes:&BTreeMap<String,PresentedProbe>,mcp_manager:bool)->bool{
+    fn matches(&self,snapshot:&NativeAgentSettingsSnapshot,probes:&BTreeMap<String,PresentedProbe>,mcp_manager:bool,mcp:Option<&NativeMcpPresentation>)->bool{
         match self{
             Self::OpenMcpManager{}=>mcp_manager,
+            Self::OpenMcpNew{}=>mcp_manager&&mcp.is_some(),
+            Self::OpenMcpRow{row,action}=>mcp_manager&&mcp.and_then(|m|m.select(row,action)).is_some(),
             Self::ApplyGlobalRules{saved_revision,rules}=>snapshot.matches_global_rules(*saved_revision,rules),
             Self::ApplyGlobalBuiltin{resource_id,resource_revision,enabled}=>snapshot.matches_global_builtin(resource_id,*resource_revision,*enabled),
             Self::AddProfile{}|Self::AddProfilePreset{..}=>snapshot.value()["profiles"].as_array().is_some_and(|p|p.len()<64),
@@ -191,6 +199,7 @@ struct Presented{
     probes:BTreeMap<String,PresentedProbe>,
     add_presets:BTreeSet<String>,
     mcp_manager:bool,
+    mcp_panel:Option<NativeMcpPresentation>,
 }
 struct Pending{ticket:Arc<()>,view_id:String,revision:u64,mode:NativeSettingsPresentation}
 pub(crate) struct NativeAgentSettingsBridge{
@@ -225,7 +234,8 @@ impl NativeAgentSettingsBridge{
         self.revoke_handoff();self.presented=None;self.revision+=1;
         let view_id=Uuid::new_v4().to_string();let ticket=Arc::new(());
         self.pending=Some(Pending{ticket:ticket.clone(),view_id:view_id.clone(),revision:self.revision,mode});
-        Some(NativeSettingsReadJob{ticket,reader:self.reader.clone(),guard:self.guard.clone(),view_id,revision:self.revision,locale:locale.into()})
+        Some(NativeSettingsReadJob{ticket,reader:self.reader.clone(),guard:self.guard.clone(),view_id,revision:self.revision,locale:locale.into(),
+            mcp:(mode==NativeSettingsPresentation::NativeFormHandoff).then(||owner.outbound_mcp_manager.clone())})
     }
     /// Return only sanitized closed settings display. An unavailable/stale
     /// result clears authority; never expose raw exception/paths or pretend
@@ -234,7 +244,7 @@ impl NativeAgentSettingsBridge{
     pub(crate) fn complete_read(&mut self,owner:&AgentWindow,window:&Window,cx:&Context<AgentWindow>,completion:NativeSettingsReadCompletion)->Option<Value>{
         if !self.current(owner,window,cx)||!self.pending.as_ref().is_some_and(|p|Arc::ptr_eq(&p.ticket,&completion.ticket)){return None;}
         let pending=self.pending.take()?;
-        let (reader,snapshot)=completion.result.ok()?;
+        let (reader,snapshot,mcp)=completion.result.ok()?;
         reader.verify_device_path().ok()?;
         let mut value=snapshot.value().clone();
         let handoff=pending.mode==NativeSettingsPresentation::NativeFormHandoff&&can_handoff(owner,window,cx)&&self.seen.len()<256;
@@ -246,6 +256,8 @@ impl NativeAgentSettingsBridge{
         }
         let mcp_manager=handoff;
         if mcp_manager{value["nativeMcpManager"]=json!(true);}
+        let mcp_panel=if handoff{mcp}else{None};
+        if let Some(panel)=&mcp_panel{value["nativeMcpPanel"]=panel.display();}
         // Separate capability of the actual dedicated physical settings
         // actor; generic editResource remains false and every row inert
         // on all other renderer/owner channels.
@@ -277,7 +289,7 @@ impl NativeAgentSettingsBridge{
         self.guard.check_json(&value).ok()?;
         self.guard.check_bytes(&serde_json::to_vec(&value).ok()?).ok()?;
         self.reader=Some(reader);
-        self.presented=Some(Presented{snapshot,view_id:pending.view_id,revision:pending.revision,handoff,probes,add_presets,mcp_manager});
+        self.presented=Some(Presented{snapshot,view_id:pending.view_id,revision:pending.revision,handoff,probes,add_presets,mcp_manager,mcp_panel});
         Some(value)
     }
     /// Consume exactly one matching current view before taking over the
@@ -289,12 +301,17 @@ impl NativeAgentSettingsBridge{
         let id=request_uuid(&intent.request_id)?;
         let view=self.presented.as_ref()?;
         if intent.version!=1||intent.kind!=IntentKind::Review||intent.view_id!=view.view_id||intent.expected_revision!=view.revision||
-            !view.handoff||self.seen.contains(&id)||!intent.command.matches(&view.snapshot,&view.probes,view.mcp_manager){return None;}
+            !view.handoff||self.seen.contains(&id)||!intent.command.matches(&view.snapshot,&view.probes,view.mcp_manager,view.mcp_panel.as_ref()){return None;}
         if let NativeSettingsCommand::AddProfilePreset{preset}=&intent.command{
             if !view.add_presets.contains(preset)||!valid_add_preset(preset){return None;}
         }
         let reader=self.reader.clone()?;
         let view=self.presented.take()?;
+        let mcp_start=match &intent.command{
+            NativeSettingsCommand::OpenMcpNew{}=>Some(McpStart::New),
+            NativeSettingsCommand::OpenMcpRow{row,action}=>Some(view.mcp_panel.as_ref()?.select(row,action)?),
+            _=>None
+        };
         self.revoke_handoff();self.seen.insert(id);
         // Bounded existing registry read and exact guard recheck. No catalog
         // scan, provider launch, or modal side effect is done here.
@@ -306,7 +323,7 @@ impl NativeAgentSettingsBridge{
             reader.verify_current(&view.snapshot,&self.guard).ok()?;
         }
         let token=Arc::new(std::sync::atomic::AtomicBool::new(true));self.issued_handoff=Some(token.clone());
-        Some(NativeSettingsFormHandoff{scope:self.scope.clone(),reader,snapshot:view.snapshot,guard:self.guard.clone(),command:intent.command,token,probes:view.probes})
+        Some(NativeSettingsFormHandoff{scope:self.scope.clone(),reader,snapshot:view.snapshot,guard:self.guard.clone(),command:intent.command,token,probes:view.probes,mcp_start})
     }
 }
 
@@ -326,6 +343,7 @@ pub(crate) struct NativeSettingsFormHandoff{
     command:NativeSettingsCommand,
     token:Arc<std::sync::atomic::AtomicBool>,
     probes:BTreeMap<String,PresentedProbe>,
+    mcp_start:Option<McpStart>,
 }
 /// A single actual owner-reviewed Global preference request, moved to a
 /// background worker. The original bridge, physical job permit and exact
@@ -429,6 +447,10 @@ impl NativeSettingsFormHandoff{
                     open_agent_add_owned(owner.library_root.clone(),window,cx)?;
                 },
                 OpenMcpManager{}=>{crate::mcp_manager_ui::open_for(window,cx)?;},
+                OpenMcpNew{}|OpenMcpRow{..}=>{
+                    let Some(start)=self.mcp_start else{return Ok(false)};
+                    crate::mcp_manager_ui::open_for_start(owner.outbound_mcp_manager.clone(),start,window,cx)?;
+                },
                 AddProfilePreset{preset}=>{
                     let preset=if preset=="custom"{None}else{
                         Some(litshop_plugins::agent_catalog::builtin_agent_catalog().into_iter()

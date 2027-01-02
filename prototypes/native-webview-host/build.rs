@@ -14,10 +14,10 @@ fn allows(name:&str,entry:&str)->bool{
 }
 fn complete(seen:&BTreeSet<&str>,entry:&str)->bool{
     seen.contains(entry)&&seen.contains("main.js")&&seen.contains("styles.css")
-        &&ICONS.iter().all(|n|seen.contains(n))&&(entry=="assistant.html"||ROLE_MEDIA.iter().all(|(media,_)|seen.contains(media)))
+        &&ICONS.iter().all(|n|seen.contains(n))&&(matches!(entry,"assistant.html"|"artifacts.html"|"add.html")||ROLE_MEDIA.iter().all(|(media,_)|seen.contains(media)))
 }
 fn main(){
-    for name in ["LITSHOP_APPROVED_WEBVIEW_DIST","LITSHOP_APPROVED_WEBVIEW_MANIFEST","LITSHOP_APPROVED_SETTINGS_DIST","LITSHOP_APPROVED_SETTINGS_MANIFEST","LITSHOP_APPROVED_READER_ASSISTANT_DIST","LITSHOP_APPROVED_READER_ASSISTANT_MANIFEST"]{
+    for name in ["LITSHOP_APPROVED_WEBVIEW_DIST","LITSHOP_APPROVED_WEBVIEW_MANIFEST","LITSHOP_APPROVED_SETTINGS_DIST","LITSHOP_APPROVED_SETTINGS_MANIFEST","LITSHOP_APPROVED_READER_ASSISTANT_DIST","LITSHOP_APPROVED_READER_ASSISTANT_MANIFEST","LITSHOP_APPROVED_ARCHIVED_TASK_DIST","LITSHOP_APPROVED_ARCHIVED_TASK_MANIFEST","LITSHOP_APPROVED_ADD_AGENT_DIST","LITSHOP_APPROVED_ADD_AGENT_MANIFEST"]{
         println!("cargo:rerun-if-env-changed={name}");
     }
     if env::var_os("CARGO_FEATURE_WINDOWS_HOST").is_none()
@@ -40,6 +40,18 @@ fn main(){
         (Some(dist),Some(manifest))=>{append_owner(&assets,&mut code,dist,manifest,
             "assistant.html","LITSHOP-WEBVIEW-ANGULAR-READER-ASSISTANT-ASSETS-V1","reader-assistant/","reader-assistant-");},
         _=>panic!("dedicated reader assistant owner requires both approved dist and manifest"),
+    }
+    match (env::var_os("LITSHOP_APPROVED_ARCHIVED_TASK_DIST"),env::var_os("LITSHOP_APPROVED_ARCHIVED_TASK_MANIFEST")){
+        (None,None)=>{},
+        (Some(dist),Some(manifest))=>{append_owner(&assets,&mut code,dist,manifest,
+            "artifacts.html","LITSHOP-WEBVIEW-ANGULAR-ARCHIVED-TASK-ASSETS-V1","archived-task/","archived-task-");},
+        _=>panic!("dedicated archived task owner requires both approved dist and manifest"),
+    }
+    match (env::var_os("LITSHOP_APPROVED_ADD_AGENT_DIST"),env::var_os("LITSHOP_APPROVED_ADD_AGENT_MANIFEST")){
+        (None,None)=>{},
+        (Some(dist),Some(manifest))=>{append_owner(&assets,&mut code,dist,manifest,
+            "add.html","LITSHOP-WEBVIEW-ANGULAR-ADD-AGENT-ASSETS-V1","add-agent/","add-agent-");},
+        _=>panic!("dedicated Add Agent owner requires both approved dist and manifest"),
     }
     code.push_str("];\n");
     writeln!(code,"const ASSET_VERSION: &str = {version:?};").unwrap();

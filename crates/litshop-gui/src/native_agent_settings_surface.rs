@@ -17,6 +17,7 @@ impl gpui::Global for SettingsOwners{}
 #[derive(Default)]
 pub(super) struct NativeSettingsSurface(Rc<Control>);
 impl NativeSettingsSurface{
+ pub(super) fn returning_from_native_form(&self)->bool{self.0.handoff.get()}
  pub(super) fn close_may_proceed(&self)->bool{
   let c=&self.0;
   if !c.live.get()&&c.binding.ordinary_close_ready(){return true}

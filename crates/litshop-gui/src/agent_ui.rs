@@ -664,6 +664,8 @@ pub(super) struct AgentWindow{
     config_open:bool,
     #[cfg(all(windows,feature="native-webview-host"))]
     native_settings_surface:native_settings_surface::NativeSettingsSurface,
+    #[cfg(all(windows,feature="native-webview-host"))]
+    native_add_surface:native_add_surface::NativeAddOwnerSurface,
     add_profile_dialog:bool,
     add_receipt:Option<std::rc::Rc<std::cell::Cell<Option<String>>>>,
     add_committed:bool,
@@ -752,6 +754,8 @@ impl AgentWindow{
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
             #[cfg(all(windows,feature="native-webview-host"))]
             native_settings_surface:Default::default(),
+            #[cfg(all(windows,feature="native-webview-host"))]
+            native_add_surface:Default::default(),
             config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),model_overviews:Default::default(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,research_section_collapsed:false,chats_section_collapsed:false,sidebar_section_resize:Default::default(),error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
@@ -2464,6 +2468,8 @@ impl AgentWindow{
     /// the close cancels only this dialog's install, not any research session.
     fn may_close_add_owned(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{
         if !self.add_profile_dialog||self.add_close_pending{return false;}
+        #[cfg(all(windows,feature="native-webview-host"))]
+        if !self.native_add_surface.close_may_proceed(){return false}
         if crate::owned_dialog::active(window,cx){crate::owned_dialog::focus_active(window,cx);return false;}
         if !self.catalog.prepare_close(){cx.notify();return false;}
         if !self.add_committed&&!self.confirm_discard_settings(cx){return false;}
@@ -2584,7 +2590,13 @@ impl Render for AgentWindow{
              }))
             .child(div().flex_1()));
         let body=if project_visible{self.render_study_projects(window,cx)}else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
-                 else if self.add_profile_dialog{self.render_add_agent_picker(cx)}
+                 else if self.add_profile_dialog{
+                     #[cfg(all(windows,feature="native-webview-host"))]
+                     {if self.native_add_surface.presenting(){div().size_full().bg(rgb(ds::SURFACE))}
+                     else{self.render_add_agent_picker(cx)}}
+                     #[cfg(not(all(windows,feature="native-webview-host")))]
+                     {self.render_add_agent_picker(cx)}
+                 }
                  else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,window,cx)}else{
                      #[cfg(target_os="linux")] {if self.managed_root_form.is_some(){self.render_managed_root(cx)}else if self.verification.is_some(){self.render_verification(cx)}else{self.render_chat(window,cx)}}
                      #[cfg(not(target_os="linux"))] {self.render_chat(window,cx)}
@@ -2664,6 +2676,9 @@ pub(crate) mod native_agent_settings_bridge;
 #[cfg(all(windows,feature="native-webview-host"))]
 #[path="native_agent_settings_surface.rs"]
 pub(crate) mod native_settings_surface;
+#[cfg(all(windows,feature="native-webview-host"))]
+#[path="native_add_agent_surface.rs"]
+mod native_add_surface;
 #[path="agent_settings_extensions_ui.rs"]
 mod settings_extensions;
 #[path="agent_catalog_ui.rs"]
@@ -2747,13 +2762,20 @@ pub(super) fn open_agent_add_owned_preset(library_root:PathBuf,preset:Option<lit
             let r=(||{
                 parent.reload()?;
                 anyhow::ensure!(parent.registry.profiles.iter().any(|p|p.id==id),i18n::text("agent.settings.missing"));
-                parent.reset_profile_form(Some(&id),window,cx);parent.profile_expanded=true;parent.settings_category=SettingsCategory::Models;parent.settings_notice=None;Ok(())
+                parent.reset_profile_form(Some(&id),window,cx);
+                #[cfg(all(windows,feature="native-webview-host"))]
+                {parent.profile_expanded=!parent.native_settings_surface.returning_from_native_form();}
+                #[cfg(not(all(windows,feature="native-webview-host")))]
+                {parent.profile_expanded=true;}
+                parent.settings_category=SettingsCategory::Models;parent.settings_notice=None;Ok(())
             })();parent.report(r,cx);
         }){v.error=Some(format!("{e:#}"));}
 
         v.embedded=true;v.add_profile_dialog=true;
         if let Some(kind)=preset{v.select_picker_kind(kind,window,cx);}
         else{v.reset_profile_form(None,window,cx);v.bind_picker_path_detection(cx);}
+        #[cfg(all(windows,feature="native-webview-host"))]
+        v.start_native_add_surface(window,cx);
         let weak=cx.weak_entity();
         window.on_window_should_close(cx,move|window,cx|
             weak.update(cx,|v,cx|v.may_close_add_owned(window,cx))
