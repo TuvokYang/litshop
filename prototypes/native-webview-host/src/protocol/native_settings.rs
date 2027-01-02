@@ -30,6 +30,8 @@ pub enum SettingsCommand{
  SetRole{profile_id:String,profile_revision:u64,role:String,enabled:bool},
  /// Only saved host-local limit and eligibility draft; not a model override, save or grant.
  ReviewProfileDefaults{profile_id:String,profile_revision:u64,context_budget:Option<u32>,roles:BTreeSet<String>},
+ /// Distinct explicit user Apply; an old REVIEW cannot acquire save semantics.
+ ApplyProfileDefaults{profile_id:String,profile_revision:u64,context_budget:Option<u32>,roles:BTreeSet<String>},
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct SettingsReview{pub view_id:String,pub revision:u64,pub request_id:String,pub command:SettingsCommand}
@@ -98,11 +100,13 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
      let r=text(&c,"role")?;if !role(r){return None}
      SettingsCommand::SetRole{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?,role:r.into(),enabled:boolean(&c,"enabled")?}
     },
-    "review_profile_defaults" if c.len()==5=>{
+    kind @ ("review_profile_defaults"|"apply_profile_defaults") if c.len()==5=>{
      let budget=context_budget(text(&c,"contextBudget")?)?;
      let f=fields(object(&c,"roles")?)?;if f.len()!=ALL_ROLES.len(){return None}
      let mut roles=BTreeSet::new();for name in ALL_ROLES{if boolean(&f,name)?{roles.insert(name.to_owned());}}
-     SettingsCommand::ReviewProfileDefaults{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?,context_budget:budget,roles}
+     let profile_id=id(&c,"profileId")?;let profile_revision=number(&c,"profileRevision")?;
+     if kind=="apply_profile_defaults"{SettingsCommand::ApplyProfileDefaults{profile_id,profile_revision,context_budget:budget,roles}}
+     else{SettingsCommand::ReviewProfileDefaults{profile_id,profile_revision,context_budget:budget,roles}}
     },_=>return None,
    };
    Some((SettingsRequest::Review{binding,review:SettingsReview{view_id,revision,request_id:request_id.into(),command}},Some(raw)))
@@ -127,11 +131,21 @@ impl SettingsProjection{
    SettingsCommand::EditProfile{profile_id,profile_revision}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
    SettingsCommand::DeleteProfile{profile_id,profile_revision}=>self.capabilities.delete&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
    SettingsCommand::SetRole{profile_id,profile_revision,role,enabled}=>self.capabilities.roles&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision&&p.roles.contains(role)!=*enabled),
-   SettingsCommand::ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|{
+   SettingsCommand::ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}|SettingsCommand::ApplyProfileDefaults{profile_id,profile_revision,context_budget,roles}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|{
     let budget_changed=p.context_budget!=*context_budget;let roles_changed=p.roles!=*roles;
     p.revision==*profile_revision&&(budget_changed||roles_changed)&&(!roles_changed||self.capabilities.roles)&&context_budget.is_none_or(|n|n>0)&&roles.iter().all(|r|role(r))
    }),
   }
+ }
+}
+/// Host-only settlement of the explicit Apply. Unknown publication is
+/// never denial/rollback, and only an actual save receipt can carry revision.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum SettingsDefaultsResult{Applied{profile_revision:u64},Rejected,Uncertain}
+impl SettingsDefaultsResult{
+ pub(crate) fn matches(self,r:&SettingsReview)->bool{
+  let SettingsCommand::ApplyProfileDefaults{profile_revision,..}=&r.command else{return false};
+  match self{Self::Applied{profile_revision:next}=>safe_revision(next)&&profile_revision.checked_add(1)==Some(next),Self::Rejected|Self::Uncertain=>true}
  }
 }
 /// One physical document, one binding, one outstanding operation. Clear or
@@ -161,8 +175,14 @@ impl SettingsGate{
   if !self.can_publish(&p){return false}self.reading=false;self.last=p.revision;self.projection=Some(p);true
  }
  pub(crate) fn review_current(&self,r:&SettingsReview)->bool{!self.retired&&self.review.as_ref()==Some(r)}
- pub(crate) fn review_ended(&mut self,r:&SettingsReview)->bool{
+ fn settle_review(&mut self,r:&SettingsReview)->bool{
   if !self.review_current(r){return false}self.review=None;self.reading=true;true
+ }
+ pub(crate) fn review_ended(&mut self,r:&SettingsReview)->bool{
+  !matches!(&r.command,SettingsCommand::ApplyProfileDefaults{..})&&self.settle_review(r)
+ }
+ pub(crate) fn defaults_result(&mut self,r:&SettingsReview,result:SettingsDefaultsResult)->bool{
+  result.matches(r)&&self.settle_review(r)
  }
  pub(crate) fn clear(&mut self,revision:u64)->bool{
   if self.retired||!safe_revision(revision)||revision<self.last{return false}
@@ -231,6 +251,29 @@ impl SettingsGate{
   let budget_only=w.replace("\"writer\":true","\"writer\":false");
   assert!(g.offer(&parse_settings_request(budget_only.as_bytes()).unwrap().0));
   assert!(!g.offer(&r)); // consumed view never rearmed.
+ }
+
+ #[test]fn apply_is_distinct_from_review_and_only_exact_result_allows_refresh(){
+  let roles=r#"{"coordinator":false,"executor":false,"verifier":false,"writer":true,"reviewer":false,"translator":false,"assistant":false,"researcher":true}"#;
+  let old_command=format!(r#"{{"kind":"review_profile_defaults","profileId":"profile-1","profileRevision":7,"contextBudget":"8192","roles":{roles}}}"#);
+  let old=request(&old_command);let apply=old.replace("review_profile_defaults","apply_profile_defaults");
+  let old_request=parse_settings_request(old.as_bytes()).unwrap().0;
+  let apply_request=parse_settings_request(apply.as_bytes()).unwrap().0;
+  let SettingsRequest::Review{review:old_review,..}=old_request.clone()else{unreachable!()};
+  let SettingsRequest::Review{review,..}=apply_request.clone()else{unreachable!()};
+  assert!(matches!(review.command,SettingsCommand::ApplyProfileDefaults{..}));
+  let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());assert!(g.publish(projection(3)));assert!(g.offer(&old_request));
+  assert!(!g.defaults_result(&old_review,SettingsDefaultsResult::Applied{profile_revision:8}));
+  assert!(g.review_ended(&old_review));assert!(g.publish(projection(4)));
+  let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());g.publish(projection(3));assert!(g.offer(&apply_request));
+  assert!(!g.defaults_result(&review,SettingsDefaultsResult::Applied{profile_revision:7}));
+  assert!(!g.defaults_result(&old_review,SettingsDefaultsResult::Applied{profile_revision:8}));
+  assert!(!g.publish(projection(4)));assert!(!g.review_ended(&review));assert!(g.defaults_result(&review,SettingsDefaultsResult::Applied{profile_revision:8}));
+  assert!(!g.defaults_result(&review,SettingsDefaultsResult::Rejected));assert!(!g.offer(&read()));assert!(g.publish(projection(4)));
+  // Unknown publication consumes the exact request and permits only a fresh
+  // host read, not replay or a made-up revision.
+  let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());g.publish(projection(3));assert!(g.offer(&apply_request));
+  assert!(g.defaults_result(&review,SettingsDefaultsResult::Uncertain));assert!(!g.offer(&apply_request));assert!(g.publish(projection(4)));
  }
 
 }

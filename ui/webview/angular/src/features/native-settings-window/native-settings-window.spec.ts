@@ -16,6 +16,7 @@ const ready=(token=binding)=>({version:1,type:'agent.settings.owner.ready',bindi
 const snapshot=(value:SettingsSnapshot=initial,token=binding)=>({version:1,type:'agent.settings.owner.snapshot',binding:token,snapshot:value});
 const clear=(rev=1)=>({version:1,type:'agent.settings.owner.clear',binding,revision:rev});
 const ended=(viewId=id(1),requestId=id(2))=>({version:1,type:'agent.settings.owner.review-ended',binding,viewId,requestId});
+const defaultsResult=(outcome:'applied'|'rejected'|'uncertain',requestId=id(2),profileRevision=4)=>({version:1,type:'agent.settings.owner.defaults-result',binding,viewId:id(1),requestId,outcome,...(outcome==='applied'?{profileRevision}:{})});
 const intent=(s:SettingsSnapshot=initial,requestId=id(2),command:SettingsIntent['command']={kind:'set_role',profileId:'saved-profile',profileRevision:3,role:'writer',enabled:true}):SettingsIntent=>({
  version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,requestId,command});
 function fixture(){
@@ -125,7 +126,7 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
  it('bounded native defaults draft permits only actual saved profile, exact local budget/roles and current binding',()=>{
   const roles=Object.fromEntries(agentRoles.map(r=>[r,r==='researcher'||r==='writer'])) as NativeDefaultsIntent['command']['roles'];
   const draft:NativeDefaultsIntent={version:1,type:'agent.settings.review',viewId:initial.viewId,expectedRevision:initial.revision,requestId:id(2),
-   command:{kind:'review_profile_defaults',profileId:'saved-profile',profileRevision:3,contextBudget:'8192',roles}};
+   command:{kind:'apply_profile_defaults',profileId:'saved-profile',profileRevision:3,contextBudget:'8192',roles}};
   expect(matchNativeDefaults(initial,draft)).toEqual(draft.command);
   for(const budget of ['0','8192k','08192','4294967296',' 8192','8.2','1e3']){
    expect(matchNativeDefaults(initial,{...draft,command:{...draft.command,contextBudget:budget}})).toBeUndefined();
@@ -144,10 +145,16 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
   const f=fixture();f.emit(ready());f.owner.start();f.emit(snapshot());unitActualActivation(f.owner);
   expect(f.owner.request(draft,click(),f.owner.epoch())).toBe(true);
   expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:draft});
-  expect(f.owner.snapshot()).toBeNull();expect(f.owner.phase()).toBe('handoff');
-  expect(f.owner.request(draft,click(),f.owner.epoch())).toBe(false);f.owner.dispose();
+  expect(f.owner.snapshot()).toBeNull();expect(f.owner.phase()).toBe('applying');
+  // No old review-ended, spoofed receipt or premature snapshot is accepted.
+  f.emit(ended());f.emit(defaultsResult('applied',id(900)));f.emit(defaultsResult('applied',id(2),5));f.emit(snapshot({...initial,viewId:id(3),revision:2}));
+  expect(f.owner.phase()).toBe('applying');expect(f.owner.result()).toBeNull();expect(f.owner.snapshot()).toBeNull();
+  f.emit(defaultsResult('applied'));expect(f.owner.phase()).toBe('refreshing');expect(f.owner.result()).toBe('applied');expect(f.owner.snapshot()).toBeNull();
+  const actual:SettingsSnapshot={...initial,viewId:id(3),revision:2,profiles:[{...initial.profiles![0]!,revision:4,contextBudget:8192,roles:['researcher','writer']}]};
+  f.emit(snapshot(actual));expect(f.owner.snapshot()).toEqual(actual);expect(initial.profiles![0]!.contextBudget).toBeUndefined();
+  expect(f.owner.request(draft,click(),f.owner.epoch())).toBe(false);expect(f.sent).toHaveLength(2);f.owner.dispose();
  });
- it('renders a genuine compact defaults dialog, exact local draft, cancel and explicit native handoff (no optimistic save)',async()=>{
+ it('renders a genuine compact defaults dialog, exact local draft, cancel and explicit actual Apply (no optimistic save)',async()=>{
   supplyDialogPlatform();
   const f=fixture();f.emit(ready());unitActualActivation(f.owner);
   TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});
@@ -171,7 +178,10 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
   expect(dialog.querySelectorAll('input[type="text"]')).toHaveLength(1);
   expect(dialog.querySelectorAll('.defaults-role-grid input')).toHaveLength(8);
   const button=(title:string)=>Array.from(root.querySelectorAll<HTMLButtonElement>('.defaults-actions button')).find(b=>b.textContent?.trim()===title)!;
+  expect(button('Apply').disabled).toBe(true); // unchanged Apply is not a hidden editor launch.
+  expect(dialog.querySelector<HTMLButtonElement>('.defaults-full-editor')?.disabled).toBe(false);
   field.value='0';field.dispatchEvent(new Event('input',{bubbles:true}));await settle();expect(button('Apply').disabled).toBe(true);
+  expect(dialog.querySelector<HTMLButtonElement>('.defaults-full-editor')?.disabled).toBe(true);
   expect(f.sent).toHaveLength(1);button('Cancel').click();await settle();expect(root.querySelector('dialog')).toBeNull();expect(f.sent).toHaveLength(1);
   component.nativeIntent({intent:edit(id(3)),activation:click()},f.owner.epoch());await settle();
   const renewed=root.querySelector<HTMLInputElement>('.defaults-input')!;expect(renewed.value).toBe('4096');renewed.value='8k';renewed.dispatchEvent(new Event('input',{bubbles:true}));
@@ -179,9 +189,13 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
   writer.click();await settle();expect(button('Apply').disabled).toBe(false);button('Apply').click();await settle();
   expect(f.sent).toHaveLength(2);
   expect(f.sent.at(-1)).toMatchObject({version:1,type:'agent.settings.owner.request',binding,intent:{viewId:model.viewId,expectedRevision:1,requestId:id(3),
-    command:{kind:'review_profile_defaults',profileId:'saved-profile',profileRevision:3,contextBudget:'8000',roles:{writer:true,researcher:true,reviewer:false}}}});
-  expect(root.querySelector('dialog')).toBeNull();expect(f.owner.snapshot()).toBeNull();expect(f.owner.phase()).toBe('handoff');
+    command:{kind:'apply_profile_defaults',profileId:'saved-profile',profileRevision:3,contextBudget:'8000',roles:{writer:true,researcher:true,reviewer:false}}}});
+  expect(root.querySelector('dialog')).toBeNull();expect(f.owner.snapshot()).toBeNull();expect(f.owner.phase()).toBe('applying');
   expect(model.profiles[0]!.contextBudget).toBe(4096);expect(model.profiles[0]!.roles).toEqual(['researcher']);
+  f.emit(defaultsResult('applied',id(3)));await settle();expect(root.querySelector('.native-settings-window-result')?.textContent).toContain('Applied');
+  const actual:SettingsSnapshot={...model,viewId:id(4),revision:2,profiles:[{...model.profiles[0]!,revision:4,contextBudget:8000,roles:['researcher','writer']}]};
+  f.emit(snapshot(actual));await settle();expect(f.owner.phase()).toBe('ready');expect(f.owner.snapshot()).toEqual(actual);expect(root.querySelector('lit-agent-settings-panel')).not.toBeNull();
+  expect(f.sent).toHaveLength(2); // host refresh only, no renderer read or replay.
   instance.destroy();
  });
  it('an exact physical retirement closes the unsent local defaults dialog without replay or persistence',async()=>{
@@ -194,6 +208,21 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
   instance.detectChanges();await instance.whenStable();expect(instance.nativeElement.querySelector('dialog')).not.toBeNull();
   f.emit(clear());instance.detectChanges();await instance.whenStable();instance.detectChanges();
   expect(instance.nativeElement.querySelector('dialog')).toBeNull();expect(f.sent).toHaveLength(1);instance.destroy();
+ });
+
+ it('rejected and uncertain exact publication receipts never retry and only refresh actual saved settings',()=>{
+  const roles=Object.fromEntries(agentRoles.map(r=>[r,r==='researcher'])) as NativeDefaultsIntent['command']['roles'];
+  for(const outcome of ['rejected','uncertain'] as const){
+   const f=fixture();f.emit(ready());f.owner.start();f.emit(snapshot());unitActualActivation(f.owner);
+   const draft:NativeDefaultsIntent={version:1,type:'agent.settings.review',viewId:initial.viewId,expectedRevision:1,requestId:id(2),
+    command:{kind:'apply_profile_defaults',profileId:'saved-profile',profileRevision:3,contextBudget:'8192',roles}};
+   expect(f.owner.request(draft,click(),f.owner.epoch())).toBe(true);
+   f.emit({...defaultsResult(outcome),profileRevision:4});expect(f.owner.phase()).toBe('applying');
+   f.emit(defaultsResult(outcome));expect(f.owner.result()).toBe(outcome);expect(f.owner.phase()).toBe('refreshing');
+   f.emit(defaultsResult('applied'));expect(f.owner.result()).toBe(outcome); // consumed exact receipt
+   const actual={...initial,viewId:id(3),revision:2};f.emit(snapshot(actual));expect(f.owner.snapshot()).toEqual(actual);
+   expect(f.owner.request(draft,click(),f.owner.epoch())).toBe(false);expect(f.sent).toHaveLength(2);f.owner.dispose();
+  }
  });
 
 });

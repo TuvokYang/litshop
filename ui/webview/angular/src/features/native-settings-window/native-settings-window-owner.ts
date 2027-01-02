@@ -3,7 +3,7 @@ import {matchNativeDefaults,type NativeDefaultsIntent} from './native-profile-de
 import {decodeNativeAgentSettingsOwnerSnapshot,matchSettingsIntent,type SettingsSnapshot,type SettingsIntent} from '../../../../src/agent-settings-contract.js';
 
 export const NATIVE_SETTINGS_WINDOW_URL='https://litshop.localhost/settings/settings.html';
-export type NativeSettingsWindowPhase='waiting'|'reading'|'ready'|'handoff'|'retired'|'unavailable';
+export type NativeSettingsWindowPhase='waiting'|'reading'|'ready'|'handoff'|'applying'|'refreshing'|'retired'|'unavailable';
 type Read=Readonly<{version:1;type:'agent.settings.owner.read';binding:string}>;
 type WireIntent=Omit<SettingsIntent,'command'|'scope'>&{command:SettingsIntent['command']|NativeDefaultsIntent['command']};
 type Request=Readonly<{version:1;type:'agent.settings.owner.request';binding:string;intent:WireIntent}>;
@@ -18,8 +18,11 @@ const bindingToken=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{64}$
 const uuid4=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const revision=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
 const actualActivation=(event:Event):boolean=>event instanceof Event&&event.type==='click'&&event.isTrusted===true;
-const nativeCommands=new Set(['add_profile','edit_profile','delete_profile','set_role','review_profile_defaults']);
-type Pending=Readonly<{viewId:string;requestId:string;revision:number}>;
+const nativeCommands=new Set(['add_profile','edit_profile','delete_profile','set_role','apply_profile_defaults']);
+type Pending=Readonly<{viewId:string;requestId:string;revision:number}> & (
+ {kind:'form'}|{kind:'defaults';profileRevision:number}
+);
+export type NativeDefaultsOutcome='applied'|'rejected'|'uncertain';
 export const NATIVE_SETTINGS_WINDOW_OWNER=new InjectionToken<NativeSettingsWindowOwner>('Private native settings physical owner');
 
 /** Presentation-only bridge of one physical settings window. It never
@@ -27,6 +30,7 @@ export const NATIVE_SETTINGS_WINDOW_OWNER=new InjectionToken<NativeSettingsWindo
  * claims a native form was saved. Only the native AgentWindow owns those. */
 export class NativeSettingsWindowOwner{
  private readonly state=signal<SettingsSnapshot|null>(null);
+ private readonly defaultsResult=signal<NativeDefaultsOutcome|null>(null);
  private readonly phaseState=signal<NativeSettingsWindowPhase>('waiting');
  private readonly generation=signal(0);
  private readonly localeState=signal<'zh-CN'|'en-US'>('zh-CN');
@@ -43,6 +47,7 @@ export class NativeSettingsWindowOwner{
  readonly phase=this.phaseState.asReadonly();
  readonly epoch=this.generation.asReadonly();
  readonly locale=this.localeState.asReadonly();
+ readonly result=this.defaultsResult.asReadonly();
 
  private constructor(private readonly port:PhysicalSettingsPort,private readonly currentDocument:()=>boolean,
   private readonly trusted:(event:Event)=>boolean,private readonly detach:()=>void){}
@@ -83,15 +88,26 @@ export class NativeSettingsWindowOwner{
   }
   if(!this.binding||raw.binding!==this.binding)return false;
   if(raw.type==='agent.settings.owner.clear'&&exact(raw,['version','type','binding','revision'])&&revision(raw.revision)&&raw.revision>=this.last){
+   // If the exact physical owner retires before an Apply receipt, do not
+   // invent a definitive failure: the write may have crossed publication.
+   if(this.pending?.kind==='defaults')this.defaultsResult.set('uncertain');
    this.last=raw.revision;this.retire('retired');return true;
   }
   if(raw.type==='agent.settings.owner.review-ended'&&exact(raw,['version','type','binding','viewId','requestId'])&&
-    this.phaseState()==='handoff'&&this.pending&&raw.viewId===this.pending.viewId&&raw.requestId===this.pending.requestId){
+    this.phaseState()==='handoff'&&this.pending?.kind==='form'&&raw.viewId===this.pending.viewId&&raw.requestId===this.pending.requestId){
    // This correlates the exact native round-trip only; it is NOT a save
    // acknowledgement, and no optimistic settings update follows.
    this.retire('retired');this.resumeAllowed=true;return true;
   }
-  if(raw.type!=='agent.settings.owner.snapshot'||!exact(raw,['version','type','binding','snapshot'])||!(this.phaseState()==='reading'||this.phaseState()==='retired'&&this.resumeAllowed))return false;
+  if(raw.type==='agent.settings.owner.defaults-result'){
+   const pending=this.pending;if(this.phaseState()!=='applying'||pending?.kind!=='defaults'||raw.viewId!==pending.viewId||raw.requestId!==pending.requestId)return false;
+   const outcome=raw.outcome;
+   if(outcome==='applied'){
+    if(!exact(raw,['version','type','binding','viewId','requestId','outcome','profileRevision'])||!revision(raw.profileRevision)||raw.profileRevision!==pending.profileRevision+1)return false;
+   }else if((outcome!=='rejected'&&outcome!=='uncertain')||!exact(raw,['version','type','binding','viewId','requestId','outcome']))return false;
+   this.defaultsResult.set(outcome);this.retire('retired');this.resumeAllowed=true;this.phaseState.set('refreshing');return true;
+  }
+  if(raw.type!=='agent.settings.owner.snapshot'||!exact(raw,['version','type','binding','snapshot'])||!(this.phaseState()==='reading'||(this.phaseState()==='retired'||this.phaseState()==='refreshing')&&this.resumeAllowed))return false;
   // Late snapshots from the consumed view cannot disarm readiness for
   // the promised fresh higher-revision host snapshot.
   if(record(raw.snapshot)&&revision(raw.snapshot.revision)&&raw.snapshot.revision<=this.last)return false;
@@ -109,12 +125,15 @@ export class NativeSettingsWindowOwner{
   // draft. No provider config, path, event, scope or save authority travels.
   const intent:WireIntent={version:1,type:'agent.settings.review',viewId:current.viewId,expectedRevision:current.revision,requestId:raw.requestId,command:{...command}};
   this.seenRequests.add(intent.requestId);
-  this.pending={viewId:intent.viewId,revision:intent.expectedRevision,requestId:intent.requestId};
-  this.state.set(null);this.generation.update(n=>n+1);this.phaseState.set('handoff');
+  this.defaultsResult.set(null);
+  const base={viewId:intent.viewId,revision:intent.expectedRevision,requestId:intent.requestId};
+  this.pending=command.kind==='apply_profile_defaults'?{...base,kind:'defaults',profileRevision:command.profileRevision}:{...base,kind:'form'};
+  this.state.set(null);this.generation.update(n=>n+1);this.phaseState.set(command.kind==='apply_profile_defaults'?'applying':'handoff');
   try{this.port.postMessage({version:1,type:'agent.settings.owner.request',binding,intent});return true;}
   catch{
    // Delivery is ambiguous: permanently retire the visible request, never
    // retry or offer a different view after the same native handoff.
+   if(command.kind==='apply_profile_defaults')this.defaultsResult.set('uncertain');
    this.retire('unavailable');return false;
   }
  }

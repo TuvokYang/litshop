@@ -1,6 +1,9 @@
 //! Owner-scoped reading assistant. The worker owns the ACP adapter; the
 //! document pane never executes a model or accepts an unreviewed prompt.
 use super::*;
+#[path="reader_assistant_owner.rs"]
+mod reader_assistant_owner;
+use reader_assistant_owner::{Gate as OwnerGate,Offer as OwnerOffer,Command as OwnerCommand};
 use crate::reader_assistant_selection::Selection;
 use gpui_component::{ActiveTheme,Disableable,Sizable,button::Button,menu::{DropdownMenu,PopupMenuItem}};
 use crate::{design_system as ds,i18n,owned_dialog};
@@ -183,8 +186,8 @@ impl Workbench {
         // review are completed in the small independent child, not implied by
         // picking an annotation or opening this window.
         let root=self.root.clone();let guard=crate::agent_ui::shared_reader_result_guard(cx);
-        let spec=reader_dialog_spec(purpose,false);
-        owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,purpose,None,w,cx))?;
+        let spec=reader_dialog_spec(purpose,false);let library_epoch=Arc::downgrade(&self.library_open_epoch);
+        owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,purpose,None,library_epoch,w,cx))?;
         Ok(())
     }
     fn continue_reader_assistant(&mut self,id:&str,revision:u64,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
@@ -193,9 +196,9 @@ impl Workbench {
             &&r.key.source==source&&r.key.kind==ReaderAssistantKind::Conversation).context("Reading conversation changed")?.clone();
         let selection=Selection::new(source,record.key.anchor.clone(),record.selected_text.clone())?;
         let root=self.root.clone();let guard=crate::agent_ui::shared_reader_result_guard(cx);
-        let spec=reader_dialog_spec(ReaderAssistantKind::Conversation,true);
+        let spec=reader_dialog_spec(ReaderAssistantKind::Conversation,true);let library_epoch=Arc::downgrade(&self.library_open_epoch);
         // No provider starts until the existing owner launch review.
-        owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,ReaderAssistantKind::Conversation,Some(record),w,cx))?;Ok(())
+        owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,ReaderAssistantKind::Conversation,Some(record),library_epoch,w,cx))?;Ok(())
     }
     pub(super) fn toggle_reader_assistant_history(&mut self,cx:&mut Context<Self>){
         if self.reader_assistant.history_visible {
@@ -355,8 +358,8 @@ fn configured_reader_profile(profiles:&[ProfileChoice],default_id:Option<&str>,p
     profiles.iter().position(|p|p.allows(purpose)&&p.id==id)
 }
 struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
-enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction,Option<ReaderAssistantRecord>),Submit(bool),Stop,Shutdown}
-enum Event {Profiles(Vec<ProfileChoice>,Option<String>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Budget(ReaderBudgetStatus),AdmissionDenied(AdmissionDenial),Error}
+enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction,Option<ReaderAssistantRecord>),Submit(bool),Stop(ReaderRequestId),Shutdown}
+enum Event {Profiles(Vec<ProfileChoice>,Option<String>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Request(ReaderRequestId),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Budget(ReaderBudgetStatus),AdmissionDenied(AdmissionDenial),Error}
 #[derive(Clone,Copy)]
 enum AdmissionDenial{Context,Archive}
 fn report_reader_admission(tx:&mpsc::Sender<Event>,error:&anyhow::Error){
@@ -434,14 +437,14 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         let r=request.take().context("Prompt review expired")?;
                                         if approved{
                                             anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
-                                            current=Some(runtime.submit(r,true)?);
+                                            let id=runtime.submit(r,true)?;current=Some(id);tx.send(Event::Request(id))?;
                                         }else if session_kind.is_some_and(|kind|kind!=ReaderAssistantKind::Conversation)||r.includes_retained_history(){
                                             // Declining the first retained-history prompt or one-shot translation closes this newly opened actor.
                                             runtime.close(session.context("Translation actor unavailable")?)?;
                                             tx.send(Event::Phase(ReaderPhase::Closing))?;
                                         }else{tx.send(Event::Phase(ReaderPhase::Ready))?;}
                                     }
-                                    Command::Stop=>{if let (Some(id),Some(r))=(session,current){runtime.stop(id,r)?;}}
+                                    Command::Stop(expected)=>{if let (Some(id),Some(r))=(session,current){if r==expected{runtime.stop(id,r)?;}}}
                                     Command::Shutdown=>{}
                                 }Ok(())
                             })();if let Err(error)=effect{report_reader_admission(&tx,&error);}
@@ -492,9 +495,11 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
     });(sender,receiver)
 }
 
-struct Dialog {
+pub(super) struct Dialog {
     owner:owned_dialog::DialogOwner<Workbench>,
     root:PathBuf,selection:Selection,
+    library_epoch:std::sync::Weak<()>,child_window:u64,owner_gate:OwnerGate,
+    active_request:Option<ReaderRequestId>,active_question:Option<String>,stop_pending:bool,awaiting_prompt:bool,
     live:Arc<AtomicBool>,sender:mpsc::Sender<Command>,receiver:mpsc::Receiver<Event>,
     focus:gpui::FocusHandle,profiles_loaded:bool,profiles:Vec<ProfileChoice>,selected:Option<usize>,purpose:ReaderAssistantKind,language:&'static str,question:Option<Entity<InputState>>,one_shot_finished:bool,
     preparing:bool,launch:Option<LaunchSummary>,prompt:Option<(String,Option<String>,Option<String>)>,phase:Option<ReaderPhase>,active_kind:Option<ReaderAssistantKind>,error:bool,
@@ -507,7 +512,7 @@ fn prepare_reader_dialog_close(window:&Window,cx:&mut App,live:&AtomicBool,sende
     live.store(false,Ordering::Release);let _=sender.send(Command::Shutdown);true
 }
 impl Dialog {
-    fn new(owner:owned_dialog::DialogOwner<Workbench>,root:PathBuf,selection:Selection,guard:ResultGuard,purpose:ReaderAssistantKind,retained:Option<ReaderAssistantRecord>,w:&mut Window,cx:&mut Context<Self>)->Self{
+    fn new(owner:owned_dialog::DialogOwner<Workbench>,root:PathBuf,selection:Selection,guard:ResultGuard,purpose:ReaderAssistantKind,retained:Option<ReaderAssistantRecord>,library_epoch:std::sync::Weak<()>,w:&mut Window,cx:&mut Context<Self>)->Self{
         let live=Arc::new(AtomicBool::new(true));let (sender,receiver)=spawn_worker(root.clone(),selection.clone(),guard.clone(),live.clone(),purpose,retained.clone());
         // Caption close and the local Escape shortcut share the exact
         // owner/worker teardown. No second close control or launch.
@@ -521,12 +526,14 @@ impl Dialog {
         cx.spawn(async move|weak,cx|{
             loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
         }).detach();
-        Self{owner,root,selection,live,sender,receiver,focus,profiles_loaded:false,profiles:vec![],selected:None,purpose,language,question,one_shot_finished:false,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,budget:ReaderBudgetStatus::default(),admission_denial:None,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
+        Self{owner,root,selection,library_epoch,child_window:w.window_handle().window_id().as_u64(),owner_gate:OwnerGate::new(),active_request:None,active_question:None,stop_pending:false,awaiting_prompt:false,live,sender,receiver,focus,profiles_loaded:false,profiles:vec![],selected:None,purpose,language,question,one_shot_finished:false,preparing:true,launch:None,prompt:None,phase:None,active_kind:None,error:false,continuing,continuation_started:false,budget:ReaderBudgetStatus::default(),admission_denial:None,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:retained,pending_record:None,saved:false,saving:false}
     }
     fn poll(&mut self,cx:&mut Context<Self>)->bool{
         let mut changed=false;
         for _ in 0..128{match self.receiver.try_recv(){
-            Ok(event)=>{changed=true;match event{
+            Ok(event)=>{changed=true;
+                if !matches!(&event,Event::Chunk(_)|Event::Budget(_)){self.owner_gate.invalidate();}
+                match event{
                 Event::Profiles(rows,default_id)=>{
                     self.profiles=rows;self.profiles_loaded=true;self.preparing=false;
                     self.selected=configured_reader_profile(&self.profiles,default_id.as_deref(),self.purpose);
@@ -540,7 +547,7 @@ impl Dialog {
                     if self.purpose==ReaderAssistantKind::Translation&&self.active_kind==Some(ReaderAssistantKind::Translation){self.confirm_launch(true,cx);}
                 },
                 Event::Prompt(p,history,config)=>{
-                    self.preparing=false;
+                    self.awaiting_prompt=false;self.preparing=false;
                     if self.purpose==ReaderAssistantKind::Translation{
                         // One-shot translation may only submit its selected
                         // text envelope; never approve retained history or
@@ -550,7 +557,8 @@ impl Dialog {
                         }else{self.prompt=Some((p,None,None));self.confirm_prompt(true,cx);}
                     }else{self.prompt=Some((p,history,config));}
                 },
-                Event::Phase(p)=>{self.phase=Some(p);self.preparing=matches!(p,ReaderPhase::Opening|ReaderPhase::Running|ReaderPhase::Closing);if p==ReaderPhase::Closed{self.active_kind=None;}if p==ReaderPhase::Failed{self.error=true;}},
+                Event::Phase(p)=>{self.phase=Some(p);self.preparing=matches!(p,ReaderPhase::Opening|ReaderPhase::Running|ReaderPhase::Closing);if p==ReaderPhase::Closed{self.active_kind=None;self.active_request=None;self.active_question=None;self.stop_pending=false;self.awaiting_prompt=false;}if p==ReaderPhase::Failed{self.error=true;}},
+                Event::Request(id)=>{self.active_request=Some(id);self.stop_pending=false;},
                 Event::Chunk(chunk)=>{if self.stream.len().saturating_add(chunk.len())<=256*1024{self.stream.push_str(&chunk);}},
                 Event::Terminal(t)=>{
                     // An explicitly requested completed reply belongs in the
@@ -559,16 +567,16 @@ impl Dialog {
                     // the sole writer is busy, fails, or reports conflict.
                     let completed=t.disposition==ReaderDisposition::Completed&&t.answer.is_some();
                     if self.purpose!=ReaderAssistantKind::Conversation{self.one_shot_finished=true;}
-                    self.terminal=Some(t);self.preparing=false;self.saved=false;self.pending_record=None;
+                    self.active_request=None;self.active_question=None;self.stop_pending=false;self.awaiting_prompt=false;self.terminal=Some(t);self.preparing=false;self.saved=false;self.pending_record=None;
                     if completed{self.save(cx);}
                 },
-                Event::Cache(record)=>{self.cached=Some(record);self.active_kind=None;self.preparing=false;self.saved=true;self.one_shot_finished=true;},
+                Event::Cache(record)=>{self.awaiting_prompt=false;self.cached=Some(record);self.active_kind=None;self.preparing=false;self.saved=true;self.one_shot_finished=true;},
                 Event::Budget(budget)=>self.budget=budget,
-                Event::AdmissionDenied(denial)=>{self.admission_denial=Some(denial);self.preparing=false;self.launch=None;self.prompt=None;},
-                Event::Error=>{self.error=true;self.preparing=false;self.launch=None;self.prompt=None;}
+                Event::AdmissionDenied(denial)=>{self.active_question=None;self.awaiting_prompt=false;self.admission_denial=Some(denial);self.preparing=false;self.launch=None;self.prompt=None;},
+                Event::Error=>{self.awaiting_prompt=false;self.stop_pending=false;self.error=true;self.preparing=false;self.launch=None;self.prompt=None;}
             }},
             Err(mpsc::TryRecvError::Empty)=>break,
-            Err(mpsc::TryRecvError::Disconnected)=>{self.preparing=false;cx.notify();return false;}
+            Err(mpsc::TryRecvError::Disconnected)=>{self.preparing=false;self.active_request=None;self.owner_gate.retire();cx.notify();return false;}
         }}
         if changed{cx.notify();}true
     }
@@ -582,7 +590,7 @@ impl Dialog {
     fn can_action(&self,purpose:ReaderAssistantKind)->bool{
         if purpose!=self.purpose||self.one_shot_finished{return false;}
         if self.continuing&&(purpose!=ReaderAssistantKind::Conversation||self.continuation_started&&matches!(self.phase,None|Some(ReaderPhase::Closed|ReaderPhase::Failed))){return false;}
-        if self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some()||
+        if self.awaiting_prompt||self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some()||
             self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!self.saved{return false;}
         match self.phase{
             Some(ReaderPhase::Ready)=>self.active_kind==Some(purpose),
@@ -591,33 +599,136 @@ impl Dialog {
         }
     }
     fn action(&mut self,purpose:ReaderAssistantKind,cx:&mut Context<Self>){
-        if purpose!=self.purpose||self.one_shot_finished||self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some(){return;}
-        if self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!self.saved{return;}
+        let question=self.question.as_ref().map(|q|q.read(cx).value().to_string());
+        self.action_with_question(purpose,question.as_deref(),cx);
+    }
+    fn action_with_question(&mut self,purpose:ReaderAssistantKind,question:Option<&str>,cx:&mut Context<Self>)->bool{
+        if purpose!=self.purpose||self.one_shot_finished||self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some(){return false;}
+        if self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!self.saved{return false;}
         let action=match purpose{
             ReaderAssistantKind::Translation=>ReaderAction::Translate{target_language:self.language.to_owned()},
-            ReaderAssistantKind::Conversation=>{let Some(question)=self.question.as_ref()else{return};ReaderAction::Chat{question:question.read(cx).value().trim().to_owned()}},
+            ReaderAssistantKind::Conversation=>{let Some(question)=question else{return false;};ReaderAction::Chat{question:question.trim().to_owned()}},
             ReaderAssistantKind::Summary=>ReaderAction::Summarize,
         };
-        let purpose=action.purpose();if !self.can_action(purpose){return;}
+        if let ReaderAction::Chat{question}=&action{
+            if question.is_empty()||question.len()>reader_assistant_owner::MAX_QUESTION||question.contains('\0'){return false;}
+        }
+        let purpose=action.purpose();if !self.can_action(purpose){return false;}
         let cmd=match self.phase{
             Some(ReaderPhase::Ready)=>Command::Prepare(action,self.thread_record.clone()),
             None|Some(ReaderPhase::Closed)=>{
-                let Some(profile)=self.selected.and_then(|i|self.profiles.get(i)).cloned().filter(|p|p.allows(purpose))else{return;};
+                let Some(profile)=self.selected.and_then(|i|self.profiles.get(i)).cloned().filter(|p|p.allows(purpose))else{return false;};
                 // A new provider session does not inherit another session's
                 // live context. Old records remain in the literature history.
                 if !self.continuing{self.thread_record=None;}
                 Command::PrepareLaunch(profile,action)
             },
-            _=>return,
+            _=>return false,
         };
-        self.active_kind=Some(purpose);self.preparing=true;self.error=false;self.admission_denial=None;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
-        if self.sender.send(cmd).is_err(){self.preparing=false;self.error=true;}cx.notify();
+        self.owner_gate.invalidate();self.active_request=None;self.active_question=None;self.stop_pending=false;self.awaiting_prompt=true;self.active_kind=Some(purpose);self.preparing=true;self.error=false;self.admission_denial=None;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
+        let sent=self.sender.send(cmd).is_ok();if !sent{self.awaiting_prompt=false;self.preparing=false;self.error=true;}cx.notify();sent
+    }
+    fn stop_exact(&mut self,expected:ReaderRequestId,cx:&mut Context<Self>)->bool{
+        if self.phase!=Some(ReaderPhase::Running)||self.active_request!=Some(expected)||self.stop_pending{return false;}
+        self.owner_gate.invalidate();
+        let sent=self.sender.send(Command::Stop(expected)).is_ok();
+        self.stop_pending=sent;
+        if !sent{self.error=true;}
+        cx.notify();sent
+    }
+    // Dedicated owner-only seam. It requires this exact owned child, live
+    // library generation and source. Ordinary workbench routes never call it.
+    fn owner_current(&self,window:&Window,cx:&mut Context<Self>)->bool{
+        if !self.live.load(Ordering::Acquire)||self.child_window!=window.window_handle().window_id().as_u64()
+            ||!self.owner.is_current(cx){return false;}
+        let Some(epoch)=self.library_epoch.upgrade()else{return false;};
+        self.owner.update_entity(cx,|owner,_|{
+            owner.root==self.root&&Arc::ptr_eq(&epoch,&owner.library_open_epoch)
+                &&owner.reader_assistant_current_source().as_ref()==Some(&self.selection.source)
+        }).unwrap_or(false)
+    }
+    fn owner_offer(&self)->OwnerOffer{
+        if self.purpose!=ReaderAssistantKind::Conversation{return OwnerOffer::None;}
+        if self.phase==Some(ReaderPhase::Running)&&!self.stop_pending{
+            if let Some(id)=self.active_request{return OwnerOffer::Stop(id);}
+        }
+        if self.can_action(self.purpose){OwnerOffer::Send}else{OwnerOffer::None}
+    }
+    /// Future physical Angular dialog may only read this bounded review-free
+    /// projection once attached to the actual native child; no launch/prompt
+    /// details, IDs, paths, model configuration, or approval capability.
+    pub(super) fn owner_projection(&mut self,window:&Window,cx:&mut Context<Self>)->Result<serde_json::Value>{
+        if !self.owner_current(window,cx){self.owner_gate.retire();anyhow::bail!("Reading dialog owner changed");}
+        let source=match &self.selection.anchor{
+            ReaderAssistantAnchor::Pdf{page,..}=>serde_json::json!({"kind":"pdf","page":page}),
+            ReaderAssistantAnchor::Html{..}=>serde_json::json!({"kind":"html"}),
+            ReaderAssistantAnchor::Markdown{..}|ReaderAssistantAnchor::MarkdownRendered{..}=>serde_json::json!({"kind":"markdown"}),
+        };
+        let checked=|text:&str,limit:usize|->Result<String>{
+            anyhow::ensure!(text.len()<=limit&&!text.contains('\0'),"Reading dialog projection exceeds limit");
+            self.result_guard.check_bytes(text.as_bytes())?;
+            Ok(text.to_owned())
+        };
+        let selected=checked(&self.selection.text,16*1024)?;
+        let history=committed_thread_messages(self.thread_record.as_ref());
+        anyhow::ensure!(history.len()<=512&&history.iter().map(|m|m.text.len()).sum::<usize>()<=2*1024*1024,"Reading dialog history exceeds limit");
+        let messages=history.iter().map(|m|->Result<serde_json::Value>{Ok(serde_json::json!({"role":m.role,"text":checked(&m.text,256*1024)?}))}).collect::<Result<Vec<_>>>()?;
+        let mut question=None;let mut answer=None;
+        if let Some(record)=self.cached.as_ref(){
+            if let Some(m)=record.messages.last().filter(|m|m.role==ReaderAssistantRole::Assistant){answer=Some(checked(&m.text,256*1024)?);}
+        }else if let Some(terminal)=self.terminal.as_ref(){
+            if !terminal_already_displayed(self.thread_record.as_ref(),terminal,self.saved){
+                if terminal.key.kind==ReaderAssistantKind::Conversation{question=Some(checked(&terminal.user_text,16*1024)?);}
+                answer=terminal.answer.as_deref().map(|text|checked(text,256*1024)).transpose()?;
+            }
+        }else{
+            question=self.active_question.as_deref().map(|text|checked(text,16*1024)).transpose()?;
+            if !self.stream.is_empty(){answer=Some(checked(&self.stream,256*1024)?);}
+        }
+        let phase=if self.profiles_loaded&&self.selected.is_none(){"missing-model"}
+            else if self.error{"failed"}else if self.launch.is_some()||self.prompt.is_some(){"review-required"}
+            else if let Some(denial)=self.admission_denial{match denial{AdmissionDenial::Context=>"context-limited",AdmissionDenial::Archive=>"archive-limited"}}
+            else if self.saving{"saving"}
+            else if self.cached.is_some(){"completed"}
+            else if self.stop_pending{"stopping"}
+            else if self.phase==Some(ReaderPhase::Running)&&self.active_request.is_some(){"running"}
+            else if let Some(t)=self.terminal.as_ref(){if t.disposition==ReaderDisposition::Completed&&t.answer.is_some(){"completed"}else{"incomplete"}}
+            else if self.preparing||self.awaiting_prompt{"loading"}
+            else if self.phase==Some(ReaderPhase::Closed){"closed"}
+            else{"ready"};
+        // Only measured provider context is returned; do not infer usage from
+        // selected text size, configured host cap or model profile.
+        let context=self.budget.context.filter(|(_,size)|*size>0)
+            .map(|(used,size)|serde_json::json!({"used":used.to_string(),"size":size.to_string()}));
+        let offer=self.owner_offer();
+        let(scope,revision,commands)=self.owner_gate.snapshot(offer)?;
+        let value=serde_json::json!({"version":1,"scope":scope,"revision":revision,"purpose":self.purpose,
+            "source":source,"selectedText":selected,"messages":messages,"question":question,"answer":answer,
+            "phase":phase,"commands":commands,"context":context,"cached":self.cached.is_some(),"saved":self.saved});
+        anyhow::ensure!(serde_json::to_vec(&value)?.len()<=16*1024*1024,"Reading dialog projection exceeds limit");
+        Ok(value)
+    }
+    /// Called only by an explicit user gesture on this physical, active child
+    /// (the eventual owning transport must verify that gesture as well).
+    /// Sending enters the existing native launch/prompt reviews; no approval
+    /// is implied by a WebView command. Stop carries the actual request ID.
+    pub(super) fn owner_command(&mut self,window:&Window,cx:&mut Context<Self>,raw:&[u8])->Result<()>{
+        if !self.owner_current(window,cx){self.owner_gate.retire();anyhow::bail!("Reading dialog owner changed");}
+        anyhow::ensure!(window.is_window_active(),"Reading dialog is not active");
+        let offer=self.owner_offer();let command=self.owner_gate.consume(offer,raw)?;
+        let sent=match command{
+            OwnerCommand::Send(question)=>self.action_with_question(ReaderAssistantKind::Conversation,Some(&question),cx),
+            OwnerCommand::Stop(id)=>self.stop_exact(id,cx),
+        };
+        anyhow::ensure!(sent,"Reading dialog action unavailable");Ok(())
     }
     fn confirm_launch(&mut self,approved:bool,cx:&mut Context<Self>){
-        if self.launch.take().is_none(){return;}if approved&&self.continuing{self.continuation_started=true;}self.preparing=approved;let _=self.sender.send(Command::Launch(approved));cx.notify();
+        if self.launch.take().is_none(){return;}self.owner_gate.invalidate();if !approved{self.awaiting_prompt=false;}if approved&&self.continuing{self.continuation_started=true;}self.preparing=approved;let _=self.sender.send(Command::Launch(approved));cx.notify();
     }
     fn confirm_prompt(&mut self,approved:bool,cx:&mut Context<Self>){
-        if self.prompt.take().is_none(){return;}self.preparing=approved;let _=self.sender.send(Command::Submit(approved));cx.notify();
+        let Some((question,_,_))=self.prompt.take()else{return;};self.owner_gate.invalidate();
+        self.active_question=(approved&&self.purpose==ReaderAssistantKind::Conversation).then_some(question);
+        self.preparing=approved;let _=self.sender.send(Command::Submit(approved));cx.notify();
     }
     fn save(&mut self,cx:&mut Context<Self>){
         if self.saved||self.saving{return;}
@@ -655,10 +766,10 @@ impl Dialog {
             },cx)?;Ok(stamp)
         });
         let stamp=match started{Ok(Ok(stamp))=>stamp,_=>{self.error=true;cx.notify();return;}};
-        self.saving=true;
+        self.owner_gate.invalidate();self.saving=true;
         cx.spawn(async move|weak,cx|{
             let saved=rx.await.unwrap_or(false);let _=weak.update(cx,|this,cx|{
-                this.saving=false;this.saved=saved;this.error=!saved;
+                this.owner_gate.invalidate();this.saving=false;this.saved=saved;this.error=!saved;
                 if saved{this.pending_record=None;if retained.key.kind==ReaderAssistantKind::Conversation{this.thread_record=Some(retained);}}
                 if saved{let _=this.owner.update_entity(cx,|owner,cx|{
                     // Durable save is independent of the current UI. Do
@@ -849,7 +960,7 @@ impl Render for Dialog{
                 Some(Button::new("reader-assistant-stop").xsmall().h(px(24.)).w(px(if purpose==ReaderAssistantKind::Conversation{26.}else{g.action}))
                     .when(purpose==ReaderAssistantKind::Conversation,|b|b.child(ds::icon("pause",ds::INK,16.)))
                     .when(purpose!=ReaderAssistantKind::Conversation,|b|b.label(i18n::compact("reader.assistant.stop")))
-                    .on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);})) )
+                    .disabled(self.active_request.is_none()||self.stop_pending).on_click(cx.listener(|this,_,_,cx|{if let Some(id)=this.active_request{this.stop_exact(id,cx);}})) )
             }else if !self.one_shot_finished{
                 let (id,label)=match purpose{
                     ReaderAssistantKind::Translation=>("reader-assistant-translate","reader.assistant.translate"),

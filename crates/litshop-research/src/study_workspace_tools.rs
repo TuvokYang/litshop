@@ -1105,6 +1105,7 @@ mod tests {
             let html=r#"<h1>Actual result</h1><p><a href="https://private.invalid">label</a></p><script>SECRET_SCRIPT</script><img src="file:///private/SECRET_IMAGE"><img src="assets/local.svg" alt="Inert diagram">"#;
             let html_receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("report.html","missing","utf8",html))?).unwrap();
             let html_artifact=host.publish(html_receipt.clone())?;
+            assert!(!host.diff_available(&html_artifact));
             let html_request=request(html_artifact.clone(),ArtifactAction::Preview);
             let html_doc=host.read(&html_request)?;assert_eq!(html_doc.source_text,html);
             assert!(serde_json::to_value(&html_doc)?.get("interactive").is_none());
@@ -1128,6 +1129,25 @@ mod tests {
             let changed_html=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("report.html",&html_receipt.sha256,"utf8","<h1>Replaced document</h1>"))?).unwrap();
             assert!(host.revalidate_interactive_candidate(&second_candidate).is_err());
             let changed_ref=host.publish(changed_html.clone())?;
+            assert_eq!(host.diff_before_sha256(&changed_ref),Some(html_receipt.sha256.as_str()));
+            let exact_diff=request(changed_ref.clone(),ArtifactAction::Open);
+            let diff=host.read_diff(&exact_diff)?;
+            assert_eq!(diff.before_text,html);assert_eq!(diff.after_text,"<h1>Replaced document</h1>");
+            assert_eq!(diff.before_sha256,html_receipt.sha256);
+            let mut forged=exact_diff.clone();forged.artifact.file.sha256="0".repeat(64);assert!(host.read_diff(&forged).is_err());
+            let mut stale=exact_diff.clone();stale.view_revision+=1;assert!(host.read_diff(&stale).is_err());
+            assert!(host.read_diff(&request(changed_ref.clone(),ArtifactAction::Preview)).is_err());
+            let gate=Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let live=gate.clone();
+            let mut guarded=OwnerArtifactPreview::new_guarded(lease.clone(),scope.clone(),
+                Arc::new(move||live.load(std::sync::atomic::Ordering::Acquire)))?;
+            let guarded_ref=guarded.publish(changed_html.clone())?;
+            guarded.seal_issued();
+            assert!(guarded.publish(changed_html.clone()).is_err());
+            assert!(guarded.read_diff(&request(guarded_ref.clone(),ArtifactAction::Open)).is_ok());
+            gate.store(false,std::sync::atomic::Ordering::Release);
+            assert!(!guarded.diff_available(&guarded_ref));
+            assert!(guarded.read_diff(&request(guarded_ref,ArtifactAction::Open)).is_err());
             let changed_request=request(changed_ref,ArtifactAction::Preview);
             let closed_candidate=host.prepare_interactive_candidate(&changed_request)?;
             host.revalidate_interactive_candidate(&closed_candidate)?;

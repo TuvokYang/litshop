@@ -6,7 +6,7 @@ use super::{denied,exact_hwnd,rect,response,failure,install_filters,ProvisionalV
 use super::native_menu::{bounded_text,no_additional_objects};
 use super::owner_guard::{NativePin,OwnerState,PrivateContainer,SurfacePermit,OwnerBinding};
 use super::native_settings_snapshot::checked_snapshot;
-use crate::protocol::{self,SettingsGate,SettingsRequest,SettingsReview,parse_settings_request,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT};
+use crate::protocol::{self,SettingsGate,SettingsRequest,SettingsReview,SettingsDefaultsResult,parse_settings_request,MAX_SETTINGS_REQUEST,MAX_SETTINGS_SNAPSHOT};
 use raw_window_handle::HasWindowHandle;
 use serde_json::json;
 use std::{borrow::Cow,cell::{Cell,RefCell},rc::Rc,sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
@@ -164,11 +164,34 @@ impl SettingsSurface{
   if !post(view,json!({"version":1,"type":"agent.settings.owner.snapshot","binding":binding,"snapshot":snapshot}))?{self.lane.borrow_mut().retire();return Ok(false)}
   let mut lane=self.lane.borrow_mut();Ok(lane.consume(&job)&&lane.gate.publish(p))
  }
+ /// Actual explicit Apply settlement. Job was consumed by the same owner UI
+ /// action, never by the WebMessage callback. Return exact receipt first,
+ /// then queue only one internal fresh read of the real registry. No
+ /// renderer re-read/retry/optimistic save, even when result is uncertain.
+ pub fn complete_defaults(&mut self,job:SettingsJob,result:SettingsDefaultsResult)->Result<bool>{
+  let SettingsRequest::Review{review,..}=job.request()else{return Ok(false)};
+  if !result.matches(review)||!self.lane.borrow().exact(&job)||!self.lane.borrow().gate.review_current(review){return Ok(false)}
+  let review=review.clone();
+  let binding=self.lane.borrow().gate.binding().to_owned();
+  let mut value=json!({"version":1,"type":"agent.settings.owner.defaults-result","binding":binding,"viewId":review.view_id,"requestId":review.request_id,
+    "outcome":match result{SettingsDefaultsResult::Applied{..}=>"applied",SettingsDefaultsResult::Rejected=>"rejected",SettingsDefaultsResult::Uncertain=>"uncertain"}});
+  if let SettingsDefaultsResult::Applied{profile_revision}=result{value["profileRevision"]=json!(profile_revision);}
+  let Some(view)=self.view.as_ref()else{return Ok(false)};let _call=self.owner.call(false)?;
+  if !post(view,value)?{self.lane.borrow_mut().retire();return Ok(false)}
+  let mut lane=self.lane.borrow_mut();
+  if !lane.consume(&job)||!lane.gate.defaults_result(&review,result){lane.retire();return Ok(false)}
+  let Some(permit)=lane.owner.read_permit()else{lane.retire();return Ok(false)};
+  // This is a new owner-side read, not permission to re-submit the Apply.
+  let binding=lane.gate.binding().to_owned();
+  lane.queue=Some(SettingsJob{request:SettingsRequest::Read{binding},body:None,ticket:Arc::new(()),live:Arc::new(AtomicBool::new(true)),permit,deadline:Instant::now()+TTL});
+  Ok(true)
+ }
  /// Host already holds the exact existing bridge's move-only form receipt.
  /// Consume projection, conceal real HWND before the caller dispatches native
  /// form, and never let a renderer-supplied token authorize persistence.
  pub fn conceal_for_review(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,job:SettingsJob)->Result<bool>{
   let SettingsRequest::Review{review,..}=job.request()else{return Ok(false)};
+  if matches!(&review.command,protocol::SettingsCommand::ApplyProfileDefaults{..}){return Ok(false)}
   self.check(window,owner)?;
   if !self.lane.borrow().exact(&job)||!self.lane.borrow().gate.review_current(review){return Ok(false)}
   let review=review.clone();

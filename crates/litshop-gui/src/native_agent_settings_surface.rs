@@ -2,8 +2,8 @@
 //! still authoritative. Only the list presentation is WebView; on a native
 //! handoff the exact private child is hidden before any form is dispatched.
 use super::*;
-use super::native_agent_settings_bridge::{NativeAgentSettingsBridge,NativeSettingsPresentation,NativeSettingsReadCompletion,NativeSettingsIntent,NativeSettingsHandoffOutcome};
-use litshop_native_webview_host_poc::{protocol::SettingsRequest,windows_host::{CapturedOwnerWindow,OwnerBinding,SettingsJob,SettingsSurface,WebContext}};
+use super::native_agent_settings_bridge::{NativeAgentSettingsBridge,NativeSettingsPresentation,NativeSettingsReadCompletion,NativeSettingsIntent,NativeSettingsHandoffOutcome,NativeSettingsDefaultsOutcome};
+use litshop_native_webview_host_poc::{protocol::{SettingsRequest,SettingsCommand,SettingsDefaultsResult},windows_host::{CapturedOwnerWindow,OwnerBinding,SettingsJob,SettingsSurface,WebContext}};
 use std::{cell::Cell,rc::{Rc,Weak},sync::mpsc,time::{Duration,Instant}};
 use uuid::Uuid;
 #[derive(Default)]
@@ -155,11 +155,26 @@ impl AgentWindow{
          executor.spawn(async move{let _=tx.send(read.run());}).detach();
          r.pending=Some((job,rx));
         },
-        SettingsRequest::Review{..}=>{
+        SettingsRequest::Review{review,..}=>{
+         let direct=matches!(&review.command,SettingsCommand::ApplyProfileDefaults{..});
          let intent=job.intent_body().and_then(|raw|serde_json::from_slice::<NativeSettingsIntent>(raw).ok());
          let admission=intent.and_then(|intent|cx.update(|window,app|weak.update(app,|owner,cx|{
           job.current().then(||r.bridge.prepare(owner,window,cx,intent)).flatten()
          })).ok().and_then(|v|v.ok()).flatten());
+         if direct{
+          // This named Apply does not open a GPUI form or a second Save.
+          // Exact move-only owner receipt checks current physical request
+          // again immediately before the real existing local registry CAS.
+          let actual=admission.and_then(|admission|cx.update(|window,app|weak.update(app,|owner,cx|{
+            if job.current(){admission.apply_defaults(owner,window,cx)}else{NativeSettingsDefaultsOutcome::Rejected}
+          })).ok().and_then(|v|v.ok())).unwrap_or(NativeSettingsDefaultsOutcome::Rejected);
+          let result=match actual{NativeSettingsDefaultsOutcome::Applied{profile_revision}=>SettingsDefaultsResult::Applied{profile_revision},
+            NativeSettingsDefaultsOutcome::Rejected=>SettingsDefaultsResult::Rejected,NativeSettingsDefaultsOutcome::Uncertain=>SettingsDefaultsResult::Uncertain};
+          if !r.host.complete_defaults(job,result).unwrap_or(false){control.retire.set(true)}
+          // Host emits exact result then queues a fresh real read; never
+          // re-submit the Apply even if publication was uncertain.
+          continue;
+         }
          let Some(admission)=admission else{control.retire.set(true);continue};
          // Consume physical job and truly conceal the child HWND **before**
          // native handler. No renderer data ever mutates or saves a form.

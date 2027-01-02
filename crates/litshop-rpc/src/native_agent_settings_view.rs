@@ -1,14 +1,18 @@
 //! Host-local Agent settings read projection for the actual native settings
 //! owner. Reuses the existing RPC owner physical config-root/display checks;
-//! no daemon, provider probe, file initialization, write capability, mutable
-//! form, raw AgentProfile, authentication secret or arbitrary path crosses
-//! this boundary.
+//! no daemon, provider probe, generic write capability, raw AgentProfile,
+//! authentication secret or arbitrary path crosses its renderer boundary.
+//! The dedicated native Apply may call only the bound local defaults CAS.
 use crate::{agent_settings_owner::{AgentSettingsDisplay,AgentSettingsOwner},roots::RootBinding,MAX_SAFE_ID};
 use anyhow::{ensure,Context,Result};
-use litshop_plugins::{agent_profiles::{default_registry_path,AgentRegistry,AgentRoleKind},
+use litshop_plugins::{agent_profiles::{default_registry_path,AgentRegistry,AgentRoleKind,AgentRoles},
+    agent_runtime_options::ContextBudget,
     execution_result_guard::ResultGuard};
 use serde_json::{json,Value};
 use std::{collections::BTreeSet,path::Path};
+#[path="native_profile_defaults.rs"]
+mod defaults_apply;
+pub use defaults_apply::NativeDefaultsPublication;
 
 pub struct NativeAgentSettingsRead {
     owner:AgentSettingsOwner,
@@ -30,7 +34,11 @@ impl NativeAgentSettingsSnapshot {
             role.is_none_or(|(kind,enabled)|profile.roles.allows(kind)!=enabled))
     }
 }
-fn same_registry(a:&AgentRegistry,b:&AgentRegistry)->bool{a.profiles==b.profiles&&a.default_id==b.default_id}
+fn same_registry(a:&AgentRegistry,b:&AgentRegistry)->bool{
+    a.profiles==b.profiles&&a.default_id==b.default_id&&
+        [AgentRoleKind::Translator,AgentRoleKind::Assistant].into_iter().all(|role|
+            a.reader_default(role).map(|p|p.id.as_str())==b.reader_default(role).map(|p|p.id.as_str()))
+}
 fn safe_profile_label(s:&str)->bool{
     // User profile labels are not source locators. Withhold the entire
     // projection rather than invent a name or truncate across a known secret.
@@ -156,6 +164,24 @@ impl NativeAgentSettingsRead{
     pub fn verify_current(&self,snapshot:&NativeAgentSettingsSnapshot,guard:&ResultGuard)->Result<()>{
         self.verify_device_path()?;
         self.verify_snapshot(snapshot,guard)
+    }
+    /// Called only by the trusted dedicated physical AgentWindow after
+    /// consuming the exact user's Apply receipt. No renderer path, no generic
+    /// owner RPC, no launch or review grant. Verify the actual current owner,
+    /// retained device-root identity, exact snapshot and all lock controls
+    /// before the existing registry publication with its original full digest.
+    pub fn apply_profile_defaults(&self,snapshot:&NativeAgentSettingsSnapshot,profile_id:&str,expected_revision:u64,budget:ContextBudget,roles:AgentRoles,guard:&ResultGuard,current:impl Fn()->bool)->NativeDefaultsPublication{
+        let Ok(expected)=default_registry_path()else{return NativeDefaultsPublication::Rejected};
+        self.apply_profile_defaults_expected(&expected,snapshot,profile_id,expected_revision,budget,roles,guard,current)
+    }
+    fn apply_profile_defaults_expected(&self,expected:&Path,snapshot:&NativeAgentSettingsSnapshot,profile_id:&str,expected_revision:u64,budget:ContextBudget,roles:AgentRoles,guard:&ResultGuard,current:impl Fn()->bool)->NativeDefaultsPublication{
+        if !safe_id(profile_id)||!snapshot.matches_selection(profile_id,expected_revision,None){return NativeDefaultsPublication::Rejected}
+        let verify=||current()&&self.verify_expected_registry(expected).is_ok()&&
+            self.verify_snapshot(snapshot,guard).is_ok()&&self.owner.verify_controls(Some(profile_id)).is_ok()&&current();
+        if !verify(){return NativeDefaultsPublication::Rejected}
+        // Owner path, never a caller/renderer-supplied file. The test helper
+        // can verify an isolated expected registry; production uses default.
+        defaults_apply::publish_defaults(&self.owner.registry_path(),&snapshot.registry,profile_id,expected_revision,budget,roles,verify)
     }
     fn verify_snapshot(&self,snapshot:&NativeAgentSettingsSnapshot,guard:&ResultGuard)->Result<()>{
         let actual=self.owner.read_registry()?;
@@ -413,4 +439,30 @@ mod tests{
         assert_eq!(fresh.value()["profiles"][0]["name"],"Changed");
         Ok(())
     }
+    #[test]
+    fn dedicated_native_defaults_apply_requires_same_physical_device_scope_guard_and_snapshot()->Result<()>{
+        let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?;
+        let root=base.join("device");std::fs::create_dir(&root)?;
+        let registry=root.join("agent-profiles.json");
+        let profile=AgentProfile::new("Exact fixture profile".into(),root.join("private-program"))?;
+        let id=profile.id.clone();let roles=profile.roles;let mut stored=AgentRegistry::default();stored.insert(profile)?;stored.save(&registry)?;
+        let original=std::fs::read(&registry)?;
+        let reader=NativeAgentSettingsRead::at_existing_root(&root)?;let guard=ResultGuard::default();
+        let view=reader.read_current("zh-CN","fixture-view",1,&guard)?;let budget=ContextBudget::parse("12k")?;
+        let other=base.join("foreign");std::fs::create_dir(&other)?;let foreign=other.join("agent-profiles.json");std::fs::write(&foreign,&original)?;
+        assert!(matches!(reader.apply_profile_defaults_expected(&foreign,&view,&id,1,budget,roles,&guard,||true),NativeDefaultsPublication::Rejected));
+        assert!(matches!(reader.apply_profile_defaults_expected(&registry,&view,&id,1,budget,roles,&guard,||false),NativeDefaultsPublication::Rejected));
+        let guarded=ResultGuard::default();
+        guarded.replace_matcher(std::sync::Arc::new(|bytes|bytes.windows(b"Exact fixture profile".len()).any(|p|p==b"Exact fixture profile")));
+        assert!(matches!(reader.apply_profile_defaults_expected(&registry,&view,&id,1,budget,roles,&guarded,||true),NativeDefaultsPublication::Rejected));
+        assert_eq!(std::fs::read(&registry)?,original);assert_eq!(std::fs::read(&foreign)?,original);
+        assert!(matches!(reader.apply_profile_defaults_expected(&registry,&view,&id,1,budget,roles,&guard,||true),NativeDefaultsPublication::Applied{profile_revision:2,..}));
+        let fresh=reader.read_current("zh-CN","fresh-view",2,&guard)?;
+        assert_eq!(fresh.value()["profiles"][0]["contextBudget"],12000);
+        assert_eq!(fresh.value()["profiles"][0]["revision"],2);
+        assert!(matches!(reader.apply_profile_defaults_expected(&registry,&view,&id,1,ContextBudget::parse("16k")?,roles,&guard,||true),NativeDefaultsPublication::Rejected));
+        assert_eq!(AgentRegistry::load(&registry)?.profiles[0].context_budget,budget);
+        Ok(())
+    }
+
 }

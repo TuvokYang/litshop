@@ -51,6 +51,14 @@ pub struct ArtifactDocumentProjection{
     #[serde(skip_serializing_if="Option::is_none")]
     pub preview_unavailable:Option<bool>,
 }
+/// Separate owner-only exact diff. No diff inferred from its file name,
+/// model text, Git index or an arbitrary earlier version.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ArtifactDiffProjection{
+    pub project_id:String,pub task_id:String,pub view_revision:u64,pub artifact:ArtifactRef,
+    pub before_text:String,pub after_text:String,pub before_sha256:String,
+}
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 #[serde(tag="kind",rename_all="camelCase",rename_all_fields="camelCase")]
 pub enum StaticArtifactProjection{
@@ -73,11 +81,11 @@ pub enum HtmlBlock{
     TableRow{cells:Vec<HtmlCell>},
     Divider,
 }
-struct Ticket{reference:ArtifactRef,receipt:WorkspaceArtifactReceipt,expires:Instant}
+struct Ticket{reference:ArtifactRef,receipt:WorkspaceArtifactReceipt,expires:Instant,diff_before:Option<String>}
 /// Owned by the actual local application view. Clear/drop on view replacement
 /// or close. Tickets are random per instance, strictly bound to the current
 /// project/task/view revision and live READ lease, and never persisted/synced.
-pub struct OwnerArtifactPreview{lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,workspace_id:String,generation:u64,tickets:BTreeMap<String,Ticket>,revoked:bool,interactive_epoch:Arc<()>}
+pub struct OwnerArtifactPreview{lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,workspace_id:String,generation:u64,tickets:BTreeMap<String,Ticket>,revoked:bool,sealed:bool,interactive_epoch:Arc<()>,authority:Option<Arc<dyn Fn()->bool+Send+Sync>>}
 /// An immutable HTML candidate for a future independently attested native
 /// interactive renderer. Not a renderer capability, execution grant, URL,
 /// serializable DTO, or exposed byte accessor. It remains crate-private
@@ -91,11 +99,16 @@ impl OwnerArtifactPreview{
         ensure!(scope.valid(),"invalid artifact view scope");
         let (project,task,generation)=lease.artifact_preview_scope().context("artifact workspace read unavailable")?;
         ensure!(project==scope.project_id&&task==scope.task_id&&(1..=MAX_SAFE_INTEGER).contains(&generation),"artifact view scope differs from reviewed lease");
-        Ok(Self{lease,scope,workspace_id:Uuid::new_v4().simple().to_string(),generation,tickets:BTreeMap::new(),revoked:false,interactive_epoch:Arc::new(())})
+        Ok(Self{lease,scope,workspace_id:Uuid::new_v4().simple().to_string(),generation,tickets:BTreeMap::new(),revoked:false,sealed:false,interactive_epoch:Arc::new(()),authority:None})
+    }
+    pub(crate) fn new_guarded(lease:Arc<ResearchSessionLease>,scope:ArtifactPreviewScope,authority:Arc<dyn Fn()->bool+Send+Sync>)->Result<Self>{
+        ensure!(authority(),"artifact attempt unavailable");
+        let mut owner=Self::new(lease,scope)?;
+        owner.authority=Some(authority);owner.current()?;Ok(owner)
     }
     pub fn scope(&self)->&ArtifactPreviewScope{&self.scope}
     fn current(&self)->Result<()>{
-        ensure!(!self.revoked&&self.lease.artifact_preview_scope()==Some((self.scope.project_id.as_str(),self.scope.task_id.as_str(),self.generation)),"artifact authority unavailable");Ok(())
+        ensure!(!self.revoked&&self.authority.as_ref().is_none_or(|live|live())&&self.lease.artifact_preview_scope()==Some((self.scope.project_id.as_str(),self.scope.task_id.as_str(),self.generation))&&self.authority.as_ref().is_none_or(|live|live()),"artifact authority unavailable");Ok(())
     }
     /// A receipt comes from the trusted actual committed workspace mutation,
     /// not a provider text claim or untrusted webview. Independently verify
@@ -103,6 +116,7 @@ impl OwnerArtifactPreview{
     /// reference; bytes are discarded until an exact current owner action.
     pub fn publish(&mut self,receipt:WorkspaceArtifactReceipt)->Result<ArtifactRef>{
         self.current()?;
+        ensure!(!self.sealed,"artifact publication sealed");
         ensure!(receipt.project_id==self.scope.project_id&&receipt.generation==self.generation&&canonical_uuid(&receipt.receipt_id)&&digest(&receipt.sha256),"invalid artifact receipt scope");
         RelativePath::new(receipt.path.clone())?;
         let kind=kind_for_path(&receipt.path).context("unsupported artifact source")?;
@@ -114,7 +128,8 @@ impl OwnerArtifactPreview{
         let handle=Uuid::new_v4().simple().to_string();
         let actions=if kind==ArtifactDocumentKind::Source{vec![ArtifactAction::Open]}else{vec![ArtifactAction::Open,ArtifactAction::Preview]};
         let reference=ArtifactRef{project_id:receipt.project_id.clone(),receipt_id:receipt.receipt_id.clone(),file:ArtifactFileRef{workspace_id:self.workspace_id.clone(),generation:receipt.generation,relative_path:receipt.path.clone(),sha256:receipt.sha256.clone()},kind,document_handle:handle.clone(),actions};
-        self.tickets.insert(handle,Ticket{reference:reference.clone(),receipt,expires:now+TICKET_LIFETIME});Ok(reference)
+        let diff_before=make_diff(&self.scope,&reference,&snapshot).ok().map(|diff|diff.before_sha256);
+        self.tickets.insert(handle,Ticket{reference:reference.clone(),receipt,expires:now+TICKET_LIFETIME,diff_before});Ok(reference)
     }
     fn ticket_for_request(&self,request:&ArtifactPreviewRequest)->Result<&Ticket>{
         self.current()?;
@@ -137,6 +152,29 @@ impl OwnerArtifactPreview{
         ensure!(serde_json::to_vec(&document)?.len()<=MAX_DOCUMENT_JSON,"artifact response exceeds view budget");
         self.current()?;ensure!(ticket.expires>Instant::now(),"artifact ticket expired");Ok(document)
     }
+    /// Read only the exact issued OPEN ticket with a verified retained
+    /// predecessor. Every call rechecks the live workspace and before/after
+    /// digests; no direct filesystem or Git read is introduced.
+    pub fn read_diff(&self,request:&ArtifactPreviewRequest)->Result<ArtifactDiffProjection>{
+        let ticket=self.ticket_for_request(request)?;
+        ensure!(request.action==ArtifactAction::Open&&ticket.diff_before.is_some(),"artifact diff unavailable");
+        let snapshot=self.lease.read_workspace_artifact(ticket.receipt.clone())?;
+        let projection=make_diff(&self.scope,&ticket.reference,&snapshot)?;
+        ensure!(ticket.diff_before.as_deref()==Some(projection.before_sha256.as_str()),"artifact predecessor changed");
+        self.current()?;ensure!(ticket.expires>Instant::now(),"artifact ticket expired");Ok(projection)
+    }
+    /// The predecessor digest was checked at publication from durable full
+    /// before/after bytes. It is only offer metadata; clicking revalidates
+    /// current bytes via read_diff, not this stored digest.
+    pub fn diff_before_sha256(&self,reference:&ArtifactRef)->Option<&str>{
+        self.ticket_for_request(&ArtifactPreviewRequest{project_id:self.scope.project_id.clone(),task_id:self.scope.task_id.clone(),
+            view_revision:self.scope.view_revision,artifact:reference.clone(),action:ArtifactAction::Open}).ok()?.diff_before.as_deref()
+    }
+    pub fn diff_available(&self,reference:&ArtifactRef)->bool{self.diff_before_sha256(reference).is_some()}
+    /// The scheduled owner exposes issued references plus read methods only;
+    /// a caller cannot subsequently publish another project's/task's receipt
+    /// through the already sealed selected-task preview instance.
+    pub(crate) fn seal_issued(&mut self){self.sealed=true;}
     /// Admission proof only. A future physical owner must call this after
     /// its independently reviewed explicit native interactive switch. Do
     /// not route the existing ordinary HTML Preview action here by default.
@@ -174,6 +212,18 @@ impl OwnerArtifactPreview{
     pub fn revoke(&mut self){self.revoked=true;self.tickets.clear();self.retire_interactive_candidate();}
 
 }
+fn make_diff(scope:&ArtifactPreviewScope,artifact:&ArtifactRef,snapshot:&ArtifactSnapshot)->Result<ArtifactDiffProjection>{
+    ensure!(snapshot.receipt().kind==litshop_plugins::acp::WorkspaceArtifactKind::Replace,"artifact diff unavailable");
+    let after_text=checked_text(snapshot)?.to_owned();
+    let before=snapshot.previous_bytes().context("verified predecessor unavailable")?;
+    let before_text=std::str::from_utf8(before).context("predecessor is not UTF-8")?.to_owned();
+    ensure!(before_text.len()<=MAX_ARTIFACT_BYTES&&!before_text.contains('\0')&&before_text!=after_text,"predecessor outside diff budget or unchanged");
+    let before_sha256=snapshot.receipt().before_sha256.clone().context("predecessor digest unavailable")?;
+    let projection=ArtifactDiffProjection{project_id:scope.project_id.clone(),task_id:scope.task_id.clone(),
+        view_revision:scope.view_revision,artifact:artifact.clone(),before_text,after_text,before_sha256};
+    ensure!(serde_json::to_vec(&projection)?.len()<=MAX_DOCUMENT_JSON,"artifact diff exceeds view budget");
+    Ok(projection)
+}
 fn checked_text(snapshot:&ArtifactSnapshot)->Result<&str>{
     let text=snapshot.text().context("artifact source is not UTF-8")?;
     ensure!(text.len()<=MAX_ARTIFACT_BYTES&&!text.contains('\0'),"artifact source outside text budget");Ok(text)
@@ -206,3 +256,5 @@ fn render_static(kind:ArtifactDocumentKind,snapshot:&ArtifactSnapshot)->Result<S
         ArtifactDocumentKind::Source=>anyhow::bail!("source-only artifact"),
     }
 }
+
+mod interactive;

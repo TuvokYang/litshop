@@ -11,7 +11,7 @@ pub use resident_verifier::{ResidentValidationOffer,ResidentValidationPump,Resid
 use resident_verifier::{NativeResidentDriver,NativeResidentPendingStart};
 use resident_verifier::ResidentValidationRuntime;
 use litshop_plugins::{
-    acp::{AcpNativeTools, AcpSessionSetup},
+    acp::{AcpNativeTools, AcpSessionSetup, WorkspaceArtifactReceipt},
     acp_sessions::{SessionManager, SessionPhase},
     agent_profiles::AgentLaunchReview,
 };
@@ -20,7 +20,7 @@ use sha2::{Digest,Sha256};
 use crate::lazy_transport::{LazyTransport,tool_directory};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Mutex, mpsc, atomic::{AtomicBool, Ordering}},
@@ -163,6 +163,49 @@ fn exact_pinned_recipe(lease:&ResearchSessionLease,name:&str)->bool{
     litshop_plugins::ptc_wire::is_name(name)&&lease.pinned_recipe_revisions().contains_key(name)
 }
 
+// A bounded owner-local history from the actual dispatcher, never an ACP
+// text/transcript/parser source. One ledger lives only in one ActiveGrant;
+// retirement removes every receipt rather than transferring it to a later run.
+const MAX_ACTIVE_ARTIFACT_RECEIPTS:usize=64;
+#[derive(Default)]
+struct ActiveArtifactReceipts{revision:u64,rows:VecDeque<WorkspaceArtifactReceipt>}
+impl ActiveArtifactReceipts{
+    fn remember(&mut self,receipt:WorkspaceArtifactReceipt,project:&str,generation:u64,live:&AtomicBool){
+        if !live.load(Ordering::Acquire)||receipt.project_id!=project||receipt.generation!=generation{return}
+        // A receipt ID can identify only one immutable mutation. Even a
+        // conflicting replay cannot replace the retained witness.
+        if self.rows.iter().any(|row|row.receipt_id==receipt.receipt_id){return}
+        let Some(next)=self.revision.checked_add(1)else{return};
+        if self.rows.len()==MAX_ACTIVE_ARTIFACT_RECEIPTS{self.rows.pop_front();}
+        self.rows.push_back(receipt);self.revision=next;
+    }
+}
+#[derive(Clone)]
+struct ActiveArtifactJournal{
+    rows:Arc<Mutex<ActiveArtifactReceipts>>,gate:Arc<AtomicBool>,project:String,generation:u64,
+}
+impl ActiveArtifactJournal{
+    fn new(lease:&ResearchSessionLease,gate:Arc<AtomicBool>)->Result<Self>{
+        let (project,generation)=lease.project_binding().context("missing task project")?;
+        Ok(Self{rows:Arc::new(Mutex::new(ActiveArtifactReceipts::default())),gate,project:project.into(),generation})
+    }
+    fn candidate(name:&str,value:&Value)->Option<WorkspaceArtifactReceipt>{
+        WorkspaceArtifactReceipt::from_committed_result(name,value)
+    }
+    fn record(&self,receipt:WorkspaceArtifactReceipt){
+        if let Ok(mut rows)=self.rows.lock(){rows.remember(receipt,&self.project,self.generation,&self.gate)}
+    }
+    fn revision(&self)->Option<u64>{
+        let rows=self.rows.lock().ok()?;
+        self.gate.load(Ordering::Acquire).then_some(rows.revision)
+    }
+    fn snapshot(&self)->Option<Vec<WorkspaceArtifactReceipt>>{
+        let rows=self.rows.lock().ok()?;
+        self.gate.load(Ordering::Acquire).then(||rows.rows.iter().rev().cloned().collect())
+    }
+    fn retire(&self){if let Ok(mut rows)=self.rows.lock(){rows.rows.clear();}}
+}
+
 struct ActiveGrant {
     lease: Arc<ResearchSessionLease>,
     surface: Arc<LazyTransport>,
@@ -171,6 +214,7 @@ struct ActiveGrant {
     /// Immediately fences child requests/results even while an approval
     /// callback is unwinding. Lease revocation separately fences mutations.
     gate: Arc<AtomicBool>,
+    artifacts:ActiveArtifactJournal,
 }
 impl ActiveGrant {
     fn new(lease:ResearchSessionLease, task:&str, ext:Option<crate::study_extensions::FrozenExtensions>,signal_def:Option<Value>,signal:Option<crate::study_signal_runtime::SignalSubmitter>)->Result<Self> {
@@ -179,9 +223,11 @@ impl ActiveGrant {
         let lease=Arc::new(lease);
         let surface=LazyTransport::for_scheduled_lease(project,uuid::Uuid::parse_str(task)?,&lease,ext,signal_def.as_ref())?;
         let mut definitions=lease.tool_definitions().to_vec();definitions.extend(signal_def);
-        Ok(Self{lease,surface,definitions,signal,gate:Arc::new(AtomicBool::new(true))})
+        let gate=Arc::new(AtomicBool::new(true));
+        let artifacts=ActiveArtifactJournal::new(&lease,gate.clone())?;
+        Ok(Self{lease,surface,definitions,signal,gate,artifacts})
     }
-    fn stop(&self) { self.gate.store(false,Ordering::Release); }
+    fn stop(&self) { self.gate.store(false,Ordering::Release); self.artifacts.retire(); }
     fn revoke(&self)->Result<()> { self.stop(); self.lease.revoke() }
     fn setup(&self, xml_prompt:Option<String>, native_prompt:Option<String>, role:Option<ReviewedStudyRole>, executor:Option<ReviewedExecutor>, task:String, run:String)->Result<AcpSessionSetup>{
         role_allows_catalog(role.as_ref().map(|r|r.binding.role),self.lease.tool_definitions())?;
@@ -194,6 +240,7 @@ impl ActiveGrant {
         let prompt=scheduled_native_prompt(&self.definitions,role.as_ref(),executor.as_ref())?;
         ensure!(prompt==native_prompt,"Reviewed native system prompt changed");
         let dispatch=self.lease.clone();
+        let artifacts=self.artifacts.clone();
         let call_gate=self.gate.clone();
         let signal_gate=self.gate.clone();let signal_role=role.clone();let signal_executor=executor.clone();
         let result_gate=self.gate.clone();let result_role=role.clone();let result_executor=executor.clone();let result_lease=self.lease.clone();
@@ -218,6 +265,7 @@ impl ActiveGrant {
                 Err(e)=>return Err(e),
             }};
             ensure!(guard()&&dispatch.authorized(),"Scheduled native tool authority changed");
+            if let Some(receipt)=ActiveArtifactJournal::candidate(name,&result){artifacts.record(receipt);}
             Ok(result)
         };
         let native=if let Some(signal)=self.signal.clone(){
@@ -1179,6 +1227,7 @@ impl RunnerState {
             let effect=match self.sessions.xml_authorize_tool(run,&call){Ok(e)=>e,Err(_)=>{self.close(run,Terminal::failed("XML task tool admission failed"))?;return Ok(true);}};
             let permit=effect.guard();let signal_permit=permit.clone();let signal=grant.signal.clone();
             let result_name=call.name.clone();
+            let artifacts=grant.artifacts.clone();
             let job=thread::Builder::new().name("lit-task-xml".into()).spawn(move||{
                 let guard:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||permit.guard_current()&&gate.load(Ordering::Acquire)&&role.as_ref().is_none_or(ReviewedStudyRole::profile_current)&&executor.as_ref().is_none_or(ReviewedExecutor::profile_current));
                 match surface.xml_call(&call.name,&call.arguments,||guard()&&lease.authorized(),||{
@@ -1191,7 +1240,13 @@ impl RunnerState {
                             let _=effect.finish(ToolResult::Denied);
                             return Err(litshop_plugins::acp::native_research_denied());
                         }
-                        effect.finish(ToolResult::Returned(v))
+                        let receipt=if guard()&&lease.authorized(){ActiveArtifactJournal::candidate(&call.name,&v)}else{None};
+                        let wire=effect.finish(ToolResult::Returned(v))?;
+                        // Retain only actual admitted result. No broadening of
+                        // the existing scheduled XML tool catalogue (currently
+                        // it admits scoped reads and bounded lifecycle tools).
+                        if wire.is_some()&&lease.authorized(){if let Some(receipt)=receipt{artifacts.record(receipt);}}
+                        Ok(wire)
                     },
                     Err(e)=>{let result=if litshop_plugins::acp::is_definite_precommit_denial(&e){ToolResult::Denied}else{ToolResult::Uncertain};let _=effect.finish(result);Err(e)}
                 }
@@ -1577,6 +1632,54 @@ impl StudyRunner {
     pub fn active_lifecycle_binding(&self,binding:&LifecycleBinding)->bool{
         let s=self.state();
         s.active.get(&binding.attempt).is_some_and(|a|binding.conversation==binding.attempt&&binding.task.as_deref()==Some(a.task_id.as_str())&&!matches!(a.phase,Phase::Closing{..})&&a.grant.as_ref().and_then(|g|g.lease.lifecycle()).is_some_and(|life|life.binding()==binding&&life.is_live())&&a.current(&s.store,&binding.attempt))
+    }
+    fn active_artifact_grant(&self,project:&str,generation:u64,task:&str,task_revision:u64,attempt:&str)->Option<(&Active,&ActiveGrant)>{
+        let s=self.state();
+        let active=s.active.get(attempt).filter(|a|a.task_id==task)?;
+        if s.faulted||!matches!(active.phase,Phase::Waiting{..}|Phase::ResidentIdle)||!active.current(&s.store,attempt){return None}
+        let grant=active.grant.as_ref()?;
+        if grant.lease.artifact_preview_scope()!=Some((project,task,generation))||!grant.gate.load(Ordering::Acquire){return None}
+        let lifecycle=grant.lease.lifecycle()?;
+        let binding=lifecycle.binding();
+        if !lifecycle.is_live()||binding.project.as_deref()!=Some(project)||binding.task.as_deref()!=Some(task)||binding.attempt!=attempt||binding.conversation!=attempt{return None}
+        let status=s.sessions.status(attempt)?;
+        if !matches!(status.phase,SessionPhase::Ready|SessionPhase::Running){return None}
+        let exact=s.store.snapshot().ok()?.tasks.into_iter().find(|t|t.id==task)?;
+        if exact.revision!=task_revision||exact.active_run.as_deref()!=Some(attempt)||exact.status!=TaskStatus::Running{return None}
+        Some((active,grant))
+    }
+    /// Owner checks this exact selected task/attempt before every presented
+    /// artifact read, including after returning from a worker. No path,
+    /// receipt-ID, filesystem or tool admission authority enters here.
+    pub fn active_task_artifact_preview_current(&self,project:&str,generation:u64,task:&str,task_revision:u64,attempt:&str)->bool{
+        self.active_artifact_grant(project,generation,task,task_revision,attempt).is_some()
+    }
+    /// Cheap receipt revision, not a file read. The actual scheduler/lease
+    /// checks still apply; do not issue a fresh preview per UI frame.
+    pub fn active_task_artifact_receipt_revision(&self,project:&str,generation:u64,task:&str,task_revision:u64,attempt:&str)->Option<u64>{
+        self.active_artifact_grant(project,generation,task,task_revision,attempt)?.1.artifacts.revision()
+    }
+    /// Local physical presentation only. Publish opaque references solely
+    /// from the exact held active-attempt journal and the already reviewed
+    /// READ lease. A newer write invalidates a prior digest; unsupported or
+    /// stale receipts simply yield no offered artifact. No historical grant
+    /// is reconstructed and no model text/result envelope is consulted.
+    pub fn prepare_active_task_artifact_preview(&self,project:&str,generation:u64,task:&str,task_revision:u64,attempt:&str,view_revision:u64)
+        ->Result<(crate::artifact_preview::OwnerArtifactPreview,Vec<crate::artifact_preview::ArtifactRef>)>{
+        use crate::artifact_preview::{ArtifactPreviewScope,OwnerArtifactPreview};
+        let (active,grant)=self.active_artifact_grant(project,generation,task,task_revision,attempt).context("current task artifact authority unavailable")?;
+        let receipts=grant.artifacts.snapshot().context("task artifact journal unavailable")?;
+        let role=active.role.clone();let executor=active.executor.clone();let gate=grant.gate.clone();
+        let mut owner=OwnerArtifactPreview::new_guarded(grant.lease.clone(),
+            ArtifactPreviewScope{project_id:project.into(),task_id:task.into(),view_revision},
+            Arc::new(move||gate.load(Ordering::Acquire)&&role.as_ref().is_none_or(ReviewedStudyRole::current)
+                &&executor.as_ref().is_none_or(ReviewedExecutor::current)&&gate.load(Ordering::Acquire)))?;
+        let mut refs=Vec::new();
+        for receipt in receipts{
+            if let Ok(reference)=owner.publish(receipt){refs.push(reference);}
+        }
+        ensure!(self.active_task_artifact_preview_current(project,generation,task,task_revision,attempt),"task artifact authority changed");
+        owner.seal_issued();Ok((owner,refs))
     }
     /// Bounded live tail for the selected exact attempt; a previous epoch
     /// or turn's completed transcript cannot suppress a newly admitted turn.
@@ -2207,6 +2310,41 @@ impl Drop for StudyRunner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_artifact_journal_exact_committed_only_and_bounded(){
+        use super::*;
+        let project=uuid::Uuid::new_v4().to_string();
+        let id=uuid::Uuid::new_v4().to_string();
+        let value=serde_json::json!({"source":"reviewed_study_workspace","committed":true,
+            "project_id":project,"generation":2,"receipt":{"project_id":project,"id":id,"kind":"create",
+            "target":"src/result.txt","after_sha256":"0".repeat(64),"before_sha256":null}});
+        assert!(ActiveArtifactJournal::candidate("call_reviewed_mcp_tool",&value).is_none());
+        assert!(ActiveArtifactJournal::candidate("ptc_fake",&value).is_none());
+        assert!(ActiveArtifactJournal::candidate("write_workspace_file",&serde_json::json!("model claim")).is_none());
+        let mut denied=value.clone();denied["committed"]=false.into();
+        assert!(ActiveArtifactJournal::candidate("write_workspace_file",&denied).is_none());
+        let receipt=ActiveArtifactJournal::candidate("write_workspace_file",&value).unwrap();
+        let journal=ActiveArtifactJournal{project:project.clone(),generation:2,gate:Arc::new(AtomicBool::new(true)),
+            rows:Arc::new(Mutex::new(ActiveArtifactReceipts::default()))};
+        journal.record(receipt.clone());journal.record(receipt.clone());
+        let mut conflicting=receipt.clone();conflicting.path="different.txt".into();journal.record(conflicting);
+        let mut wrong=receipt.clone();wrong.project_id=uuid::Uuid::new_v4().to_string();journal.record(wrong);
+        let mut wrong=receipt.clone();wrong.generation+=1;journal.record(wrong);
+        assert_eq!(journal.revision(),Some(1));assert_eq!(journal.snapshot().unwrap(),vec![receipt.clone()]);
+        let separate=ActiveArtifactJournal{rows:Arc::new(Mutex::new(ActiveArtifactReceipts::default())),
+            gate:Arc::new(AtomicBool::new(true)),project:project.clone(),generation:2};
+        assert!(separate.snapshot().unwrap().is_empty());
+        for _ in 0..MAX_ACTIVE_ARTIFACT_RECEIPTS{
+            let mut row=receipt.clone();row.receipt_id=uuid::Uuid::new_v4().to_string();journal.record(row);
+        }
+        let rows=journal.snapshot().unwrap();assert_eq!(rows.len(),MAX_ACTIVE_ARTIFACT_RECEIPTS);assert!(!rows.contains(&receipt));
+        assert_eq!(journal.revision(),Some((MAX_ACTIVE_ARTIFACT_RECEIPTS+1) as u64));
+        journal.gate.store(false,Ordering::Release);journal.retire();journal.record(receipt);
+        assert!(journal.snapshot().is_none());assert!(journal.revision().is_none());assert!(journal.rows.lock().unwrap().rows.is_empty());
+        // Scheduled XML still cannot independently acquire mutation authority.
+        assert!(!super::scheduled_xml_tool("write_workspace_file"));
+        assert!(!super::scheduled_xml_tool("restore_workspace_file"));
+    }
     #[test]
     fn task_live_text_rejects_other_attempt_and_turn_and_resets_epoch_stamp(){
         use litshop_plugins::{acp::AcpEvent,acp_sessions::SessionUpdate};
@@ -3581,6 +3719,80 @@ reply(r,{"stopReason":"end_turn"})
         assert_eq!(result.last_output.as_deref(),Some(Terminal::stale().output.as_str()));
     }
 
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn actual_scheduled_native_artifact_receipts_are_live_exact_and_retired()->Result<()>{
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::{AgentRegistry,ResearchAccess};
+        use crate::{study_tools::StudyToolReview,study_workspace_tools::StudyWorkspaceToolReview,
+            artifact_preview::{ArtifactAction,ArtifactPreviewRequest}};
+        // The real reviewed-workspace tests use a supported local volume
+        // rather than generic tmpfs; no filesystem stub or fabricated result.
+        let tmp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let library=tmp.path().join("library");
+        let _library=Library::open(&library)?;
+        let project=StudyProject::create(&tmp.path().join("projects"),&library,"Artifact owner","Exact scheduled receipt")?;
+        let script=br#"#!/usr/bin/env python3
+import json,sys,time,hashlib
+def read(): return json.loads(sys.stdin.readline())
+def emit(v): print(json.dumps(dict(jsonrpc="2.0",**v)),flush=True)
+def reply(r,result): emit(dict(id=r["id"],result=result))
+r=read()
+reply(r,{"protocolVersion":1,"agentCapabilities":{"_meta":{"litshop.researchTools":{"version":1}},"sessionCapabilities":{"systemPrompt":{}}}})
+r=read();reply(r,{"sessionId":"owned"})
+r=read();turn=r["params"]["_meta"]["litshop.researchTools"]["turnId"]
+def call(i,name,args):
+    emit(dict(id=i,method="_litshop/research/call",params=dict(sessionId="owned",turnId=turn,callId=i,name=name,arguments=args)))
+    result=read()
+    assert result["id"]==i and "result" in result,result
+    return result["result"]["value"]
+call("load-write","load",{"name":"write_workspace_file"})
+created=call("create","write_workspace_file",dict(path="result.txt",expected_sha256="missing",encoding="utf8",data="first exact bytes"))
+assert created["committed"] is True
+replaced=call("replace","write_workspace_file",dict(path="result.txt",expected_sha256=hashlib.sha256(b"first exact bytes").hexdigest(),encoding="utf8",data="second exact bytes"))
+assert replaced["committed"] is True
+# Model text claiming any other result is deliberately not a receipt.
+emit(dict(method="session/update",params=dict(sessionId="owned",update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text="claimed arbitrary artifact: fake.html")))))
+time.sleep(30)
+"#;
+        let mut profile=executable_fixture(tmp.path(),script);
+        profile.research_access=ResearchAccess::ReadWrite;
+        let names=BTreeSet::from(["read_workspace_file".into(),"write_workspace_file".into()]);
+        profile.research_tools=Some(names.clone());
+        let registry_path=tmp.path().join("agent-settings.json");
+        let mut registry=AgentRegistry::default();registry.insert(profile)?;registry.save(&registry_path)?;
+        let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+        let mut runner=project_runner(&project);
+        let task_id=runner.store_mut()?.add_task(spec("Artifact task","Write the reviewed result",vec![]))?;
+        let workspace=StudyWorkspaceToolReview::prepare(&project,"scheduled artifact fixture",&names)?.approve(true,|_|Ok(true))?;
+        let project_lease=StudyToolReview::prepare_scope_only(&project,"scheduled artifact fixture")?.approve(true)?;
+        let lease=ResearchSessionLease::with_workspace(None,Some(project_lease),Some(workspace))?;
+        let review=runner.review(&task_id,profile.review()?)?.with_saved_executor(project.clone(),registry_path)?
+            .with_lifecycle(project.clone(),vec![])?;
+        let review=bind_review(review,&project,&lease);
+        let factory=|binding|LifecycleLease::new(binding,&litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect(),|_,_|Ok(None));
+        let run=runner.approve_with_lifecycle(review,Some(lease),true,factory)?;
+        let project_view=project.snapshot()?;
+        let project_id=&project_view.id;let generation=project_view.generation;
+        poll_until(&mut runner,|r|r.active_task_artifact_receipt_revision(project_id,generation,&task_id,task(r,&task_id).revision,&run)==Some(2));
+        let rev=task(&runner,&task_id).revision;
+        assert!(!runner.active_task_artifact_preview_current(project_id,generation+1,&task_id,rev,&run));
+        assert!(!runner.active_task_artifact_preview_current(project_id,generation,&task_id,rev+1,&run));
+        assert!(!runner.active_task_artifact_preview_current(project_id,generation,&task_id,rev,&uuid::Uuid::new_v4().to_string()));
+        let (owner,refs)=runner.prepare_active_task_artifact_preview(project_id,generation,&task_id,rev,&run,1)?;
+        assert_eq!(refs.len(),1); // first receipt's bytes changed; fake text never entered journal
+        let reference=refs[0].clone();assert_eq!(reference.file.relative_path,"result.txt");
+        let req=ArtifactPreviewRequest{project_id:project_id.clone(),task_id:task_id.clone(),view_revision:1,artifact:reference,action:ArtifactAction::Open};
+        assert_eq!(owner.read(&req)?.source_text,"second exact bytes");
+        assert_eq!(owner.read_diff(&req)?.before_text,"first exact bytes");
+        runner.cancel(&task_id,&run)?;
+        assert!(runner.active_task_artifact_receipt_revision(project_id,generation,&task_id,rev,&run).is_none());
+        assert!(owner.read(&req).is_err());assert!(owner.read_diff(&req).is_err());
+        poll_until(&mut runner,|r|r.active_count()==0);
+        assert_eq!(task(&runner,&task_id).status,TaskStatus::Cancelled);
+        Ok(())
+    }
 
     #[cfg(target_os="linux")]
     #[test]

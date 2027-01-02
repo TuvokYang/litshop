@@ -7,7 +7,7 @@ import {NativeProfileDefaultsModal} from './native-profile-defaults-modal';
 
 @Component({selector:'lit-native-settings-window',standalone:true,changeDetection:ChangeDetectionStrategy.OnPush,
  imports:[AgentSettingsPanel,NativeProfileDefaultsModal],providers:[NativeProfileDefaultsStore],templateUrl:'./native-settings-window.html',
- styles:':host{display:block;width:100%;height:100%;min-height:0;background:var(--surface);color:var(--ink)} .native-settings-window-status{display:grid;height:100%;place-items:center;font-size:13px;color:var(--muted)}'})
+ styles:':host{display:flex;flex-direction:column;width:100%;height:100%;min-height:0;background:var(--surface);color:var(--ink)} lit-agent-settings-panel{flex:1;min-height:0;height:auto} .native-settings-window-status{display:grid;flex:1;min-height:0;place-items:center;font-size:13px;color:var(--muted)} .native-settings-window-result{padding:3px 12px;font-size:11px;color:var(--muted);flex-shrink:0;text-align:right}'})
 export class NativeSettingsWindow implements OnInit{
  protected readonly owner=inject(NATIVE_SETTINGS_WINDOW_OWNER);
  protected readonly defaults=inject(NativeProfileDefaultsStore);
@@ -25,6 +25,10 @@ export class NativeSettingsWindow implements OnInit{
  protected cancelDefaults():void{if(this.defaults.close())this.reviewEpoch.update(n=>n+1)}
  protected applyDefaults(event:Event):void{
   const epoch=this.owner.epoch(),intent=this.defaults.intent(this.owner.snapshot(),epoch);if(!intent)return;
+  if(this.owner.request(intent,event,epoch))this.defaults.close();
+ }
+ protected openFullDefaults(event:Event):void{
+  const epoch=this.owner.epoch(),intent=this.defaults.fullEditorIntent(this.owner.snapshot(),epoch);if(!intent)return;
   if(this.owner.request(intent,event,epoch))this.defaults.close();
  }
  ngOnInit():void{this.owner.start();}

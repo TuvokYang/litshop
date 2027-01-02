@@ -1,6 +1,7 @@
 //! Native settings WebView adapter for the EXISTING physical AgentWindow.
  //! The default browser stays unauthenticated/read-only; this host never
- //! accepts a path, model configuration payload, permission approval or save.
+ //! accepts a path, model configuration payload or permission approval. The
+ //! dedicated explicit Apply is restricted to two named local defaults.
  //! A future physical owner must bind the same Window/Workbench, take a
  //! bounded read job off the UI lane, and conceal its WebView before native
  //! form handoff. No new platform IPC route is registered here.
@@ -114,6 +115,7 @@ enum NativeSettingsCommand{
     DeleteProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     SetRole{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,role:AgentRoleKind,enabled:bool},
     ReviewProfileDefaults{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,#[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles},
+    ApplyProfileDefaults{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,#[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles},
 }
 impl NativeSettingsCommand{
     fn matches(&self,snapshot:&NativeAgentSettingsSnapshot)->bool{
@@ -123,7 +125,7 @@ impl NativeSettingsCommand{
                 snapshot.matches_selection(profile_id,*profile_revision,None),
             Self::SetRole{profile_id,profile_revision,role,enabled}=>
                 snapshot.matches_selection(profile_id,*profile_revision,Some((*role,*enabled))),
-            Self::ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}=>
+            Self::ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}|Self::ApplyProfileDefaults{profile_id,profile_revision,context_budget,roles}=>
                 native_defaults_budget(context_budget).is_some_and(|budget|defaults_changed(snapshot,profile_id,*profile_revision,budget,roles.value())),
         }
     }
@@ -222,6 +224,8 @@ impl NativeAgentSettingsBridge{
 impl Drop for NativeAgentSettingsBridge{fn drop(&mut self){self.retire();}}
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 pub(crate) enum NativeSettingsHandoffOutcome{Rejected,FormOpened,NativeHandlerFailed}
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+pub(crate) enum NativeSettingsDefaultsOutcome{Applied{profile_revision:u64},Rejected,Uncertain}
 /// Host-only move-only receipt from prepare. Not a save approval, and
 /// never embedded in a renderer reply. The physical adapter calls dispatch
 /// only after actually making the existing GPUI settings form visible.
@@ -234,6 +238,36 @@ pub(crate) struct NativeSettingsFormHandoff{
     token:Arc<std::sync::atomic::AtomicBool>,
 }
 impl NativeSettingsFormHandoff{
+    /// Explicit, trusted, one-use Angular Apply is distinct from legacy form
+    /// review. Commit only the two named local defaults with the original
+    /// physical/root/profile witness and native registry CAS. No second
+    /// confirmation is required for this exact user operation.
+    pub(crate) fn apply_defaults(self,owner:&mut AgentWindow,window:&mut Window,cx:&mut Context<AgentWindow>)->NativeSettingsDefaultsOutcome{
+        use NativeSettingsDefaultsOutcome::*;
+        use litshop_rpc::native_agent_settings_view::NativeDefaultsPublication;
+        let NativeSettingsCommand::ApplyProfileDefaults{profile_id,profile_revision,context_budget,roles}=self.command else{return Rejected};
+        let Some(budget)=native_defaults_budget(&context_budget)else{return Rejected};let role_values=roles.value();
+        if !self.token.swap(false,Ordering::AcqRel)||!defaults_changed(&self.snapshot,&profile_id,profile_revision,budget,role_values){return Rejected}
+        // Here the exact GPUI owner is actually borrowed on its UI lane, not
+        // a background arbitrary writer or a renderer callback. This bounded
+        // nonblocking-lease local save cannot pump a native modal or provider.
+        let current=||OwnerScope::capture(owner,window,cx).is_some_and(|s|self.scope.same(&s))&&can_handoff(owner,window,cx);
+        let result=self.reader.apply_profile_defaults(&self.snapshot,&profile_id,profile_revision,budget,role_values,&self.guard,current);
+        match result{
+            NativeDefaultsPublication::Applied{registry,profile_revision}=>{
+                owner.registry=registry;owner.registry_error=None;
+                if owner.form.edit.as_ref().is_some_and(|(id,_)|id==&profile_id){owner.reset_profile_form(Some(&profile_id),window,cx);}
+                cx.set_global(ProfileRegistryChanged);owner.settings_notice=Some(i18n::text("agent.settings.saved").into());cx.notify();
+                Applied{profile_revision}
+            },
+            NativeDefaultsPublication::Rejected=>{owner.settings_notice=Some(i18n::text("agent.settings.stale").into());cx.notify();Rejected},
+            NativeDefaultsPublication::Uncertain=>{
+                // A save failure may have occurred AFTER atomic persistence.
+                // Display actual current state only; never retry/claim rollback.
+                let _=owner.reload();owner.settings_notice=Some(match i18n::locale(){i18n::Locale::ZhCn=>"无法确认配置是否保存，请核对。",i18n::Locale::EnUs=>"Could not confirm whether settings were saved; check the current values."}.into());cx.notify();Uncertain
+            },
+        }
+    }
     pub(crate) fn dispatch(self,owner:&mut AgentWindow,window:&mut Window,cx:&mut Context<AgentWindow>)->NativeSettingsHandoffOutcome{
         if !self.token.swap(false,Ordering::AcqRel)||!OwnerScope::capture(owner,window,cx).is_some_and(|s|self.scope.same(&s))||!can_handoff(owner,window,cx)||
             self.reader.verify_current(&self.snapshot,&self.guard).is_err(){return NativeSettingsHandoffOutcome::Rejected;}
@@ -273,6 +307,8 @@ impl NativeSettingsFormHandoff{
                     owner.form.roles=role_values;
                     owner.settings_notice=None;
                 }
+                // A commit command cannot be reinterpreted as a form review.
+                ApplyProfileDefaults{..}=>return Ok(false),
             }
             cx.notify();Ok(true)
         })();
@@ -334,6 +370,10 @@ mod tests{
             let mut invalid=command.clone();invalid[key]=json!(true);assert!(serde_json::from_value::<NativeSettingsCommand>(invalid).is_err());
         }
         let mut invalid=command.clone();invalid["roles"].as_object_mut().unwrap().remove("assistant");assert!(serde_json::from_value::<NativeSettingsCommand>(invalid).is_err());
+        let mut apply=command.clone();apply["kind"]=json!("apply_profile_defaults");
+        assert!(matches!(serde_json::from_value::<NativeSettingsCommand>(apply.clone()).unwrap(),NativeSettingsCommand::ApplyProfileDefaults{..}));
+        apply["save"]=json!(true);assert!(serde_json::from_value::<NativeSettingsCommand>(apply).is_err());
+
     }
 
 }

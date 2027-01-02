@@ -1,0 +1,22 @@
+@if(store.snapshot();as view){
+  <div class="reader-assistant-scroll" aria-live="polite">
+    @if(view.purpose==='conversation'){
+      <div class="reader-quote">{{view.selectedText}}</div>
+      @for(entry of view.messages;track $index){
+        <div class="reader-message" [class.reader-question]="entry.role==='user'">{{entry.text}}</div>
+      }
+      @if(view.question;as question){<div class="reader-message reader-question">{{question}}</div>}
+    }
+    @if(view.answer;as answer){<div class="reader-message">{{answer}}</div>}
+    @if(store.status();as status){<div class="reader-assistant-status">{{status}}</div>}
+  </div>
+  @if(view.purpose==='conversation'){
+    <div class="reader-assistant-composer">
+      <textarea aria-label="问题" placeholder="输入问题" [(ngModel)]="store.draft"></textarea>
+      @if(view.commands.stop){<button litIconButton label="停止" iconSrc="icons/stop.svg" [disabled]="!store.canStop()" (click)="store.stop($event)"></button>}
+      @else{<button litIconButton label="发送" iconSrc="icons/send.svg" [disabled]="!store.canSend()" (click)="store.send($event)"></button>}
+      @let percent=store.contextPercent();
+      @if(percent!==null){<span class="reader-context" [style.--context-value]="percent+'%'" [attr.aria-label]="'上下文 '+percent+'%'"></span>}
+    </div>
+  }
+}@else{<div class="reader-assistant-status">{{store.status()}}</div>}

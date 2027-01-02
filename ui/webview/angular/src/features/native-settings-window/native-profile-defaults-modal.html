@@ -21,11 +21,12 @@
       }
     </div>
   </div>
-  <small class="defaults-help">{{view.zh?'应用后进入完整原生配置，核对并保存才会生效。':'Apply opens the complete native editor. Changes take effect only after you review and save there.'}}</small>
+  <small class="defaults-help">{{view.zh?'应用仅保存上述本地限制和角色。其他参数可在完整配置中编辑。':'Apply saves only these local defaults and roles. Other fields remain in the complete editor.'}}</small>
+  <button type="button" class="agent-settings-button defaults-full-editor" [disabled]="view.changed" (click)="fullEditor.emit($event)">{{view.zh?'完整配置…':'Complete settings…'}}</button>
  </div>
  <div modal-actions class="defaults-actions">
    <button type="button" class="agent-settings-button" (click)="dismissed.emit()">{{view.zh?'取消':'Cancel'}}</button>
-   <button type="button" class="agent-settings-button" [disabled]="!view.valid" (click)="applied.emit($event)">{{view.zh?'应用':'Apply'}}</button>
+   <button type="button" class="agent-settings-button" [disabled]="!view.valid||!view.changed" (click)="applied.emit($event)">{{view.zh?'应用':'Apply'}}</button>
  </div>
 </lit-modal>
 }

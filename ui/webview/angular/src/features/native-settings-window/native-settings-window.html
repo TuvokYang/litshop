@@ -9,6 +9,8 @@
   @switch(owner.phase()){
    @case('waiting'){ {{en?'Waiting for settings…':'等待配置…'}} }
    @case('reading'){ {{en?'Loading settings…':'加载配置中…'}} }
+   @case('applying'){ {{en?'Applying settings…':'正在应用配置…'}} }
+   @case('refreshing'){ {{en?'Updating settings…':'正在更新配置…'}} }
    @case('handoff'){ {{en?'Opening the native form…':'正在打开原生配置…'}} }
    @case('retired'){ {{en?'Settings view closed':'配置视图已关闭'}} }
    @default { {{en?'Settings unavailable':'配置暂不可用'}} }
@@ -16,4 +18,13 @@
  </div>
 }
 
-<lit-native-profile-defaults-modal (applied)="applyDefaults($event)" (dismissed)="cancelDefaults()"/>
+@if(owner.result();as result){
+ <div class="native-settings-window-result" role="status">
+  @switch(result){
+   @case('applied'){ {{en?'Applied':'已应用'}} }
+   @case('rejected'){ {{en?'Not applied; check current settings.':'未应用，请核对当前配置。'}} }
+   @case('uncertain'){ {{en?'Save not confirmed; check current settings.':'未能确认保存结果，请核对当前配置。'}} }
+  }
+ </div>
+}
+<lit-native-profile-defaults-modal (applied)="applyDefaults($event)" (dismissed)="cancelDefaults()" (fullEditor)="openFullDefaults($event)"/>

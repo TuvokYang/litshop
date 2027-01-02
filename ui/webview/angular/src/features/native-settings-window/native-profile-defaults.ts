@@ -7,7 +7,7 @@ const record=(v:unknown):v is Record<string,unknown>=>v!==null&&typeof v==='obje
 const exact=(v:Record<string,unknown>,keys:readonly string[])=>Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
 export type DefaultsRoles=Record<AgentRole,boolean>;
 export interface NativeDefaultsCommand {
- readonly kind:'review_profile_defaults';readonly profileId:string;readonly profileRevision:number;
+ readonly kind:'apply_profile_defaults';readonly profileId:string;readonly profileRevision:number;
  /** Canonical positive decimal or explicit default (no extra local limit). */
  readonly contextBudget:string;readonly roles:Readonly<DefaultsRoles>;
 }
@@ -34,7 +34,7 @@ export function matchNativeDefaults(current:SettingsSnapshot,raw:unknown):Native
   typeof raw.requestId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(raw.requestId)||
   !record(raw.command))return;
  const c=raw.command;
- if(!exact(c,['kind','profileId','profileRevision','contextBudget','roles'])||c.kind!=='review_profile_defaults'||
+ if(!exact(c,['kind','profileId','profileRevision','contextBudget','roles'])||c.kind!=='apply_profile_defaults'||
   typeof c.contextBudget!=='string'||(c.contextBudget!=='default'&&canonicalBudget(c.contextBudget)!==c.contextBudget)||
   !record(c.roles)||!exact(c.roles,agentRoles)||!agentRoles.every(r=>typeof (c.roles as Record<string,unknown>)[r]==='boolean'))return;
  const p=current.profiles?.find(p=>p.id===c.profileId&&p.revision===c.profileRevision);
@@ -42,7 +42,7 @@ export function matchNativeDefaults(current:SettingsSnapshot,raw:unknown):Native
  const roles=Object.fromEntries(agentRoles.map(r=>[r,(c.roles as Record<string,unknown>)[r]])) as DefaultsRoles;
  const rolesChanged=agentRoles.some(r=>p.roles.includes(r)!==roles[r]);
  if((previous===c.contextBudget&&!rolesChanged)||(rolesChanged&&!current.capabilities.editRoles))return;
- return {kind:'review_profile_defaults',profileId:p.id,profileRevision:p.revision,contextBudget:c.contextBudget,roles};
+ return {kind:'apply_profile_defaults',profileId:p.id,profileRevision:p.revision,contextBudget:c.contextBudget,roles};
 }
 type Opened={readonly snapshot:SettingsSnapshot;readonly epoch:number;readonly profile:AgentProfileRow;readonly requestId:string};
 /** Local, ephemeral Angular draft only. No pending write or optimistic
@@ -60,7 +60,8 @@ export class NativeProfileDefaultsStore{
   const maxOutput=overview?.maxOutputTokens===undefined?undefined:{value:overview.maxOutputTokens.toLocaleString(lang),reference:overview.maxOutputSource==='catalog_reference'};
   return {name:p.name,lang,zh,context,maxOutput,ordinaryOutput:overview?.catalogLongDecode!==undefined&&overview.maxOutputSource==='catalog_reference',
    roles:agentRoles.map(key=>({key,label:fullRoleName(lang,key),checked:roles[key],disabled:!active.snapshot.capabilities.editRoles})),
-   valid:canonicalBudget(this.budget())!==undefined};
+   valid:canonicalBudget(this.budget())!==undefined,
+   changed:savedBudget(p)!==canonicalBudget(this.budget())||agentRoles.some(r=>p.roles.includes(r)!==roles[r])};
  });
  open(snapshot:SettingsSnapshot|null,request:SettingsIntent,epoch:number):boolean{
   if(this.selected()||!snapshot||snapshot.scope!==undefined||!snapshot.capabilities.editProfile)return false;
@@ -79,14 +80,19 @@ export class NativeProfileDefaultsStore{
   const checked=event.target.checked;
   this.roleState.update(old=>old?{...old,[role]:checked}:old);
  }
- intent(snapshot:SettingsSnapshot|null,epoch:number):SettingsIntent|NativeDefaultsIntent|undefined{
+ fullEditorIntent(snapshot:SettingsSnapshot|null,epoch:number):SettingsIntent|undefined{
+  const current=this.selected(),view=this.view();if(!current||!view||view.changed||!this.current(snapshot,epoch))return;
+  return {version:1,type:'agent.settings.review',viewId:current.snapshot.viewId,expectedRevision:current.snapshot.revision,requestId:current.requestId,
+   command:{kind:'edit_profile',profileId:current.profile.id,profileRevision:current.profile.revision}};
+ }
+ intent(snapshot:SettingsSnapshot|null,epoch:number):NativeDefaultsIntent|undefined{
   const current=this.selected(),roles=this.roleState();if(!current||!roles||!this.current(snapshot,epoch))return;
   const budget=canonicalBudget(this.budget());if(budget===undefined)return;
   const p=current.profile,base={version:1 as const,type:'agent.settings.review' as const,viewId:current.snapshot.viewId,expectedRevision:current.snapshot.revision,requestId:current.requestId};
-  // No changes still lets the user enter the complete native editor, where
-  // other private model settings remain available without being projected.
-  if(savedBudget(p)===budget&&agentRoles.every(r=>p.roles.includes(r)===roles[r]))return {...base,command:{kind:'edit_profile',profileId:p.id,profileRevision:p.revision}};
-  const raw:NativeDefaultsIntent={...base,command:{kind:'review_profile_defaults',profileId:p.id,profileRevision:p.revision,contextBudget:budget,roles:{...roles}}};
+  // Apply is not a hidden full-editor handoff. No-op cannot write or
+  // select another operation; the complete editor has its own explicit UI.
+  if(savedBudget(p)===budget&&agentRoles.every(r=>p.roles.includes(r)===roles[r]))return;
+  const raw:NativeDefaultsIntent={...base,command:{kind:'apply_profile_defaults',profileId:p.id,profileRevision:p.revision,contextBudget:budget,roles:{...roles}}};
   const command=matchNativeDefaults(current.snapshot,raw);return command?{...base,command}:undefined;
  }
 }
