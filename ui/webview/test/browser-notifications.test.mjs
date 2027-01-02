@@ -36,3 +36,9 @@ test('history remains bounded and drops the oldest entry rather than losing new 
  assert.deepEqual(notificationFocusAfterUpdate({action:'close'},[10]),{action:'close'});
  assert.equal(notificationFocusAfterUpdate(undefined,[11,10]),undefined);
 });
+
+test('reload reset is a specific transient warning and retained in the notification inbox',()=>{
+ const inbox=new BrowserNotificationInbox();inbox.record('library-reload-reset','library',1000);
+ assert.equal(inbox.badge,'warning');assert.match(notificationText(inbox.history[0],'zh-CN'),/文献浏览位置未能完整恢复/);
+ assert.equal(inbox.transient(9000),undefined);assert.equal(inbox.history[0].source,'library');
+});
