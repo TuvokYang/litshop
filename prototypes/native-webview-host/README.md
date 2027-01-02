@@ -147,9 +147,10 @@ The independent host feature is default-off; existing ordinary Cargo commands an
 Build the exact same checkout's canonical WebView source with its reviewed locked dependencies using the ordinary `ui/webview/build.mjs` to an absolute canonical dist (no preview server). Generate the manifest with the exact AST collector described above. **PowerShell 5.1 `>` on native stdout writes UTF-16LE, which is not the expected UTF-8 manifest.** Use an x64 Native Tools CMD session's native byte redirection (or PowerShell 7.4+ native stdout byte-preserving redirection); stderr goes separately to a log. Example in the actual checkout's CMD prompt, replacing the three paths with the actual canonical directories/file:
 
 ```bat
-set "LITSHOP_APPROVED_WEBVIEW_DIST=C:\approved-build\webview-dist"
+set "LITSHOP_APPROVED_WEBVIEW_DIST=C:\exact-checkout\ui\webview\angular\dist-owners\native-workbench-owner\browser"
 set "LITSHOP_APPROVED_WEBVIEW_MANIFEST=C:\approved-build\assets.manifest"
-node prototypes\native-webview-host\collect-assets.mjs "%LITSHOP_APPROVED_WEBVIEW_DIST%" "C:\exact-checkout\ui\webview" --self-test > "%LITSHOP_APPROVED_WEBVIEW_MANIFEST%" 2> C:\approved-build\collector.log
+npm --prefix ui/webview/angular run build -- --configuration production,native-workbench-owner
+node ui\webview\angular\package-native-owner.mjs "%LITSHOP_APPROVED_WEBVIEW_DIST%" > "%LITSHOP_APPROVED_WEBVIEW_MANIFEST%"
 cargo build --locked --target x86_64-pc-windows-msvc -p litshop -p litshop-gui --features litshop-gui/native-webview-host --release
 ```
 

@@ -21,7 +21,7 @@ In the x64 developer command prompt, verify those four commands exist and
 the expected repository Rust toolchain/target (`rust-toolchain.toml`,
 x86_64-pc-windows-msvc) is installed. Build the **canonical shared WebView**
 using the repository's existing locked frontend build and
-`prototypes/native-webview-host/collect-assets.mjs` workflow exactly as
+`ui/webview/angular/package-native-owner.mjs` Angular AOT manifest workflow exactly as
 documented in that prototype's README. Set `LITSHOP_APPROVED_WEBVIEW_DIST` and
 `LITSHOP_APPROVED_WEBVIEW_MANIFEST` to the actual approved output/manifest,
 then build the normal candidate, explicitly enabling the host:

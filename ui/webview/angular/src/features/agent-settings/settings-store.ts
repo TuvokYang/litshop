@@ -1,11 +1,12 @@
 import { computed, Injectable, signal } from '@angular/core';
 import { Subject } from 'rxjs';
-import { decodeAgentSettings, matchSettingsIntent, settingsModules, type SettingsSnapshot, type SettingsIntent, type SettingsModule, type PolicyMode } from '../../../../src/agent-settings-contract.js';
+import { decodeAgentSettings, decodeNativeAgentSettingsReadOnlySnapshot, matchSettingsIntent, settingsModules, type SettingsSnapshot, type SettingsIntent, type SettingsModule, type PolicyMode } from '../../../../src/agent-settings-contract.js';
 import { action, btn, fullRoleName, labels, modeNames, operationNames, projectProfile, settingsScopeKey, type Action, type ProfileTab, type ProfileView } from './settings-presentation';
 
 @Injectable()
 export class AgentSettingsStore {
   private owner=false;
+  private readOnly=false;
   private readonly state=signal<SettingsSnapshot|null>(null);
   private readonly expanded=signal<ReadonlySet<string>>(new Set());
   private readonly tabs=signal<ReadonlyMap<string,ProfileTab>>(new Map());
@@ -27,6 +28,12 @@ export class AgentSettingsStore {
       .map(level=>({key:level,label:t[level],rows:(s.resources??[]).filter(r=>r.module===module&&r.level===level).map(r=>({
         key:r.id,label:r.name,checked:r.selected,disabled:busy||!r.editable||!s.capabilities.editResource,effective:r.effective?t.available:undefined,applied:r.applied?t.applied:undefined,
         action:action(s,{kind:'set_resource',resourceId:r.id,resourceRevision:r.revision,level,enabled:!r.selected})}))}));
+    // Outbound presets are saved names only. Duplicate names are legitimate;
+    // do not invent IDs, connections, availability or authorization.
+    const mcpPresets=module==='mcp'&&s?.mcpPresets!==undefined?{
+      rows:s.mcpPresets.map(p=>({name:p.name,status:lang==='zh-CN'?'已保存（外部）':'Saved (outbound)'})),
+      empty:t.unconfigured,
+    }:undefined;
     const rules=s&&module==='rules'&&this.owner?(['global','research','task'] as const).map(level=>{
       const layer=s.ownerRules?.find(r=>r.level===level),zh=lang==='zh-CN';
       return {key:level,label:(level==='research'?(zh?'研究':'Research'):t[level])+ (layer?.title?' · '+layer.title:''),
@@ -39,11 +46,13 @@ export class AgentSettingsStore {
        options:[...new Set([...(row.allowedModes??[]),row.mode])].map(value=>({value,label:modeNames[lang][value],disabled:value==='reviewer'&&row.reviewerAvailable!==true})),source:s,operation:row.operation}:undefined,
     })):undefined;
     const pending=s?.pending?{title:s.pending.title,target:s.pending.target,description:s.pending.description,category:operationNames[lang][s.pending.operation]+' · '+t[s.pending.scope],options:s.pending.options.map(o=>btn(o.label,s,{kind:'answer_permission',reviewId:s.pending!.id,reviewRevision:s.pending!.revision,optionId:o.id},busy||!s.capabilities.reviewPending))}:undefined;
-    return {lang,t,module,nav,profiles,empty,add,bindings,groups,rules,policy,searchIcon:'icons/search.svg',addIcon:'icons/model-add.svg',showPolicy:!!s?.scope?.workspaceId,pending};
+    return {lang,t,module,nav,profiles,empty,add,bindings,groups,mcpPresets,rules,policy,searchIcon:'icons/search.svg',addIcon:'icons/model-add.svg',showPolicy:!!s?.scope?.workspaceId,pending};
   });
-  setOwner(trusted:boolean):void{if(trusted!==this.owner){this.owner=trusted;this.clear();}}
+  setOwner(trusted:boolean,readOnly=false):void{
+    if(trusted!==this.owner||readOnly!==this.readOnly){this.owner=trusted;this.readOnly=readOnly;this.clear();}
+  }
   accept(raw:unknown):boolean{
-    const n=decodeAgentSettings(raw,this.owner),p=this.state();
+    const n=this.readOnly?(this.owner?decodeNativeAgentSettingsReadOnlySnapshot(raw):undefined):decodeAgentSettings(raw,this.owner),p=this.state();
     if(!n){this.clear();return false;}
     if(p?.viewId===n.viewId&&n.revision<=p.revision)return false;
     if(p&&settingsScopeKey(p)!==settingsScopeKey(n))this.clear();
@@ -77,7 +86,7 @@ export class AgentSettingsStore {
     this.selectTab(profile,tab.key);controls[next]?.focus();
   }
   dispatch(a:Action):void{
-    const s=this.state();if(!s||!this.owner||this.busy()||a.source!==s)return;
+    const s=this.state();if(!s||!this.owner||this.readOnly||this.busy()||a.source!==s)return;
     const intent:SettingsIntent={version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,scope:s.scope,requestId:crypto.randomUUID(),command:a.command};
     const command=matchSettingsIntent(s,intent,true);if(!command)return;
     this.busy.set(true);this.sent.next({...intent,command});

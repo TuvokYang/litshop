@@ -60,3 +60,5 @@
     <lit-workbench-notifications #notify [locale]="workbench.locale()" />
   </div>
 </lit-workbench-layout>
+
+@if(presentation.settingsOwner;as owner){<lit-native-settings-modal [owner]="owner" [locale]="workbench.locale()" />}

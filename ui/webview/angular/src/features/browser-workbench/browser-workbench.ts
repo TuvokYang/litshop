@@ -12,13 +12,14 @@ import { WorkbenchPresentation } from './workbench-presentation';
 import { WorkbenchSidebarComponent } from './sidebar';
 import { BrowserBoardPanel } from './board-panel';
 import { BrowserResearchView } from './browser-research-view';
+import {NativeSettingsModal} from '../native-settings';
 
 @Component({
   selector:'lit-browser-workbench',
   standalone:true,
   changeDetection:ChangeDetectionStrategy.OnPush,
   providers:[ReadOnlyLibraryPort,BrowserWorkbenchStore,WorkbenchPresentation],
-  imports:[Icon,IconButton,BrowserChatHistory,WorkbenchLayoutComponent,WorkbenchMenubar,WorkbenchNotifications,WorkbenchSidebarComponent,LibraryPanel,NativeReaderChoices,BrowserBoardPanel,BrowserResearchView],
+  imports:[Icon,IconButton,BrowserChatHistory,WorkbenchLayoutComponent,WorkbenchMenubar,WorkbenchNotifications,WorkbenchSidebarComponent,LibraryPanel,NativeReaderChoices,BrowserBoardPanel,BrowserResearchView,NativeSettingsModal],
   templateUrl:'./browser-workbench.html',
   styleUrl:'./browser-workbench.css',
 })

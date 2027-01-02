@@ -1,0 +1,16 @@
+@let service=owner();
+@if(service.open()){
+ @for(epoch of [service.epoch()];track epoch){
+ <lit-modal [open]="true" [title]="locale()==='en-US'?'Agent settings':'Agent 配置'"
+  [closeLabel]="locale()==='en-US'?'Close':'关闭'" [centerX]="centerX()"
+  [showApply]="false" [showCancel]="false" [showFooter]="false" (closed)="service.close(epoch)">
+  @if(service.snapshot();as snapshot){
+   <lit-agent-settings-panel [ownerChannel]="true" [readOnlyOwner]="true" [message]="snapshot"/>
+  }@else if(service.loading()){
+   <div class="native-settings-status" role="status">{{locale()==='en-US'?'Loading settings…':'加载配置中…'}}</div>
+  }@else{
+   <div class="native-settings-status" role="status">{{locale()==='en-US'?'Settings unavailable':'配置暂不可用'}}</div>
+  }
+ </lit-modal>
+}
+}

@@ -53,7 +53,7 @@ fn main(){
         ||env::var("CARGO_CFG_TARGET_OS").ok().as_deref()!=Some("windows"){return}
     let path=PathBuf::from(env::var_os("LITSHOP_APPROVED_WEBVIEW_DIST").expect("explicit approved WebView dist required"));
     assert!(path.is_absolute());let root=path.canonicalize().expect("approved dist missing");
-    let manifest=PathBuf::from(env::var_os("LITSHOP_APPROVED_WEBVIEW_MANIFEST").expect("exact asset manifest required; run collect-assets.mjs first"));
+    let manifest=PathBuf::from(env::var_os("LITSHOP_APPROVED_WEBVIEW_MANIFEST").expect("exact Angular asset manifest required; run ui/webview/angular/package-native-owner.mjs first"));
     assert!(manifest.is_absolute());
     assert!(fs::symlink_metadata(&manifest).is_ok_and(|m|m.is_file()&&!m.file_type().is_symlink()&&m.len()<=64*1024));
     let manifest=manifest.canonicalize().expect("canonical approved manifest");
@@ -61,6 +61,7 @@ fn main(){
     let manifest=fs::read_to_string(manifest).expect("approved asset manifest");
     assert!(manifest.len()<=64*1024&&manifest.ends_with('\n'));
     let mut lines=manifest.lines();let version=ManifestVersion::parse(lines.next());
+    assert!(version==ManifestVersion::Angular,"the private native host accepts only the Angular owner manifest");
     let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let assets=out.join("approved-assets");fs::create_dir_all(&assets).unwrap();
     let mut css_hash=Sha256::new();let mut js_hash=Sha256::new();let mut total=0usize;

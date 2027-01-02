@@ -17,6 +17,11 @@
     <td>@if(row.mode;as mode){<select class="agent-policy-mode" [attr.aria-label]="mode.label" [disabled]="mode.disabled" [ngModel]="mode.value" (ngModelChange)="store.setPolicyMode(mode,$event)" (change)="restoreSelect($event,mode.value)">@for(option of mode.options;track option.value){<option [value]="option.value" [disabled]="option.disabled">{{option.label}}</option>}</select>}</td></tr>}
     </tbody></table>}@else{<small class="agent-settings-muted">{{vm.t.unavailable}}</small>}
   </div></details>}
+ }@else if(vm.mcpPresets;as presets){
+  <div class="agent-resource-list">
+   @for(row of presets.rows;track $index){<div class="agent-resource-row"><span>{{row.name}}</span><small class="agent-settings-muted">{{row.status}}</small></div>}
+   @empty{<small class="agent-settings-muted">{{presets.empty}}</small>}
+  </div>
  }@else if(vm.rules;as rules){
   <div class="agent-resource-list">@for(layer of rules;track layer.key){<section class="agent-resource-group"><h4>{{layer.label}}</h4><small class="agent-settings-muted">{{layer.info}}</small>@for(rule of layer.rules;track $index){<div class="agent-resource-row"><div class="agent-rule-text">{{rule}}</div></div>}</section>}</div>
  }@else{

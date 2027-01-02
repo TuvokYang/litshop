@@ -15,13 +15,13 @@ const projectView:ResearchSnapshot={projectId:second.id,taskId:second.id,revisio
  tasks:[{id:task,title:'Second page task',status:'pending',todoCounts:{done:0,total:0}}]}};
 const taskView={...projectView,taskId:task,progress:{...projectView.progress,selection:'task',canSelectTask:false}};
 const wrap=(snapshot:unknown)=>({version:1,type:'research.snapshot',snapshot});
-function setup(native:boolean,delayPage?:number){
+function setup(native:boolean,delayPage?:number,settings=false){
  let rootReads=0,pageReads=0,currentToken:string|undefined,releasePage:((value:Response)=>void)|undefined;
  const requests:{route:string;body:unknown;signal?:AbortSignal|null}[]=[];
  const transport:typeof fetch=async(input,init)=>{
   const route=String(input).slice('/api/preview/'.length),body=typeof init?.body==='string'?JSON.parse(init.body):undefined;
   requests.push({route,body,signal:init?.signal});
-  if(route==='capabilities')return Response.json({version:1,readOnly:true,library:true,researchProgress:true,...(native?{researchPagination:true}:{})});
+  if(route==='capabilities')return Response.json({version:1,readOnly:true,library:true,researchProgress:true,...(native?{researchPagination:true,...(settings?{agentSettingsRead:true}:{})}:{})});
   if(route==='research'){rootReads++;currentToken=id(100+rootReads);return Response.json({projects:[first],hasMore:true,...(native?{nextToken:currentToken}:{})});}
   if(route==='research/page'){
    expect(body.token).toBe(currentToken);currentToken=undefined;pageReads++;
@@ -87,5 +87,19 @@ describe('native current-page research navigation using the actual read adapter'
   expect(p.projectPaging).toBeUndefined();expect(p.projectPage?.hasMore).toBe(true);
   expect(f.store.sidebarIntent({epoch:p.epoch,kind:'more-projects',depth:0,cursor:id(101)})).toBe(false);
   expect(f.requests.some(r=>r.route==='research/page')).toBe(false);
+ });
+});
+
+
+describe('private native settings lane',()=>{
+ it('locks the current actor and pagination until the owned settings dismissal settles, never restores on physical clear',async()=>{
+  const f=setup(true,undefined,true);await f.store.start();
+  expect(f.store.beginSettingsRead()).toBe(true);expect(f.store.busy()).toBe(true);
+  const before=f.requests.length,p=f.store.sidebarProjection();
+  expect(f.store.sidebarIntent({epoch:p.epoch,kind:'more-projects',depth:0,cursor:p.projectPaging!.nextToken!})).toBe(false);
+  await f.store.switchMode('library');expect(f.store.mode()).toBe('research');expect(f.requests).toHaveLength(before);
+  f.store.finishSettingsRead(false);expect(f.store.busy()).toBe(false);expect(f.requests).toHaveLength(before);
+  expect(f.store.beginSettingsRead()).toBe(true);f.store.finishSettingsRead(true);
+  expect(f.store.busy()).toBe(false);expect(f.requests).toHaveLength(before);
  });
 });

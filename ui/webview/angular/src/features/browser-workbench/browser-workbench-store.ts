@@ -47,6 +47,7 @@ export class BrowserWorkbenchStore {
  private readonly liveMode=signal<BrowserMode>('library');
  private readonly capabilities=signal<BrowserCapabilities|null>(null);
  private readonly requestBusy=signal(false);
+ private readonly settingsLease=signal<object|null>(null);
  private readonly currentLocale=signal<'zh-CN'|'en-US'>('zh-CN');
  private readonly libraryEpoch=signal(0);
  private readonly libraryProjection=signal<LibraryHostMessage|null>(null);
@@ -79,7 +80,7 @@ export class BrowserWorkbenchStore {
 
  readonly mode=this.liveMode.asReadonly();
  readonly caps=this.capabilities.asReadonly();
- readonly busy=computed(()=>this.requestBusy()||!!this.nativeTask?.pending()||this.mode()==='library'&&this.library.status()==='loading');
+ readonly busy=computed(()=>!!this.settingsLease()||this.requestBusy()||!!this.nativeTask?.pending()||this.mode()==='library'&&this.library.status()==='loading');
  readonly locale=this.currentLocale.asReadonly();
  readonly libraryScopes=computed(()=>[{epoch:this.libraryEpoch(),message:this.libraryProjection()}]);
  readonly libraryStatus=this.library.status;
@@ -236,7 +237,7 @@ export class BrowserWorkbenchStore {
   },120);
  }
  private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>,activation?:{epoch:number|undefined;permit?:object}):Promise<void>{
-  if(this.closed||this.nativeTask?.pending())return;
+  if(this.closed||this.settingsLease()||this.nativeTask?.pending())return;
   const epoch=activation?.epoch??this.nativeTask?.epoch();
   this.stopBoardPoll();this.active?.abort();const c=this.active=new AbortController(),source=this.mode();
   this.requestBusy.set(true);
@@ -251,7 +252,7 @@ export class BrowserWorkbenchStore {
  }
  async start():Promise<void>{if(this.started||this.closed)return;this.started=true;const saved=this.savedSelection();await this.switchMode(saved?.mode??'library',saved);}
  async switchMode(mode:BrowserMode,restore?:PreviewSelection,restoreDepth=0):Promise<void>{
-  if(this.closed||this.nativeTask?.pending()||this.nativeTask&&!this.nativeTask.unbind())return;
+  if(this.closed||this.settingsLease()||this.nativeTask?.pending()||this.nativeTask&&!this.nativeTask.unbind())return;
   const previous=this.openedMode;this.openedMode=mode;
   this.stopBoardPoll();this.active?.abort();this.library.suspend();this.libraryEpoch.update(n=>n+1);this.libraryProjection.set(null);
   this.retireResearch();this.projectPage.set(null);this.projectDepth.set(0);this.projectPageAuthority=false;this.chatPage.set(null);this.capabilities.set(null);this.liveMode.set(mode);
@@ -287,12 +288,12 @@ export class BrowserWorkbenchStore {
  }
  libraryIntent(intent:LibraryIntent,shownEpoch:number):boolean{
   const message=this.libraryProjection();
-  if(this.closed||this.mode()!=='library'||shownEpoch!==this.libraryEpoch()||message?.type!=='library.snapshot'||this.requestBusy())return false;
+  if(this.closed||this.settingsLease()||this.mode()!=='library'||shownEpoch!==this.libraryEpoch()||message?.type!=='library.snapshot'||this.requestBusy())return false;
   const command=matchLibraryIntent(message.snapshot,intent);if(!command||command.kind==='review_field')return false;
   this.library.send(intent);return true;
  }
- openSealedResults():void{if(this.mode()==='library'&&this.caps()?.sealedResearchResultList&&!this.requestBusy())this.library.openSealedResults();}
- openAllLiterature():void{if(this.mode()==='library'&&!this.requestBusy())this.library.openAll();}
+ openSealedResults():void{if(this.mode()==='library'&&!this.settingsLease()&&this.caps()?.sealedResearchResultList&&!this.requestBusy())this.library.openSealedResults();}
+ openAllLiterature():void{if(this.mode()==='library'&&!this.settingsLease()&&!this.requestBusy())this.library.openAll();}
 
  private nativeProjectPager():NativeProjectPager|undefined{
   const caps=this.caps() as NativeProjectRead|null;
@@ -517,6 +518,28 @@ export class BrowserWorkbenchStore {
  loadMoreHistory():Promise<void>{
   const h=this.chatHistory();if(this.mode()!=='research'||!h?.next)return Promise.resolve();
   return this.work(async(signal,c)=>{const page=await this.backend.independentHistory(h.summary,h.next,signal);if(this.current(c)&&this.chatHistory()===h)this.chatRecord.set(appendStandaloneHistory(h,page));});
+ }
+ /** Private settings modal occupies the same actual native read lane. */
+ beginSettingsRead():boolean{
+  if(this.closed||this.busy()||this.boardPoll||this.backend.hostMode!=='native-read'||!this.backend.canReadAgentSettings())return false;
+  this.stopBoardPoll();this.settingsLease.set({mode:this.mode(),libraryEpoch:this.libraryEpoch(),researchEpoch:this.researchEpoch(),libraryProjection:this.libraryProjection(),actor:JSON.stringify(this.selectedNative())});
+  return true;
+ }
+ finishSettingsRead(restore:boolean):void{
+  const held=this.settingsLease() as {mode:BrowserMode;libraryEpoch:number;researchEpoch:number;libraryProjection:LibraryHostMessage|null;actor:string|undefined}|null;
+  if(!held)return;
+  this.settingsLease.set(null);
+  if(!restore||this.closed||held.mode!==this.mode()||held.libraryEpoch!==this.libraryEpoch()||held.researchEpoch!==this.researchEpoch()||held.libraryProjection!==this.libraryProjection()||held.actor!==JSON.stringify(this.selectedNative()))return;
+  if(held.mode==='library')void this.library.reselectCurrent();
+  else if(this.selectedNative())void this.refresh();
+  else if(this.researchView()==='board')void this.pollBoard();
+  this.scheduleNativeRefresh();
+ }
+ canReadSettings():boolean{return !this.closed&&!this.busy()&&!this.boardPoll&&this.backend.hostMode==='native-read'&&this.backend.canReadAgentSettings();}
+ async refreshSettingsCapability():Promise<boolean>{
+  if(this.closed||this.busy()||this.boardPoll||this.backend.hostMode!=='native-read')return false;
+  const mode=this.mode(),lib=this.libraryEpoch(),research=this.researchEpoch();
+  try{const caps=await this.backend.capabilities();if(this.closed||this.busy()||this.mode()!==mode||this.libraryEpoch()!==lib||this.researchEpoch()!==research){this.backend.retireAgentSettingsRead();return false;}this.capabilities.set(caps);return this.backend.canReadAgentSettings();}catch{return false;}
  }
  async refresh():Promise<void>{
   const actor=this.selectedNative();if(actor){

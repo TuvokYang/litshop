@@ -469,11 +469,8 @@ test('browser DOI wrapper adapter agrees with the existing actual Rust identifie
  }finally{await rm(fixture,{recursive:true,force:true})}
 });
 
-test('Angular library migration assets are explicitly opted in and do not widen preview authority', {skip:!(daemon&&ordinaryPagedRoot&&process.env.LITSHOP_ANGULAR_ASSETS)}, async()=>{
+test('Angular library default assets do not require a legacy renderer or widen preview authority', {skip:!(daemon&&ordinaryPagedRoot&&process.env.LITSHOP_ANGULAR_ASSETS)}, async()=>{
  const angular=process.env.LITSHOP_ANGULAR_ASSETS!;
- const denied=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0});
- try { assert.equal((await request(denied.port,'/angular/')).status,404); }
- finally { await denied.close(); }
  const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,angularAssets:angular});
  try {
   const home=await request(server.port,'/');assert.equal(home.status,302);assert.equal(home.headers.location,'/angular/');

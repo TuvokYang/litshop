@@ -2,7 +2,7 @@
  <div class="dropdown">
   <button type="button" class="ghost menu-trigger" role="menuitem" aria-haspopup="menu"
           [attr.data-menu]="menu.index" [attr.aria-expanded]="store.open()===menu.index"
-          (click)="toggle(menu.index)" (keydown)="triggerKey($event,menu.index)">{{menu.title}}</button>
+          (click)="toggle(menu.index,$event)" (keydown)="triggerKey($event,menu.index)">{{menu.title}}</button>
   @if(store.open()===menu.index){
    <div class="popup" role="menu">
     @for(entry of menu.entries;track entry.index){

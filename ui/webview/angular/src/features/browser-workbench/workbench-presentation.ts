@@ -1,10 +1,13 @@
-import { computed, Injectable, inject, signal, effect, untracked } from '@angular/core';
+import { computed, Injectable, inject, signal, effect, untracked, DestroyRef } from '@angular/core';
 import type { CommandEnvelope, ResearchSnapshot } from '../../../../src/contracts.js';
 import { projectBoardProjection } from '../../../../src/board-projection.js';
 import type { BoardSelection } from '../research-board/research-graph-store';
 import type { MenuAction, MenuAvailability } from '../../shared/workbench-chrome/menubar-store';
 import {NATIVE_CHROME_OWNER} from '../native-workbench/native-chrome-owner';
 import { BrowserWorkbenchStore } from './browser-workbench-store';
+import {DOCUMENT} from '@angular/common';
+import {BROWSER_READ_HOST} from '../../core/read-only-library-port';
+import {prepareNativeSettingsOwner} from '../native-settings';
 
 /** UI projection and exact event routing for one read-only workbench scope.
  * No calculation or authorization is performed by its Angular templates. */
@@ -13,8 +16,14 @@ export class WorkbenchPresentation {
   private readonly workbench = inject(BrowserWorkbenchStore);
   private readonly inspector = signal(true);
   private readonly nativeChrome=inject(NATIVE_CHROME_OWNER,{optional:true});
+  readonly settingsOwner=(()=>{
+    const doc=inject(DOCUMENT),host=inject(BROWSER_READ_HOST),win=doc.defaultView;
+    if(!this.nativeChrome||!win||host.hostMode!=='native-read')return;
+    const owner=prepareNativeSettingsOwner(win,doc,host,{onRetired:()=>{this.nativeChrome?.invalidateSettingsRead();this.workbench.finishSettingsRead(false);},onClosed:()=>this.workbench.finishSettingsRead(true)});
+    inject(DestroyRef).onDestroy(()=>owner?.dispose());return owner;
+  })();
   constructor(){
-    this.nativeChrome?.start({local:{'show-library':()=>void this.workbench.switchMode('library'),'show-research':()=>void this.workbench.switchMode('research'),'toggle-inspector':()=>this.inspector.update(v=>!v),'agent-settings':()=>{}},settingsReadable:()=>false,independentCreated:()=>void this.workbench.refresh()});
+    this.nativeChrome?.start({local:{'show-library':()=>void this.workbench.switchMode('library'),'show-research':()=>void this.workbench.switchMode('research'),'toggle-inspector':()=>this.inspector.update(v=>!v),'agent-settings':()=>{}},settingsReadable:()=>!!this.settingsOwner?.canRead()&&this.workbench.canReadSettings(),openSettings:event=>{if(!this.settingsOwner?.canRead()||!this.workbench.beginSettingsRead())return false;const accepted=this.settingsOwner.show(event);if(!accepted)this.workbench.finishSettingsRead(false);return accepted;},refreshSettingsCapability:()=>this.workbench.refreshSettingsCapability(),independentCreated:()=>void this.workbench.refresh()});
     effect(()=>{const locale=this.workbench.locale();untracked(()=>this.nativeChrome?.setLocale(locale));});
   }
   readonly nativeMenu=computed(()=>{const native=this.nativeChrome;if(!native)return undefined;native.changed();return native.present(this.workbench.mode(),this.workbench.locale());});

@@ -25,6 +25,8 @@ export interface NativeChromeHandlers{
   * Callback must NEVER infer it from menu receipt or the file's existence. */
  readonly settingsReadable:()=>boolean;
  readonly independentCreated:()=>void;
+ readonly openSettings?:(event:Event)=>boolean;
+ readonly refreshSettingsCapability?:()=>Promise<boolean>;
 }
 export const NATIVE_CHROME_OWNER=new InjectionToken<NativeChromeOwner|null>('Exact private native chrome owner');
 const trusted=(event:Event|undefined):boolean=>event instanceof Event&&event.isTrusted===true;
@@ -87,9 +89,10 @@ export class NativeChromeOwner{
  setLocale(locale:WorkbenchLocale):void{if(this.locale()!==locale){this.locale.set(locale);this.menuChanged();}}
  /** Explicit top-menu open only. Read request is capability discovery for
   * this exact native owner; it cannot dispatch a menu operation. */
- requestMenu():boolean{
+ requestMenu(event?:Event):boolean{
   if(!this.started||this.destroyed||!this.menu)return false;
-  this.menuChanged();this.menu.request();return true;
+  this.menuChanged();this.menu.request();
+  if(trusted(event)&&this.handlers?.refreshSettingsCapability&&!this.handlers.settingsReadable()){void this.handlers.refreshSettingsCapability().then(allowed=>{if(allowed&&!this.destroyed)this.restoreSettingsRead();});}return true;
  }
  /** Prepare the current actual desktop projection. Root may call this on
   * its reactive mode/locale/changed signal. No unknown commands are added. */
@@ -111,7 +114,7 @@ export class NativeChromeOwner{
   if(!local&&!trusted(event))return false;
   this.latestMenu=undefined;this.independent=undefined;
   if(action==='agent-settings'&&dispatcher.consumeNativeSettingsRead(held.presentation)){
-   this.handlers?.local['agent-settings']();this.menuChanged();return true;
+   const result=event&&this.handlers?.openSettings?this.handlers.openSettings(event):false;this.menuChanged();return result;
   }
   try{return dispatcher.dispatch(held.presentation,action);}finally{this.menuChanged();}
  }
