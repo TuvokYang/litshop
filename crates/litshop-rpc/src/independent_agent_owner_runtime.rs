@@ -381,14 +381,18 @@ impl IndependentAgentOwnerRuntime {
             if let Some(a)=actor {
                 let s=self.sessions.status(chat).context("ACP actor unavailable")?;
                 ensure!(s.session_epoch==a.epoch && header==a.header, "Ordinary view changed");
-                let phase=Self::phase(s.phase);
-                let pending=a.pending.filter(|t| s.active_turn==Some(*t));
-                let can_close=!matches!(phase,OwnerAgentPhase::Closed|OwnerAgentPhase::Failed|OwnerAgentPhase::Closing);
+                let worker_phase=Self::phase(s.phase);
+                // A provider may settle just after observe() and before this
+                // status read. The owner turn remains running until its exact
+                // durable result is reduced; it cannot authorize another send.
+                let phase=if worker_phase==OwnerAgentPhase::Ready&&a.pending.is_some(){OwnerAgentPhase::Running}else{worker_phase};
+                let can_close=!matches!(worker_phase,OwnerAgentPhase::Closed|OwnerAgentPhase::Failed|OwnerAgentPhase::Closing);
                 let safe_preview=self.sessions.result_guard().check_bytes(a.preview.as_bytes()).is_ok();
-                (Some(a.epoch.clone()),phase,pending,if safe_preview {a.preview.clone()}else{String::new()},a.preview_truncated||!safe_preview,
+                let turn=crate::independent_turn_projection::project_turn(a.pending,s.active_turn,&a.preview,a.preview_truncated,safe_preview);
+                (Some(a.epoch.clone()),phase,turn.turn,turn.preview.to_owned(),turn.preview_truncated,
                     a.outcome,a.archive_failed,
-                    ready&&phase==OwnerAgentPhase::Ready&&a.pending.is_none()&&!a.archive_failed&&header.message_count+2<=MAX_CHAT_RECORD_MESSAGES,
-                    phase==OwnerAgentPhase::Running&&pending.is_some()&&!a.cancelling,can_close,false)
+                    ready&&worker_phase==OwnerAgentPhase::Ready&&a.pending.is_none()&&!a.archive_failed&&header.message_count+2<=MAX_CHAT_RECORD_MESSAGES,
+                    worker_phase==OwnerAgentPhase::Running&&turn.turn.is_some()&&!a.cancelling,can_close,false)
             } else if let Some(f)=finished {(Some(f.epoch.clone()),f.phase,None,String::new(),false,f.outcome,f.archive_failed,false,false,false,true)}
             else {(None,OwnerAgentPhase::Disconnected,None,String::new(),false,OwnerAgentOutcome::None,false,false,false,false,true)};
         let fence=Fence {chat:chat.into(),revision:header.revision,epoch:epoch.clone(),phase,pending,
