@@ -66,6 +66,35 @@ try:
             page.get_by_role("button", name="发送").click()
             assert page.evaluate("outgoing.map(i=>[i.operation,i.text,i.revision])") == [["send", "A usable draft", 2]]
             print("Playwright: input, focus, narrow 3 widths, send passed")
+
+            # Actual shared LibraryView DOM, with its explicitly labelled
+            # fixture host. This checks click/layout, not native PDF display.
+            page.set_viewport_size({"width": 900, "height": 600})
+            page.goto(base + "/library-preview.html")
+            rows = page.get_by_role("option")
+            rows.first.wait_for()
+            assert rows.count() == 3
+            b = rows.nth(1)
+            b.click()
+            assert b.get_attribute("aria-selected") == "true"
+            selected = page.locator(".shared-library-inspector").inner_text()
+            for _ in range(3):
+                b.click()
+                assert b.get_attribute("aria-selected") == "true"
+                assert page.locator(".shared-library-inspector").inner_text() == selected
+                assert rows.count() == 3
+            for i in (2, 0, 1, 0):
+                rows.nth(i).click()
+                assert rows.nth(i).get_attribute("aria-selected") == "true"
+                assert page.locator(".shared-library-rows").is_visible()
+            for width in (480, 320, 240):
+                page.set_viewport_size({"width": width, "height": 600})
+                assert page.locator(".shared-library-inspector dl").evaluate("""(dl)=>{
+                  const cells=[...dl.querySelectorAll('dd')].map(x=>x.getBoundingClientRect());
+                  return cells.every((r,i)=>i===0||r.top>=cells[i-1].bottom-1)
+                    &&dl.scrollWidth<=dl.clientWidth+1;
+                }""")
+            print("Playwright: repeated literature item selection and narrow metadata rows passed")
         finally:
             browser.close()
 finally:
