@@ -95,7 +95,7 @@ impl Recipe {
     }
 }
 #[derive(Clone)]
-struct Entry { recipe:Recipe, digest:String, definition:Value }
+struct Entry { recipe:Recipe, digest:String, definition:Value, source:Vec<u8> }
 /// Actual project & library witnesses and generation reviewed (never supplied by model).
 pub struct PtcReview { project:StudyProject,generation:u64,entries:BTreeMap<String,Entry> }
 impl PtcReview {
@@ -121,7 +121,7 @@ impl PtcReview {
                 ensure!(read.bytes.len() as u64==read.total_bytes,"truncated PTC manifest");
                 let recipe=Recipe::parse(&read.bytes,stem)?;
                 let definition=recipe.definition();
-                ensure!(result.entries.insert(stem.into(),Entry{recipe,definition,digest:read.sha256}).is_none(),"duplicate PTC name");
+                ensure!(result.entries.insert(stem.into(),Entry{recipe,definition,digest:read.sha256,source:read.bytes}).is_none(),"duplicate PTC name");
             }
         }
         project.revalidate()?;ensure!(project.snapshot()?.generation==generation,"project changed during discovery");Ok(result)
@@ -144,6 +144,12 @@ impl PtcReview {
 /// Pinned bytes. A later scan creates a distinct snapshot; it cannot mutate a live session.
 pub struct PtcSnapshot { entries:Vec<Entry>,pub(crate) project:StudyProject,pub(crate) generation:u64 }
 impl PtcSnapshot {
+    // The original owner-reviewed bytes, not reserialized JSON or a new
+    // file read. The caller must recheck the live held source before use.
+    pub(crate) fn registration_source(&self,name:&str)->Result<(&str,&[u8])>{
+        let entry=self.entries.iter().find(|e|e.recipe.name==name).context("Reviewed PTC recipe unavailable")?;
+        Ok((&entry.digest,&entry.source))
+    }
     pub fn definitions(&self)->impl Iterator<Item=&Value>{self.entries.iter().map(|e|&e.definition)}
     /// Host-only exact immutable recipe disclosure. Never add this manifest
     /// to the model's capability directory or accept it as a grant by itself.
@@ -174,6 +180,40 @@ impl PtcSnapshot {
     pub(crate) fn run(&self,name:&str,input:&Value,dispatch:impl FnMut(&str,&Value)->Result<Value>)->Result<Value>{
         self.entries.iter().find(|e|e.recipe.name==name).context("PTC tool not registered")?.recipe.run(input,dispatch)
     }
+}
+
+/// Saving an inert declarative recipe uses exactly the existing parser;
+/// this is not code compilation, execution, tool activation or permission.
+/// Check individual fields before serialization, not only quoted JSON.
+pub(crate) fn check_registry_source(name:&str,source:&[u8],guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<()>{
+    use crate::prompt_framework::portable_text_has_local_path;
+    fn portable(text:&str,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<()>{
+        ensure!(!portable_text_has_local_path(text),"PTC registration contains a local path");
+        guard.check_bytes(text.as_bytes())?;Ok(())
+    }
+    fn value(v:&Value,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<()>{
+        match v{
+            Value::String(s)=>portable(s,guard)?,
+            Value::Array(a)=>for item in a{value(item,guard)?;},
+            Value::Object(o)=>for(k,v)in o{portable(k,guard)?;value(v,guard)?;},
+            _=>{},
+        }Ok(())
+    }
+    fn expr(e:&Expr,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<()>{
+        match e{Expr::Literal{literal}=>value(literal,guard)?,
+            // JSON-pointer syntax is not a filesystem path; still run the
+            // real result guard on its complete text.
+            Expr::Reference{source,pointer}=>{guard.check_bytes(source.as_bytes())?;guard.check_bytes(pointer.as_bytes())?;}}
+        Ok(())
+    }
+    guard.check_bytes(source)?;
+    let recipe=Recipe::parse(source,name)?;
+    portable(&recipe.description,guard)?;
+    for step in &recipe.steps{
+        for e in step.args.values(){expr(e,guard)?;}
+        if let Some(e)=&step.when{expr(e,guard)?;}
+    }
+    expr(&recipe.result,guard)
 }
 
 #[cfg(all(test, any(target_os="linux",windows)))]

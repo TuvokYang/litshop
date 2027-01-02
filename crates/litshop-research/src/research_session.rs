@@ -317,6 +317,24 @@ impl ResearchSessionLease {
     pub fn tool_definitions(&self) -> &[Value] {
         &self.definitions
     }
+    /// Actual pinned declarative registration material from this same live
+    /// owner-selected lease. No tool is registered/activated by this read.
+    pub(crate) fn ptc_registration_material(&self,name:&str)->Result<crate::study_ptc_registry::RegistrationMaterial>{
+        use crate::study_ptc_registry::{RegistrationMaterial,RegistrationOrigin};
+        let project=self.project.as_ref().context("Reviewed project unavailable")?;
+        let lifecycle=self.lifecycle.as_ref().context("Reviewed actor unavailable")?;
+        ensure!(self.authorized()&&!lifecycle.is_terminal(),"PTC registration actor unavailable");
+        let binding=lifecycle.current_binding()?;
+        ensure!(binding.project.as_deref()==Some(project.project_id()),"PTC registration actor scope changed");
+        let pins=self.ptc.as_ref().context("Reviewed PTC recipe unavailable")?;
+        let (digest,source)=pins.registration_source(name)?;
+        ensure!(self.pinned_recipe_preload_current(name,digest),"PTC registration source no longer current");
+        let origin=RegistrationOrigin::capture(&pins.project,project.generation(),binding.clone())?;
+        ensure!(lifecycle.current_binding()?==binding&&!lifecycle.is_terminal()&&self.authorized()
+            &&self.pinned_recipe_preload_current(name,digest),"PTC registration source changed");
+        let roots=[pins.project.root().to_path_buf(),pins.project.bound_library().to_path_buf(),pins.project.workspace().to_path_buf()];
+        Ok(RegistrationMaterial{origin,name:name.into(),digest:digest.into(),source:source.to_vec(),roots})
+    }
     pub(crate) fn pinned_recipe_revisions(&self)->BTreeMap<String,String>{
         self.ptc.as_ref().map(|pins|pins.preload_revisions()).unwrap_or_default()
     }
