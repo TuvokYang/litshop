@@ -40,7 +40,21 @@ import path from 'node:path';
 test('actual packaged shared production component is loaded; fixture and separate visual are absent',async()=>{
   const root=path.join(__dirname,'webview');
   const assets=await readdir(root);
-  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','chat-history-assembly.js','composer-popup.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','evidence-client.js','gallery.css','handoff-card.js','handoff-client.js','handoff-presentation.js','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','native-research-contract.js','native-research-index.js','native-research.css','projected-conveyor.js','projected-scrollbar.js','quick-assistant-history-contract.js','quick-assistant-history-index.js','quick-assistant-history.css','research-board-events.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js','two-phase-conveyor.js']);
+  const migrationOwners=process.env.LITSHOP_TEST_ANGULAR_OWNERS==='1'?['library','research','settings','independent','native-research','quick-history']:[];
+  const legacyAssets=['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','api-statistics.css','api-statistics.js','artifact-document.js','artifact-tab-panel.js','browser-host.js','browser.css','chat-history-assembly.js','composer-popup.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','evidence-client.js','gallery.css','handoff-card.js','handoff-client.js','handoff-presentation.js','icons','independent-chat-view.js','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','native-independent-contract.js','native-independent-index.js','native-independent.css','native-research-contract.js','native-research-index.js','native-research.css','projected-conveyor.js','projected-scrollbar.js','quick-assistant-history-contract.js','quick-assistant-history-index.js','quick-assistant-history.css','research-board-events.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js','two-phase-conveyor.js'];
+  assert.deepEqual(assets.sort(),[...legacyAssets,...migrationOwners.map(name=>'angular-'+name)].sort());
+  if(migrationOwners.length){
+   const {collectAngularOwnerAssets}=await import('../../../ui/webview/angular/owner-assets.mjs');
+   const source=path.resolve(__dirname,'../../../ui/webview/angular');
+   for(const owner of migrationOwners){
+    const folder=path.join(root,'angular-'+owner);
+    assert.equal(await readFile(path.join(folder,'owner.json'),'utf8'),JSON.stringify({version:1,owner}));
+    const expected=collectAngularOwnerAssets(path.join(source,owner==='library'?'dist/browser':'dist-owners/'+owner+'-owner/browser'));
+    for(const [name,bytes] of expected)assert((await readFile(path.join(folder,name))).equals(bytes),owner+' '+name);
+    const names=await readdir(folder);
+    assert.deepEqual(names.sort(),[...new Set([...expected.keys()].map(name=>name.split('/')[0])),'owner.json'].sort());
+   }
+  }
   // Every shipped native entry (not merely its first script) must resolve
   // its transitive local ESM imports inside the explicit package allowlist.
   const seen=new Set<string>(),pending=['index.js','library-index.js','native-independent-index.js','native-research-index.js','agent-settings-index.js','quick-assistant-history-index.js'];
@@ -408,4 +422,17 @@ test('Angular owner document adds no network or execution permission and carries
  assert(!html.includes('unsafe-eval'));
  assert.equal((html.match(/<script /g)||[]).length,1);
  assert.throws(()=>angularLibraryWebviewHtml({cspSource:"https://host; connect-src *",scriptUri:'x',styleUri:'y',locale:'zh-CN',nonce:'abcdefghijklmnop'}));
+});
+
+test('each Angular owner uses its exact entry and a closed host CSP',async()=>{
+ const {angularOwnerWebviewHtml}=await import('../src/webview_security');
+ for(const owner of ['research','settings','independent','native-research','quick-history'] as const){
+  const root='https://host/angular-'+owner;
+  const html=angularOwnerWebviewHtml({owner,cspSource:'https://host',scriptUri:root+'/main.js',styleUri:root+'/styles.css',locale:'zh-CN',nonce:'abcdefghijklmnop'});
+  assert(html.includes('<main id="workspace"></main>'));
+  assert(html.includes('src="'+root+'/main.js"'));
+  assert(html.includes('href="'+root+'/styles.css"'));
+  for(const directive of ['connect-src','frame-src','worker-src','form-action','base-uri','object-src'])assert(html.includes(directive+' &#39;none&#39;'));
+  assert(!html.includes('read-only-library-preview'));assert(!html.includes('unsafe-eval'));assert.equal((html.match(/<script /g)||[]).length,1);
+ }
 });

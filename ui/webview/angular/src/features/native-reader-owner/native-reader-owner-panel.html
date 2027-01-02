@@ -1,0 +1,31 @@
+@let nav=store.navigation();
+@let status=store.status();
+<section class="native-reader-owner" [attr.aria-busy]="status.busy">
+ @if(nav.resultsAvailable){
+  <nav class="lib-tools native-reader-owner-nav" [attr.aria-label]="nav.locale==='en-US'?'Literature':'文献'">
+   <button type="button" class="ghost" [attr.aria-current]="nav.root==='library'?'page':null" [disabled]="nav.busy" (click)="store.openRoot('library')">{{nav.locale==='en-US'?'Literature':'文献'}}</button>
+   <button type="button" class="ghost" [attr.aria-current]="nav.root==='results'?'page':null" [disabled]="nav.busy" (click)="store.openRoot('results')">{{nav.locale==='en-US'?'Research results':'研究成果'}}</button>
+  </nav>
+ }
+ @if(!status.loaded&&status.busy){<div role="status" class="muted native-reader-owner-status">{{status.locale==='en-US'?'Loading literature…':'正在加载文献…'}}</div>}
+ @if(status.error&&!status.busy){<div role="status" class="muted native-reader-owner-status">{{status.locale==='en-US'?'Literature unavailable':'文献暂不可用'}} <button type="button" class="ghost" (click)="store.retry()">{{status.locale==='en-US'?'Retry':'重新加载'}}</button></div>}
+ <div class="native-reader-owner-content">
+  @for(scope of store.scopes();track scope.epoch){
+   <lit-library-panel [message]="scope.message" (intent)="store.dispatch($event,scope.epoch)">
+    <div library-inspector-extra>
+     @if(store.attachments();as attachments){
+      <div class="library-reader-documents" role="group" [attr.aria-label]="attachments.label">
+       @for(choice of attachments.choices;track choice.handle){
+        <button type="button" class="ghost library-reader-document" [attr.aria-label]="choice.label" [title]="choice.title"
+         [disabled]="status.busy" (click)="store.openAttachment(attachments.serial,choice.handle,$event)">
+         <img litIcon class="library-glyph" [src]="choice.icon"><span class="library-value">{{choice.title}}</span><small class="muted">{{choice.typeLabel}}</small>
+        </button>
+       }
+       @if(attachments.truncated){<span class="library-reader-truncated">{{attachments.moreLabel}}</span>}
+      </div>
+     }
+    </div>
+   </lit-library-panel>
+  }
+ </div>
+</section>

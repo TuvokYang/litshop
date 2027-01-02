@@ -1,0 +1,14 @@
+<div class="dropdown" data-composer-disclosure>
+ <button litIconButton data-capability-trigger iconSrc="icons/grid.svg" [label]="en()?'Capabilities':'能力'" [attr.aria-expanded]="store.open()" [attr.aria-controls]="id+'-panel'" (click)="store.toggle()"></button>
+ @if(store.open()){
+ <div class="popup composer-capability-card" role="group" [attr.aria-label]="en()?'Capabilities':'能力'">
+  <div role="tablist" class="composer-capability-tabs" [attr.aria-label]="en()?'Capability categories':'能力分类'">
+   @for(tab of tabs;track tab[0];let i=$index){<button type="button" role="tab" [id]="id+'-tab-'+i" [attr.data-capability-index]="i" [attr.aria-controls]="id+'-panel'" [attr.aria-selected]="store.selected()===i" [tabIndex]="store.selected()===i?0:-1" (mouseenter)="store.select(i)" (focus)="store.select(i)" (click)="store.select(i)" (keydown)="tabKey($event,i)">{{tab[1]}}</button>}
+  </div>
+  <div class="composer-capability-body" role="tabpanel" [id]="id+'-panel'" [attr.aria-labelledby]="id+'-tab-'+store.selected()" [style.height.px]="store.height()">
+   @if(!store.available()){<p class="composer-capability-unavailable">{{en()?'Capability list unavailable for this session.':'当前会话能力列表暂不可用'}}</p>}
+   @else if(!store.entries().length){<p class="composer-capability-unavailable">{{en()?'No enabled entries':'暂无已启用项'}}</p>}
+   @else{@for(row of store.entries();track $index){<section class="cap-row"><div class="cap-title"><span [title]="row.title">{{row.title}}</span><small>{{row.loaded?(en()?'Loaded':'已加载'):(en()?'Enabled':'已启用')}}</small></div><div class="cap-desc" [title]="row.description">{{row.description}}</div></section>}}
+  </div>
+ </div>}
+</div>

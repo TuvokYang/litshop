@@ -122,7 +122,7 @@ Build this preview server, set `LITSHOP_PREVIEW_ANGULAR=1` in the same existing
 development preview command, and open `/angular/`. The server publishes the
 bounded `dist-preview/browser` entry and its exactly reachable generated lazy
 chunks, along with the existing SVG registry. The page receives an exact
-read-only-owner marker. The old preview and local origin / fixture restrictions
-remain in place. The Angular route assembles real scoped library and research
+read-only-owner marker. In the Angular opt-in mode, the root redirects to /angular/; old renderer
+resources are not served. Existing local origin / fixture restrictions remain in place. The Angular route assembles real scoped library and research
 board/history views; it does not admit native PDF/HTML file-reader, arbitrary
 files, or live model sessions.

@@ -5,6 +5,7 @@
        [attr.aria-expanded]="vm.header.expanded" (click)="store.toggleSummary(vm.scope)"></button>
      @if(vm.header.canCopy){<button litIconButton iconSrc="icons/copy.svg" label="复制任务引用" (click)="store.copy(vm.scope)"></button>}
      @if(vm.header.feedback){<small role="status">{{vm.header.feedback}}</small>}
+     <ng-content select="[conversation-header-extra]"/>
      <span class="spacer"></span>
      <button type="button" class="statistics" [attr.aria-label]="vm.en?'API statistics':'API 统计'" aria-haspopup="dialog" (click)="store.openStatistics(vm.scope)">
        <img litIcon src="icons/chart.svg"><span>{{vm.header.usage.compact || '—'}}</span>
@@ -62,6 +63,7 @@
           }
         </article>
       }
+      <ng-content select="[conversation-message-extra]"/>
       @if(vm.hasMoreHistory){<div class="notice">{{vm.en?'Only loaded history is displayed':'仅展示已加载的历史记录'}}</div>}
       @for(artifact of vm.artifacts;track artifact.id){
         @if(artifact.action){<button type="button" class="artifact-link" (click)="store.openArtifact(vm.scope,artifact)">{{artifact.title}}</button>}@else{<span class="artifact-text">{{artifact.title}}</span>}

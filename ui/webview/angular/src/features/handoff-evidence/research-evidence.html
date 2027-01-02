@@ -1,0 +1,30 @@
+@if(store.view();as vm){
+ @if(vm.evidence.visible){
+  <button type="button" class="evidence-trigger" [disabled]="!vm.evidence.canOpen" (click)="store.openEvidence(vm.scope)">{{vm.evidence.title}}</button>
+ }
+ <lit-modal [open]="vm.evidence.open" (openChange)="store.closeEvidence()" [title]="vm.evidence.title" [closeLabel]="vm.evidence.close" [centerX]="centerX()" size="wide" [showApply]="false" [showCancel]="false" [showFooter]="false">
+  <div class="evidence-tabs" role="tablist">
+    <button type="button" role="tab" [attr.aria-selected]="vm.evidence.selection==='references'" [disabled]="!vm.evidence.canSelect" (click)="store.selectEvidence(vm.scope,'references')">{{vm.evidence.references}}</button>
+    <button type="button" role="tab" [attr.aria-selected]="vm.evidence.selection==='claims'" [disabled]="!vm.evidence.canSelect" (click)="store.selectEvidence(vm.scope,'claims')">{{vm.evidence.claims}}</button>
+  </div>
+  <div class="evidence-records" role="region">
+   @if(vm.evidence.busy){<small class="evidence-meta" role="status">{{vm.evidence.loading}}</small>}
+   @if(vm.evidence.error){<small class="evidence-meta" role="status">{{vm.evidence.error}}</small>}
+   @if(vm.evidence.empty){<small class="evidence-meta">{{vm.evidence.emptyLabel}}</small>}
+   @for(row of vm.evidence.records;track row.key){
+    <article class="evidence-record"><div class="evidence-title">{{row.title}}</div><div class="evidence-meta">{{row.meta}}</div>
+     @if(row.source){<div class="evidence-meta">{{row.source}}</div>}
+     <div class="evidence-check">{{row.check}}</div>
+     @if(row.reason){<div class="evidence-reason">{{row.reason}}</div>}
+     @if(row.count){<div class="evidence-meta">{{row.count}}</div>}
+    </article>
+   }
+  </div>
+  @if(vm.evidence.pageLabel){
+   <div class="evidence-pager">
+    <button type="button" [disabled]="!vm.evidence.canPrevious" (click)="store.pageEvidence(vm.scope,'previous')">{{vm.evidence.previous}}</button>
+    <span class="evidence-meta">{{vm.evidence.pageLabel}}</span><button type="button" [disabled]="!vm.evidence.canNext" (click)="store.pageEvidence(vm.scope,'next')">{{vm.evidence.next}}</button>
+   </div>
+  }
+ </lit-modal>
+}

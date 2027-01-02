@@ -2,6 +2,7 @@ import { DestroyRef, Injectable, inject, signal } from '@angular/core';
 import { projectBoardEvents, type BoardEventBatch, type BoardStreamRecord } from '../../../../src/research-board-events.js';
 import { projectBoardProjection, type BoardGraphProjection } from '../../../../src/research-board-shell.js';
 import type { ActualSource, StreamRect } from '../../../../src/two-phase-conveyor.js';
+import type {TaskCardDetailLoader} from '../../../../src/task-card-hover.js';
 import { BrowserWorkbenchStore } from './browser-workbench-store';
 
 const rect = (value: DOMRect): StreamRect => ({left:value.left,top:value.top,width:value.width,height:value.height});
@@ -15,6 +16,7 @@ export class BoardPanelService {
   private readonly lifetime=inject(DestroyRef);
   private readonly measure=signal(0);
   readonly availableHeight=this.measure.asReadonly();
+  readonly detailLoader:TaskCardDetailLoader=(query,signal)=>this.owner.taskCardDetails(query,signal);
   private closed=false;
   private timer?:ReturnType<typeof setTimeout>;
   private cursor='0';

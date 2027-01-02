@@ -453,12 +453,16 @@ test('Angular library migration assets are explicitly opted in and do not widen 
  finally { await denied.close(); }
  const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,angularAssets:angular});
  try {
+  const home=await request(server.port,'/');assert.equal(home.status,302);assert.equal(home.headers.location,'/angular/');
+  assert.equal((await request(server.port,'/browser.js')).status,404);
   const entry=await request(server.port,'/angular/');
   assert.equal(entry.status,200);assert(entry.body.includes('content="read-only-library-preview"'));
   assert(entry.headers['content-security-policy']?.includes("frame-ancestors 'none'"));
   const chunks=(await readdir(angular)).filter(name=>/^chunk-[A-Z0-9]{6,32}\.js$/.test(name));
   assert(chunks.length>0,'Actual Angular workbench lazily loads feature components');
-  for(const name of ['main.js','styles.css','icons/lit-unit.svg',...chunks]){
+  const cssMedia=(await readdir(path.join(angular,'media'))).map(name=>'media/'+name);
+  assert.equal(cssMedia.length,6);
+  for(const name of ['main.js','styles.css','icons/lit-unit.svg',...chunks,...cssMedia]){
    const response=await request(server.port,'/angular/'+name);
    assert.equal(response.status,200);
    assert.equal(response.body,(await readFile(path.join(angular,name))).toString('utf8'));

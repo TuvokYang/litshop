@@ -2,11 +2,13 @@ import {afterNextRender, ChangeDetectionStrategy, Component, DestroyRef, effect,
 import type {BoardGraphProjection} from '../../../../src/research-board-shell.js';
 import type {BoardStreamRecord} from '../../../../src/research-board-events.js';
 import {BoardSignalOverlayComponent} from './signal-overlay';
+import {BoardHoverDetailComponent,BoardHoverAnchorDirective} from './hover-detail';
+import type {TaskCardDetailLoader} from '../../../../src/task-card-hover.js';
 import {ResearchBoardCard} from './research-board-card.js';
 import {ResearchGraphStore,type BoardCardView,type BoardSelection,type BoardLocale} from './research-graph-store.js';
 
 @Component({
-  selector:'lit-research-graph', standalone:true, imports:[ResearchBoardCard,BoardSignalOverlayComponent], providers:[ResearchGraphStore],
+  selector:'lit-research-graph', standalone:true, imports:[ResearchBoardCard,BoardSignalOverlayComponent,BoardHoverDetailComponent,BoardHoverAnchorDirective], providers:[ResearchGraphStore],
   changeDetection:ChangeDetectionStrategy.OnPush,templateUrl:'./research-graph.html',
   host:{'class':'research-board-scroll','tabindex':'0','[attr.aria-label]':'store.aria()',
     '[class.board-panning]':'store.panning()','[attr.data-partial]':'store.partial()',
@@ -17,6 +19,8 @@ import {ResearchGraphStore,type BoardCardView,type BoardSelection,type BoardLoca
 export class ResearchGraph{
   readonly projection=input.required<BoardGraphProjection>();
   readonly locale=input<BoardLocale>('zh-CN');
+  readonly detailLoader=input<TaskCardDetailLoader>();
+  private readonly hover=viewChild(BoardHoverDetailComponent);
   readonly selectedTask=output<BoardSelection>();
   protected readonly store=inject(ResearchGraphStore);
   private readonly signalOverlay=viewChild<BoardSignalOverlayComponent>('signals');
@@ -35,11 +39,11 @@ export class ResearchGraph{
     });
   }
   protected select(card:BoardCardView):void{
-    const target=this.store.select(card,this.projection(),performance.now());if(target)this.selectedTask.emit(target);
+    this.hover()?.close();const target=this.store.select(card,this.projection(),performance.now());if(target)this.selectedTask.emit(target);
   }
   protected startPan(e:PointerEvent):void{
     if(e.button!==0||!(e.target instanceof Element)||e.target.closest('button,[data-no-pan]'))return;
-    this.store.startPan(e.pointerId,e.clientX,e.clientY);
+    this.hover()?.close();this.store.startPan(e.pointerId,e.clientX,e.clientY);
     this.el.setPointerCapture(e.pointerId);
   }
   protected movePan(e:PointerEvent):void{if(this.store.movePan(e.pointerId,e.clientX,e.clientY))e.preventDefault();}
@@ -47,8 +51,8 @@ export class ResearchGraph{
     if(this.store.releasePan(e.pointerId,performance.now())&&this.el.hasPointerCapture(e.pointerId))this.el.releasePointerCapture(e.pointerId);
   }
   protected wheel(e:WheelEvent):void{
-    if(e.target instanceof Element&&e.target.closest('.research-board-viewport-controls'))return;
-    const rect=this.el.getBoundingClientRect();
+    if(e.target instanceof Element&&e.target.closest('.research-board-viewport-controls,[data-board-hover-detail]'))return;
+    this.hover()?.close();const rect=this.el.getBoundingClientRect();
     if(this.store.wheel(e.clientX-rect.left,e.clientY-rect.top,e.deltaY,e.deltaMode))e.preventDefault();
   }
   protected keyboard(e:KeyboardEvent):void{if(e.target===this.el&&this.store.key(e.key))e.preventDefault();}

@@ -103,6 +103,25 @@
               "index": "src/entries/owner.html",
               "outputPath": "dist-owners/native-research-owner",
               "tsConfig": "tsconfig.owners.json"
+            },
+            "quick-history-owner": {
+              "browser": "src/entries/quick-history.ts",
+              "index": "src/entries/owner.html",
+              "outputPath": "dist-owners/quick-history-owner",
+              "tsConfig": "tsconfig.owners.json",
+              "styles": [
+                "../static/quick-assistant-history.css",
+                "src/styles.css"
+              ]
+            },
+            "native-reader-owner": {
+              "browser": "src/entries/native-reader.ts",
+              "index": {
+                "input": "src/entries/native-reader.html",
+                "output": "browser.html"
+              },
+              "outputPath": "dist-owners/native-reader-owner",
+              "tsConfig": "tsconfig.owners.json"
             }
           },
           "defaultConfiguration": "production"

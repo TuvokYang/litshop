@@ -1,29 +1,28 @@
-import { ChangeDetectionStrategy, Component, ElementRef, HostListener, effect, inject, input } from '@angular/core';
-import { FormsModule } from '@angular/forms';
+import { ChangeDetectionStrategy, Component, ElementRef, HostListener, effect, inject, input, untracked } from '@angular/core';
+import { FormsModule, COMPOSITION_BUFFER_MODE } from '@angular/forms';
 import type { ResearchSnapshot } from '../../../../src/contracts.js';
 import { Icon, IconButton } from '../../shared/icon/icon';
+import {CapabilityPopover,type CapabilityScope,type CapabilityProjection} from '../capability-popover/capability-popover';
 import { ResearchComposerStore } from './composer-store';
 
 @Component({
   selector:'lit-research-composer',
   standalone:true,
-  imports:[FormsModule, Icon, IconButton],
-  providers:[ResearchComposerStore],
+  imports:[FormsModule, Icon, IconButton, CapabilityPopover],
+  providers:[ResearchComposerStore,{provide:COMPOSITION_BUFFER_MODE,useValue:true}],
   templateUrl:'./research-composer.html',
   styleUrl:'./research-composer.css',
   changeDetection:ChangeDetectionStrategy.OnPush,
 })
 export class ResearchComposer {
   readonly snapshot=input<ResearchSnapshot|null>(null);
+  readonly capabilityScope=input<CapabilityScope|null>(null);
+  readonly capabilityProjection=input<CapabilityProjection>();
   readonly store=inject(ResearchComposerStore);
   private readonly element=inject<ElementRef<HTMLElement>>(ElementRef);
-  constructor(){effect(()=>{this.store.setSnapshot(this.snapshot());});}
+  constructor(){effect(()=>{const shown=this.snapshot();untracked(()=>this.store.setSnapshot(shown));});}
   // DOM-only disclosure behavior: display, focus and dismissal. The service
   // owns the actual menu state, every edit and every host intent.
-  navigateCapabilityTabs(event:KeyboardEvent):void{
-    const next=this.store.capabilityKey(event);
-    if(next!==null)this.element.nativeElement.querySelector<HTMLElement>('[data-capability-index="'+next+'"]')?.focus({preventScroll:true});
-  }
   @HostListener('document:pointerdown',['$event'])
   dismissOutside(event:PointerEvent):void{
     if(!this.store.view()?.panel)return;

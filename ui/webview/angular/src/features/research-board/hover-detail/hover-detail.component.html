@@ -1,0 +1,26 @@
+@if(store.view();as info){
+  <div #panel class="research-board-detail" role="tooltip" popover="manual" data-board-hover-detail data-no-pan
+       [id]="store.id" [style.left.px]="store.position().x" [style.top.px]="store.position().y"
+       [style.width.px]="store.position().width" [style.maxHeight.px]="store.position().maxHeight"
+       (pointerenter)="store.panelEnter()" (pointerleave)="store.panelLeave()" (wheel)="$event.stopPropagation()">
+    <div class="research-board-detail-title">{{info.title}}</div>
+    @if(info.originalTitle){<div class="research-board-detail-name">{{info.originalTitle}}</div>}
+    <div class="research-board-detail-count">{{info.status}}　{{info.count}} @if(info.agent){<span>　{{info.agent}}</span>}</div>
+    @if(info.summary){<div class="research-board-detail-summary">{{info.summary}}</div>}
+    @if(info.metrics.length){<dl class="research-board-detail-metrics">
+      @for(metric of info.metrics;track $index){<div><dt>{{metric.label}}</dt><dd>{{metric.value}} <small>{{metric.basis}}</small></dd></div>}
+    </dl>}
+    @if(info.times.length){<div class="research-board-detail-times">@for(time of info.times;track $index){<div>{{time}}</div>}</div>}
+    @for(todo of info.todos;track todo.id){
+      <div class="research-board-detail-item state-{{todo.status}}">
+        <div class="research-board-detail-item-head">
+          <span class="research-board-detail-status">{{todo.label}}</span><span class="research-board-detail-name">{{todo.title}}</span>
+        </div>
+        @if(todo.times.length){<div class="research-board-detail-times">@for(time of todo.times;track $index){<div>{{time}}</div>}</div>}
+        @if(todo.reason!==undefined){<div class="research-board-detail-reason">{{todo.reason}}</div>}
+      </div>
+    }
+    @if(info.partial){<div class="research-board-detail-count">{{info.partial}}</div>}
+    @if(info.unavailable){<div class="research-board-detail-count">{{info.unavailable}}</div>}
+  </div>
+}

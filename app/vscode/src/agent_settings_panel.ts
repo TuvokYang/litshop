@@ -1,3 +1,4 @@
+import {installAngularOwner} from './angular_owner_package';
 import type {OwnerRuleLayer} from '../../../ui/webview/src/agent-settings-contract';
 import * as vscode from 'vscode';
 import {randomBytes} from 'node:crypto';
@@ -60,7 +61,9 @@ export class NativeAgentSettingsPanel implements vscode.Disposable{
       const nonce=randomBytes(24).toString('base64'),source=view.webview.cspSource;
       const asset=(name:string)=>escape(view.webview.asWebviewUri(vscode.Uri.joinPath(root,name)).toString());
       const policy=`default-src 'none'; connect-src 'none'; img-src ${source}; style-src ${source}; script-src ${source} 'nonce-${nonce}';`;
-      view.webview.html=`<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escape(policy)}"><link rel="stylesheet" href="${asset('agent-settings.css')}"><title>Agent settings</title></head><body class="agent-settings-native-body"><main id="agent-settings"></main><script type="module" nonce="${nonce}" src="${asset('agent-settings-index.js')}"></script></body></html>`;
+      const angular=await installAngularOwner(view.webview,root,'settings',locale,()=>!cancel.signal.aborted&&!this.disposed&&this.current?.panel===view);
+      if(angular==='retired')return;
+      if(angular==='absent')view.webview.html=`<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escape(policy)}"><link rel="stylesheet" href="${asset('agent-settings.css')}"><title>Agent settings</title></head><body class="agent-settings-native-body"><main id="agent-settings"></main><script type="module" nonce="${nonce}" src="${asset('agent-settings-index.js')}"></script></body></html>`;
     }catch(error){
       if(this.current?.client===ownedClient)this.close();else{panel?.dispose();await ownedClient?.dispose();}
       if(!cancel.signal.aborted)throw error;

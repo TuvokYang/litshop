@@ -55,9 +55,9 @@
         </div>
       }
       @for(inputScope of [vm.scope];track inputScope.epoch){
-        <textarea rows="3" [ngModel]="vm.draft" (ngModelChange)="store.edit(inputScope,$event)" [disabled]="vm.inputDisabled"
+        <textarea rows="3" maxlength="65536" [ngModel]="vm.draft" (ngModelChange)="store.edit(inputScope,$event)" [disabled]="vm.inputDisabled"
           [attr.placeholder]="vm.t.placeholder" [attr.aria-label]="vm.t.placeholder"
-          (compositionstart)="store.composition(inputScope,true)" (compositionend)="store.composition(inputScope,false)"
+          (compositionstart)="store.composition(inputScope,true)" (compositionend)="store.composition(inputScope,false)" (blur)="store.composition(inputScope,false)"
           (keydown)="store.shortcut(inputScope,$event)"></textarea>
       }
       <div class="composer-actions">
@@ -70,17 +70,9 @@
           }
         </div>
         <button litIconButton iconSrc="icons/add.svg" [label]="vm.t.attach" [disabled]="!vm.canAttach" (click)="store.dispatch(vm.scope,{kind:'pick_attachment'})"></button>
-        <div class="dropdown" data-composer-disclosure>
-          <button litIconButton iconSrc="icons/grid.svg" [label]="vm.t.capabilities" data-panel-trigger="capabilities" [attr.aria-expanded]="vm.panel==='capabilities'" (click)="store.toggle(vm.scope,'capabilities')"></button>
-          @if(vm.panel==='capabilities'){
-            <div class="popup capability-popup" role="group" [attr.aria-label]="vm.t.capabilities">
-              <div class="capability-tabs" role="tablist">
-                @for(tab of vm.capabilityTabs;track tab;let i=$index){<button type="button" role="tab" [attr.data-capability-index]="i" [attr.aria-selected]="vm.capabilityIndex===i" (keydown)="navigateCapabilityTabs($event)" [tabIndex]="vm.capabilityIndex===i?0:-1" (click)="store.selectCapability(i)" (mouseenter)="store.selectCapability(i)" (focus)="store.selectCapability(i)">{{tab}}</button>}
-              </div>
-              <div role="tabpanel" class="muted">{{vm.t.unavailable}}</div>
-            </div>
-          }
-        </div>
+        @for(capabilityMount of [vm.scope];track capabilityMount.epoch){
+          <lit-capability-popover [scope]="capabilityScope()" [projection]="capabilityProjection()" [locale]="snapshot()?.locale==='en-US'?'en-US':'zh-CN'" (click)="store.closePanel()" />
+        }
         <small class="hint" role="status">{{vm.feedback || vm.hint}}</small>
         <span class="spacer"></span>
         @if(vm.canQueue){

@@ -7,11 +7,10 @@ import {
 
 export interface ResearchComposerHost { send(intent: CommandEnvelope): void|boolean }
 export const RESEARCH_COMPOSER_HOST = new InjectionToken<ResearchComposerHost>('Litshop Research composer owner');
-export type ComposerPanel = 'policy'|'agent'|'model'|'thinking'|'context'|'queue'|'usage'|'capabilities';
+export type ComposerPanel = 'policy'|'agent'|'model'|'thinking'|'context'|'queue'|'usage';
 type ChoiceField = 'agent'|'model'|'thinking';
 export interface ComposerScope { readonly epoch:number; readonly projectId:string; readonly taskId:string; readonly generation:string|null; readonly revision:number }
 interface Draft { text:string; pending?:{ requestId:string; text:string; envelope:CommandEnvelope }; feedback?:string }
-const panelNames = ['MCP','Subagent','Skills','Workflow'] as const;
 const modeLabels:Record<PermissionMode,[string,string]> = {manual:['手动','Manual'],scoped_auto:['自动授权','Auto authorize'],reviewer:['审查','Review']};
 const operationLabels:Record<Operation,[string,string]> = {read:['读取','Read'],edit:['编辑','Edit'],delete:['删除','Delete'],execute:['运行','Run'],external:['外部连接','External connection'],network:['联网','Network']};
 const choiceFields:readonly ChoiceField[]=['agent','model','thinking'];
@@ -75,7 +74,6 @@ export class ResearchComposerStore {
   private readonly scope=signal<ComposerScope|null>(null);
   private readonly drafts=signal<ReadonlyMap<string,Draft>>(new Map());
   private readonly panelState=signal<ComposerPanel|null>(null);
-  private readonly capabilityState=signal<number>(0);
   private composing=false;private epoch=0;private sequence=0;
   private readonly tokenPrefix=globalThis.crypto?.randomUUID?.()??'local-'+Date.now().toString(36);
   readonly view=computed(()=>{
@@ -87,7 +85,7 @@ export class ResearchComposerStore {
     const stopping=enabled&&s.canStop;
     const p=enabled?s.policy:undefined;
     return {scope,t,en,enabled,draft:draft.text,feedback:draft.feedback??(draft.pending?t.pending:''),
-      panel:this.panelState(),capabilityIndex:this.capabilityState(),capabilityTabs:panelNames,
+      panel:this.panelState(),
       attachments:s.attachments,contexts:s.contexts??[],contextChoices:enabled?s.contextChoices??[]:[],
       canContext:enabled&&!!s.contextChoices?.length,canAttach:enabled&&s.canAttach,canVoice:enabled&&s.canVoice===true,recording:enabled&&s.canVoice===true&&s.voiceActive===true,
       sendEnabled:stopping||canSubmit,sendIcon:stopping?'stop':'send',sendLabel:stopping?t.stop:t.send,canSubmit,canQueue,
@@ -145,17 +143,11 @@ export class ResearchComposerStore {
   composition(expected:ComposerScope,active:boolean){const s=this.localInput(expected);if(s&&this.host&&live(s))this.composing=active;}
   toggle(expected:ComposerScope,panel:ComposerPanel):void{
     const s=this.exact(expected);if(!s)return;const v=this.view();if(!v)return;
-    const valid=panel==='capabilities'||panel==='usage'||(panel==='policy'&&!!v.policy)||(panel==='context'&&v.canContext)||(panel==='queue'&&v.canQueue)||
+    const valid=panel==='usage'||(panel==='policy'&&!!v.policy)||(panel==='context'&&v.canContext)||(panel==='queue'&&v.canQueue)||
       v.choices.some(c=>c.field===panel&&c.enabled);
     if(valid)this.panelState.set(this.panelState()===panel?null:panel);
   }
   closePanel():void{this.panelState.set(null);}
-  selectCapability(index:number){if(Number.isInteger(index)&&index>=0&&index<panelNames.length)this.capabilityState.set(index);}
-  capabilityKey(event:KeyboardEvent):number|null{
-    const current=this.capabilityState(),last=panelNames.length-1;
-    const next=event.key==='Home'?0:event.key==='End'?last:event.key==='ArrowLeft'?(current+last)%(last+1):event.key==='ArrowRight'?(current+1)%(last+1):null;
-    if(next!==null){event.preventDefault();this.selectCapability(next);}return next;
-  }
   dispatch(expected:ComposerScope,command:Command):boolean{
     const s=this.exact(expected),host=this.host;if(!s||!host||!canComposeCommand(s,command))return false;
     const key=keyOf(s),draft=this.drafts().get(key)??emptyDraft;

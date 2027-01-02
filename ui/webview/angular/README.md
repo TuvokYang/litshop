@@ -1,8 +1,8 @@
 # Litshop Angular WebView migration
 
-This is the next shared WebView implementation, developed alongside the
-existing production views until equivalent interactions and host integrations
-are verified. It does not replace GPUI or the Rust daemon. The old frontend and
+This is the sole target WebView implementation. Legacy rendering remains
+only during migration; it is removed after equivalent interactions and actual
+owner integrations are verified. See [cutover plan](../../../docs/ANGULAR_WEBVIEW_CUTOVER.md). It does not replace GPUI or the Rust daemon. The old frontend and
 the public application RPC protocol remain unchanged during this stage.
 
 ## Architecture
@@ -55,8 +55,8 @@ For the assembled local read-only workbench, use a separately marked disposable
 library/research fixture and the existing preview owner. Run
 `npm run build:preview` (outputs to `dist-preview/browser`), then build the
 preview server, set `LITSHOP_PREVIEW_ANGULAR=1`, and open its `/angular/`
-route as documented in app/browser-preview/README.md. The old preview remains
-at `/`. The actual daemon-backed shell includes the three-column layout,
+route as documented in app/browser-preview/README.md. The root redirects to /angular/ and legacy UI scripts are unavailable in
+this opted-in preview. The actual daemon-backed shell includes the three-column layout,
 literature paging/search/detail, research groups and tasks, board projections,
 event track, scoped historical dialogue, and notifications. Lazy graph and
 message components do not load as part of the first screen. There is no live
@@ -73,7 +73,7 @@ separate.
 ### Dedicated owner entries
 
 `npm run build:owners` compiles separate AOT research, settings,
-independent-chat and native research entrypoints using the same Angular components and owner
+independent-chat, native research, quick-history and private native reader entrypoints using the same Angular components and owner
 services. Each requires its expressly owned native or VS Code host port and does
 not discover an external API. They remain migration bundles until complete
 feature and host parity are verified. All owner mounts share one lifecycle

@@ -1,3 +1,4 @@
+import {installAngularOwner} from './angular_owner_package';
 import type {OwnerRuleLayer} from '../../../ui/webview/src/agent-settings-contract';
 import * as vscode from 'vscode';
 import {randomBytes} from 'node:crypto';
@@ -147,7 +148,8 @@ export class NativeResearchPanel implements vscode.Disposable{
   current.messageSub=current.panel.webview.onDidReceiveMessage(raw=>{if(live()&&current.bridge===bridge)void bridge.receive(raw)});
   const root=vscode.Uri.joinPath(this.extensionUri,'dist','webview'),view=current.panel.webview,nonce=randomBytes(24).toString('base64'),source=view.cspSource,asset=(n:string)=>escape(view.asWebviewUri(vscode.Uri.joinPath(root,n)).toString());
   const policy=`default-src 'none'; connect-src 'none'; img-src ${source}; style-src ${source} 'unsafe-inline'; frame-src 'none'; script-src ${source} 'nonce-${nonce}';`;
-  current.panel.title=selection.title;view.html=`<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escape(policy)}">${['gallery.css','research.css','rich-content.css','api-statistics.css','native-research.css'].map(f=>`<link rel="stylesheet" href="${asset(f)}">`).join('')}<title>Litshop</title></head><body class="native-research-body"><main id="workspace"></main><script type="module" nonce="${nonce}" src="${asset('native-research-index.js')}"></script></body></html>`;
+  current.panel.title=selection.title;
+  void installAngularOwner(view,root,'native-research',locale,live).then(angular=>{if(angular==='absent'&&live())view.html=`<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${escape(policy)}">${['gallery.css','research.css','rich-content.css','api-statistics.css','native-research.css'].map(f=>`<link rel="stylesheet" href="${asset(f)}">`).join('')}<title>Litshop</title></head><body class="native-research-body"><main id="workspace"></main><script type="module" nonce="${nonce}" src="${asset('native-research-index.js')}"></script></body></html>`;}).catch(()=>{if(live()){view.html='<!doctype html><html><body></body></html>';void vscode.window.showErrorMessage(t('研究界面加载失败。','Research interface could not load.'));}});
  }
  private async replaceSelectedTask(current:Current,zh:boolean,live:()=>boolean):Promise<'applied'|'cancelled'|'uncertain'>{
   const t=(a:string,b:string)=>zh?a:b;

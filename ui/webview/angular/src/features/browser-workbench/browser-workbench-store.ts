@@ -345,10 +345,10 @@ export class BrowserWorkbenchStore {
    return this.current(a.c)&&this.boardReadReady&&!this.boardPoll&&this.projectSnapshot()===a.snapshot&&this.researchView()==='board'?result:undefined;
   }catch{return undefined;}
  }
- async taskCardDetails(query:TaskCardDetailQuery){
+ async taskCardDetails(query:TaskCardDetailQuery,signal?:AbortSignal){
   const a=this.boardAuthority();if(!a||!this.caps()?.researchTaskDetails)return;
-  try{const result=await this.backend.taskCardDetails(a.project,a.snapshot,query,a.c.signal);
-   return this.current(a.c)&&this.boardReadReady&&!this.boardPoll&&this.projectSnapshot()===a.snapshot&&this.researchView()==='board'?result:undefined;
+  try{const result=await this.backend.taskCardDetails(a.project,a.snapshot,query,signal?AbortSignal.any([signal,a.c.signal]):a.c.signal);
+   return !signal?.aborted&&this.current(a.c)&&this.boardReadReady&&!this.boardPoll&&this.projectSnapshot()===a.snapshot&&this.researchView()==='board'?result:undefined;
   }catch{return undefined;}
  }
  async researchEvidence(query:EvidenceQuery){

@@ -266,7 +266,10 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       const origin=req.headers.origin,allowedOrigin=origin!==undefined&&(origin==='http://'+host||origin===visibleOrigin);
       if(origin!==undefined&&!allowedOrigin)denied('origin');
       if(!url.startsWith('/api/preview/')){
-        const file=angular?.get(url)??files.get(url);if(req.method!=='GET'||!file)throw new Problem(404,'not_found');
+        if(angular&&req.method==='GET'&&url==='/'){res.writeHead(302,{'Location':'/angular/'});res.end();return;}
+        // Angular opt-in is a single renderer; do not mix old page scripts
+        // into this real-backend preview. The legacy-only build stays separate.
+        const file=angular?angular.get(url):files.get(url);if(req.method!=='GET'||!file)throw new Problem(404,'not_found');
         res.writeHead(200,{'Content-Type':file.type,'Content-Length':file.body.length});res.end(file.body);return;
       }
       if(req.headers['x-litshop-preview']!=='1')denied('api-header');

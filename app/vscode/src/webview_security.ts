@@ -45,3 +45,14 @@ export function angularLibraryWebviewHtml(resources:{cspSource:string;scriptUri:
     "frame-src 'none'","worker-src 'none'",`img-src ${source}`,`font-src ${source}`,`style-src ${source} 'unsafe-inline'`,`script-src ${source} 'nonce-${nonce}'`].join('; ');
   return '<!doctype html><html lang="'+escapeAttr(resources.locale)+'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="'+escapeAttr(policy)+'"><link rel="stylesheet" href="'+escapeAttr(resources.styleUri)+'"><title>Litshop</title></head><body><lit-app></lit-app><script type="module" nonce="'+escapeAttr(nonce)+'" src="'+escapeAttr(resources.scriptUri)+'"></script></body></html>';
 }
+
+export type AngularOwnerKind='research'|'settings'|'independent'|'native-research'|'quick-history';
+const angularBody:Record<AngularOwnerKind,string>={research:'research-body',settings:'agent-settings-native-body',independent:'native-independent-body','native-research':'native-research-body','quick-history':'quick-history-body'};
+/** Exact owner endpoint, no general HTML, no network or remote command grants. */
+export function angularOwnerWebviewHtml(r:{owner:AngularOwnerKind;cspSource:string;scriptUri:string;styleUri:string;locale:'zh-CN'|'en-US';nonce?:string}){
+ const nonce=r.nonce??randomBytes(24).toString('base64'),source=r.cspSource,body=angularBody[r.owner];
+ if(!body||!r.scriptUri||!r.styleUri||!/^[A-Za-z0-9+/=_-]{16,128}$/.test(nonce)||!/^[A-Za-z0-9*._:/+@%=-]+$/.test(source))throw Error('Invalid Angular owner resources');
+ const imageData=['research','independent','native-research'].includes(r.owner)?' data:':'';
+ const policy=["default-src 'none'","base-uri 'none'","object-src 'none'","connect-src 'none'","form-action 'none'","frame-src 'none'","worker-src 'none'",`img-src ${source}${imageData}`,`font-src ${source}`,`style-src ${source} 'unsafe-inline'`,`script-src ${source} 'nonce-${nonce}'`].join('; ');
+ return '<!doctype html><html lang="'+escapeAttr(r.locale)+'"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="'+escapeAttr(policy)+'"><link rel="stylesheet" href="'+escapeAttr(r.styleUri)+'"><title>Litshop</title></head><body class="'+body+'"><main id="workspace"></main><script type="module" nonce="'+escapeAttr(nonce)+'" src="'+escapeAttr(r.scriptUri)+'"></script></body></html>';
+}

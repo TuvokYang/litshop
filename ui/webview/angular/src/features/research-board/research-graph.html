@@ -1,3 +1,4 @@
+<lit-board-hover-detail #hover [projection]="projection()" [locale]="locale()" [loadDetails]="detailLoader()" />
 @if(store.layout();as layout){
   <div class="research-board-canvas" [style.width.px]="layout.width" [style.height.px]="layout.height" [style.transform]="store.transform()">
     <svg class="research-board-edges" [attr.viewBox]="store.viewBox()" [style.width.px]="layout.width" [style.height.px]="layout.height" aria-hidden="true">
@@ -8,7 +9,7 @@
     </svg>
     <lit-board-signal-overlay #signals [projection]="projection()" [layout]="layout" />
     @for(card of store.cards();track card.id){
-      <button litBoardCard [card]="card" (click)="select(card)"></button>
+      <button litBoardCard [card]="card" [litBoardHover]="hover" [hoverNodeId]="card.id" (click)="select(card)"></button>
     }
   </div>
 }

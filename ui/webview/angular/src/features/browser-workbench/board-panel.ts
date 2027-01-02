@@ -1,26 +1,29 @@
-import { afterNextRender, ChangeDetectionStrategy, Component, ElementRef, inject, input, output, viewChild } from '@angular/core';
+import { afterNextRender, ChangeDetectionStrategy, Component, ElementRef, inject, input, output, viewChild, effect, untracked } from '@angular/core';
 import type { BoardGraphProjection } from '../../../../src/research-board-shell.js';
 import { ResearchGraph } from '../research-board/research-graph';
 import type { BoardSelection } from '../research-board/research-graph-store';
 import { EventTrack } from '../research-board/event-track/event-track';
 import { EVENT_TRACK_SOURCE } from '../research-board/event-track/event-track-store';
+import {ResearchEvidence,HandoffEvidenceStore,HANDOFF_EVIDENCE_PORT} from '../handoff-evidence';
+import {BrowserHandoffPort} from './browser-handoff-port';
+import {BrowserWorkbenchStore} from './browser-workbench-store';
 import { BoardPanelService } from './board-panel.service';
 
 @Component({
   selector:'lit-browser-board-panel',
   standalone:true,
-  imports:[ResearchGraph,EventTrack],
+  imports:[ResearchGraph,EventTrack,ResearchEvidence],
   providers:[
-    BoardPanelService,
+    BoardPanelService,HandoffEvidenceStore,BrowserHandoffPort,{provide:HANDOFF_EVIDENCE_PORT,useExisting:BrowserHandoffPort},
     {provide:EVENT_TRACK_SOURCE,useFactory:()=>{const panel=inject(BoardPanelService);return panel.source.bind(panel);}},
   ],
   changeDetection:ChangeDetectionStrategy.OnPush,
   template: `
     <section class="browser-research-board">
-      <header class="research-board-header">{{projection().title}}</header>
+      <header class="research-board-header"><span>{{projection().title}}</span><lit-research-evidence /></header>
       <div #body class="angular-board-body">
       <div #graph class="angular-board-graph">
-        <lit-research-graph #renderedGraph [projection]="projection()" [locale]="locale()" (selectedTask)="selectedTask.emit($event)" />
+        <lit-research-graph #renderedGraph [projection]="projection()" [locale]="locale()" [detailLoader]="panel.detailLoader" (selectedTask)="selectedTask.emit($event)" />
       </div>
       <lit-board-event-track #track [availableHeight]="panel.availableHeight()" [locale]="locale()" />
       </div>
@@ -37,7 +40,10 @@ export class BrowserBoardPanel {
   private readonly graph=viewChild.required<ElementRef<HTMLElement>>('graph');
   private readonly renderedGraph=viewChild.required<ResearchGraph>('renderedGraph');
   private readonly track=viewChild.required<EventTrack>('track');
+  private readonly owner=inject(BrowserWorkbenchStore);
+  private readonly handoff=inject(HandoffEvidenceStore);
   constructor(){
+    effect(()=>{const current=this.owner.projectSnapshot();untracked(()=>{if(current)this.handoff.bindSnapshot(current);else this.handoff.clear();});});
     afterNextRender(()=>{
       this.panel.attach(this.body().nativeElement,this.graph().nativeElement);
       this.panel.start(this.projection(),(batch,view,animate)=>this.track().applyBatch(batch,view,{animateEntrance:animate}),(record,abort)=>this.renderedGraph().animateSignal(record,abort));

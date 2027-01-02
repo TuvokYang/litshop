@@ -1,0 +1,34 @@
+@let v=store.view();
+<section class="quick-history" [attr.aria-busy]="v.pending||v.phase==='loading'">
+ <header class="history-header">
+  @if(v.phase==='detail'){<button class="history-action" type="button" [disabled]="v.pending" (click)="store.dispatch(v.revision,'back')">{{v.labels.back}}</button>}
+  <h2>{{v.labels.title}}</h2>
+ </header>
+ @switch(v.phase){
+  @case('loading'){<p class="history-subtle" role="status">{{v.labels.loading}}</p>}
+  @case('unavailable'){<p class="history-subtle">{{v.labels.unavailable}}</p>}
+  @case('list'){
+   @if(!v.rows.length){<p class="history-subtle">{{v.labels.empty}}</p>}
+   @for(row of v.rows;track row.key){
+    <button class="history-row" type="button" [disabled]="v.pending" (click)="store.dispatch(v.revision,'open',row.key)">
+     <span class="history-name">{{row.title}}</span><span class="history-subtle">{{row.status}}</span>
+    </button>
+   }
+  }
+  @case('detail'){
+   <h3 class="history-title">{{v.title}}</h3><div class="history-subtle">{{v.outcome}}</div>
+   <div class="history-messages">
+    @if(!v.messages.length){<p class="history-subtle">{{v.labels.emptyMessages}}</p>}
+    @for(item of v.messages;track $index){
+     <article class="history-message"><div class="history-subtle">{{item.by}}</div><p class="history-text">{{item.text}}</p>
+     @if(item.continues){<span class="history-subtle">{{v.labels.continues}}</span>}</article>
+    }
+   </div>
+   <section class="history-artifacts"><h3>{{v.labels.artifacts}}</h3>
+    @for(artifact of v.artifacts;track $index){<div class="history-artifact"><span class="history-name">{{artifact.name}}</span><span class="history-subtle">{{artifact.size}}</span></div>}
+    @if(!v.artifacts.length){<p class="history-subtle">{{v.labels.emptyArtifacts}}</p>}
+   </section>
+  }
+ }
+ @if(v.more){<button class="history-action" type="button" [disabled]="v.pending" (click)="store.dispatch(v.revision,'more')">{{v.labels.more}}</button>}
+</section>

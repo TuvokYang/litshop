@@ -1,0 +1,40 @@
+@if(store.view();as vm){
+ @for(card of vm.rows;track card.key){
+  <article class="handoff-card" [class.wide]="card.wide" [class.incoming]="card.direction==='incoming'" [class.outgoing]="card.direction==='outgoing'" [attr.aria-label]="card.label">
+   <div class="handoff-heading">
+    <ng-container *ngTemplateOutlet="endpoint;context:{$implicit:card.source}"></ng-container>
+    <img litIcon class="handoff-arrow" src="icons/chevron-right.svg">
+    <ng-container *ngTemplateOutlet="endpoint;context:{$implicit:card.target}"></ng-container>
+    <span class="spacer"></span><span class="handoff-state" [class]="card.stateKind">{{card.state}}</span>
+   </div>
+   <ng-template #endpoint let-e>
+    @if(e.actionable){
+     <button type="button" class="handoff-endpoint" [disabled]="!e.navigable" (click)="store.navigate(vm.scope,card.key)">
+      @if(e.icon){<img litIcon [src]="e.icon">}<span>{{e.name}}</span>
+     </button>
+    }@else{<span class="handoff-endpoint">@if(e.icon){<img litIcon [src]="e.icon">}<span>{{e.name}}</span>@if(e.historical){<small>{{e.historical}}</small>}</span>}
+   </ng-template>
+   <button class="handoff-summary" type="button" [disabled]="!card.expandable" [attr.aria-expanded]="card.expanded" (click)="store.toggleHandoff(vm.scope,card.key)">
+    <div class="handoff-kind"><span>{{card.kind}}</span><img litIcon class="handoff-chevron" src="icons/chevron-down.svg"></div>
+    @if(card.archived){<small class="muted">{{card.archived}}</small>}
+    @if(card.route){<div class="handoff-route" [title]="card.route.title"><span>{{card.route.label}}</span><small>{{card.route.turn}}</small></div>}
+    <div class="handoff-text">{{card.summary}}</div>
+   </button>
+   @if(card.expanded){
+    <div class="handoff-detail">
+     @if(card.loading){<small class="muted" role="status">{{vm.loading}}</small>}
+     @if(card.failed){<small class="muted" role="status">{{vm.failed}}</small>}
+     @if(card.detail;as d){
+      @for(reference of d.references;track $index){<div class="handoff-detail-row"><span>{{reference.name}}</span><small class="muted">{{reference.meta}}</small></div>}
+      @for(file of d.artifacts;track $index){<div class="handoff-detail-row"><span class="handoff-file">{{file}}</span></div>}
+      @if(d.todos){<small class="muted">{{d.todos}}</small>}
+      @if(d.verification;as v){<div class="handoff-verification"><div>{{v.title}}</div><div class="handoff-text">{{v.summary}}</div></div>}
+     }
+    </div>
+   }
+   <div class="handoff-meta" [title]="card.updated"><span>{{card.created}}</span><span class="spacer"></span>@for(count of card.counts;track $index){<span>{{count}}</span>}</div>
+  </article>
+ }
+ @if(vm.hasMore){<small class="muted">{{vm.more}}</small>}
+ @if(vm.navigationFailure){<small class="muted" role="status">{{vm.navigationFailure}}</small>}
+}

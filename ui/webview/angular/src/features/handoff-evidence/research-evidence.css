@@ -1,0 +1,11 @@
+:host{display:contents}
+button{border:0;background:transparent;color:inherit;padding:4px 8px;border-radius:4px;font:inherit;font-size:12px;cursor:pointer}
+button:hover:not(:disabled),button[aria-selected=true]{background:var(--hover,#eee)}button:disabled{opacity:.45;cursor:default}
+button:focus-visible{outline:1px solid var(--muted,#777);outline-offset:-1px}
+.evidence-tabs,.evidence-pager{display:flex;align-items:center;gap:8px;padding:4px 8px}
+.evidence-records{padding:6px 8px;overflow:auto;max-height:min(340px,50vh)}
+.evidence-record{padding:6px 1px}
+.evidence-title,.evidence-reason{font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.evidence-meta{font-size:11px;color:var(--muted,#666);line-height:1.5;overflow-wrap:anywhere}
+.evidence-check{font-size:12px;margin-top:3px}
+.evidence-pager{justify-content:space-between}

@@ -1,3 +1,4 @@
+import {installAngularOwner} from './angular_owner_package';
 import * as vscode from 'vscode';
 import type { ApplicationClient } from './rpc';
 import {ResearchEvidenceSelection,type ResearchSummary,type NativeTaskReplacementResult} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
@@ -48,12 +49,16 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
     ];
     this.active={view,bridge,subscriptions};
     try{
-      const htmlBytes=await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root,'index.html'));
+      const locale=vscode.env.language.toLowerCase().startsWith('zh')?'zh-CN':'en-US';
+      const current=()=>!this.disposed&&!token.isCancellationRequested&&generation===this.generation&&this.active?.view===view;
+      const angular=await installAngularOwner(view.webview,root,'research',locale,current);if(angular==='retired')return;
+      if(angular==='absent'){const htmlBytes=await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root,'index.html'));
       if(this.disposed||token.isCancellationRequested||generation!==this.generation||this.active?.view!==view)return;
       const template=new TextDecoder('utf-8',{fatal:true}).decode(htmlBytes);
       view.webview.html=productionWebviewHtml(template,{
         cspSource:view.webview.cspSource,scriptUri:asset('index.js'),styles:{'gallery.css':asset('gallery.css'),'research.css':asset('research.css'),'rich-content.css':asset('rich-content.css'),'api-statistics.css':asset('api-statistics.css')},
       });
+      }
       this.refresh();
       if(this.model.snapshot&&!bridge.publish(this.model.snapshot))throw Error("Progress presentation invalid");void this.offerMain();void this.publishTaskHistory();
     }catch{

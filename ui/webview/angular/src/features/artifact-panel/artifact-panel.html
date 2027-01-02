@@ -1,0 +1,62 @@
+@if(available()){
+ <button litIconButton class="artifact-panel-fold" iconClass="artifact-tab-icon" [iconSrc]="store.foldIcon()" [label]="store.foldLabel()" [attr.aria-expanded]="!collapsed()" (click)="toggle()"></button>
+ @if(!collapsed()){
+  <div class="artifact-tabs" role="tablist">
+   @for(tab of store.tabs();track tab.id){
+    <div class="artifact-tab" [class.selected]="tab.active">
+     <button class="artifact-tab-select" type="button" role="tab" [attr.aria-selected]="tab.active" [attr.data-artifact-tab]="tab.id" (click)="select(tab)">
+      <img litIcon class="artifact-tab-icon" src="icons/code-file.svg"><span class="artifact-tab-name">{{tab.name}}</span>
+     </button>
+     <button litIconButton class="artifact-tab-close" iconClass="artifact-tab-icon" iconSrc="icons/close.svg" [label]="store.copy().close+tab.name" (click)="close(tab)"></button>
+    </div>
+   }
+  </div>
+  @if(store.current();as doc){
+   <div class="artifact-tab-path">
+    <span class="artifact-tab-relative" [title]="doc.relativePath">{{doc.relativePath}}</span>
+    @if(store.toggleAvailable()){
+     <div class="artifact-view-modes">
+      <button class="artifact-view-mode" type="button" [attr.aria-pressed]="store.showing()==='source'" (click)="switch('source')">{{store.copy().source}}</button>
+      <button class="artifact-view-mode" type="button" [attr.aria-pressed]="store.showing()==='render'" (click)="switch('render')">{{store.copy().render}}</button>
+     </div>
+    }
+   </div>
+   @switch(store.showing()){
+    @case('source'){<pre class="artifact-tab-source" role="region" [attr.aria-label]="store.copy().file" tabindex="0">{{doc.sourceText}}</pre>}
+    @case('render'){
+     @if(doc.preview;as preview){
+      <div class="artifact-static-preview" [attr.aria-label]="store.copy().static">
+       @if(preview.kind==='svgRaster'){
+        <canvas [litArtifactRaster]="preview" role="img" [attr.aria-label]="store.copy().svg"></canvas>
+       }@else{
+        @for(block of preview.blocks;track $index){
+         @if(block.kind==='table'){
+          <table class="artifact-static-table"><tbody>@for(row of block.rows;track $index){<tr>@for(cell of row.cells;track $index){@if(cell.header){<th>{{cell.text}}</th>}@else{<td>{{cell.text}}</td>}}</tr>}</tbody></table>
+         }@else if(block.kind==='divider'){<hr>}
+         @else{
+          @switch(block.style){
+           @case('heading'){
+            @switch(block.headingLevel){
+             @case(1){<h1 class="artifact-static-heading">{{block.text}}</h1>}
+             @case(2){<h2 class="artifact-static-heading">{{block.text}}</h2>}
+             @case(3){<h3 class="artifact-static-heading">{{block.text}}</h3>}
+             @case(4){<h4 class="artifact-static-heading">{{block.text}}</h4>}
+             @case(5){<h5 class="artifact-static-heading">{{block.text}}</h5>}
+             @case(6){<h6 class="artifact-static-heading">{{block.text}}</h6>}
+            }
+           }
+           @case('quote'){<blockquote class="artifact-static-quote">{{block.text}}</blockquote>}
+           @case('code'){<pre class="artifact-static-code">{{block.text}}</pre>}
+           @default{<p [class]="'artifact-static-'+block.style">{{block.text}}</p>}
+          }
+         }
+        }
+       }
+      </div>
+     }
+    }
+    @case('unavailable'){<div class="artifact-tab-source">{{store.copy().unavailable}}</div>}
+   }
+  }
+ }
+}

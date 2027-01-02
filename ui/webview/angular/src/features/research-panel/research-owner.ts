@@ -2,10 +2,12 @@ import {DestroyRef,Injectable,InjectionToken,computed,inject,signal} from '@angu
 import {decodeHostMessage,visibleArtifactActions,type Command,type CommandEnvelope,type ResearchSnapshot} from '../../../../src/contracts.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from '../../../../src/coordinator-presentation.js';
 import {decodeTaskHistory,decodeCoordinatorHistory,type TaskHistorySnapshot,type CoordinatorHistorySnapshot} from '../../../../src/coordinator-history-presentation.js';
+import {HandoffEvidenceStore,type HandoffEvidenceIntent} from '../handoff-evidence';
+import {decodeHandoffHistory,sameHandoffQuery} from '../../../../src/handoff-presentation.js';
 import {canComposeCommand} from '../research-composer/composer-store';
 
 export type CoordinatorSelection={version:1;type:'research.coordinator.select';projectId:string;viewRevision:number;conversationId:string;mainRevision:string};
-export type ResearchOwnerIntent=CommandEnvelope|CoordinatorSelection|{version:1;type:'research.ready'};
+export type ResearchOwnerIntent=CommandEnvelope|CoordinatorSelection|HandoffEvidenceIntent|{version:1;type:'research.ready'};
 export interface ResearchOwnerPort {
   send(intent:ResearchOwnerIntent):void|boolean;
   subscribe?(receiver:(message:unknown)=>void):()=>void;
@@ -53,6 +55,7 @@ function projectCommand(snapshot:ResearchSnapshot,command:Command):Command|undef
 export class ResearchPanelOwner {
  private readonly port=inject(RESEARCH_OWNER_PORT,{optional:true});
  private readonly destroyRef=inject(DestroyRef);
+ private readonly handoff=inject(HandoffEvidenceStore,{optional:true});
  private readonly state=signal<ResearchOwnerScope|null>(null);
  private readonly connectedState=signal(!!this.port);
  readonly connected=this.connectedState.asReadonly();
@@ -68,7 +71,7 @@ export class ResearchPanelOwner {
    if(unsubscribe)this.destroyRef.onDestroy(unsubscribe);
    try{if(this.port.send({version:1,type:'research.ready'})===false)this.connectedState.set(false);}catch{this.connectedState.set(false);}
  }
- private reset(){this.epoch++;this.state.set(null);this.submissionReceipts.clear();this.localSequences.clear();this.currentOfferRequested=undefined;}
+ private reset(){this.handoff?.clear();this.epoch++;this.state.set(null);this.submissionReceipts.clear();this.localSequences.clear();this.currentOfferRequested=undefined;}
  private replace(scope:Omit<ResearchOwnerScope,'epoch'>):void{
    this.epoch++;this.submissionReceipts.clear();this.localSequences.clear();this.currentOfferRequested=undefined;
    this.state.set({...scope,epoch:this.epoch});
@@ -100,6 +103,7 @@ export class ResearchPanelOwner {
      }
      const scope={projectId:s.projectId,taskId:s.taskId,generation:nextGen,revision:s.revision,snapshot:s,coordinator:null,history:null,offer:null};
      if(same&&old){this.currentOfferRequested=undefined;this.state.set({...scope,epoch:old.epoch});}else this.replace(scope);
+     this.handoff?.bindSnapshot(s);
      return true;
    }
    if(raw.type==='research.coordinator.offer'){
@@ -109,21 +113,28 @@ export class ResearchPanelOwner {
      this.currentOfferRequested=undefined;this.state.set({...old,offer:c});return true;
    }
    if(raw.type==='research.coordinator.snapshot'){
-     if(!only(raw,['version','type','snapshot','history']))return false;
+     if(!only(raw,['version','type','snapshot','history','handoffs']))return false;
      const c=decodeCoordinatorSnapshot(raw.snapshot);if(!c?.main)return false;
      const m=c.main,history=raw.history===undefined?null:decodeCoordinatorHistory(raw.history);
+     const handoffs=raw.handoffs===undefined?undefined:decodeHandoffHistory(raw.handoffs);
+     if(raw.handoffs!==undefined&&(!handoffs||!sameHandoffQuery(handoffs,{projectId:c.projectId,generation:c.generation,viewRevision:c.viewRevision,participant:{kind:'coordinator',id:m.conversationId}})))return false;
      if(raw.history!==undefined&&(!history||history.projectId!==c.projectId||history.generation!==c.generation||history.viewRevision!==c.viewRevision||history.conversationId!==m.conversationId||history.mainRevision!==m.revision))return false;
      const old=this.state();
      if(old){
        if(old.projectId!==c.projectId||old.generation!==c.generation||c.viewRevision<old.revision)return false;
        if(old.snapshot){
          const selection=this.currentOfferRequested;
-         if(!selection||selection.projectId!==c.projectId||selection.conversationId!==m.conversationId||selection.viewRevision!==c.viewRevision||selection.mainRevision!==m.revision)return false;
-       }else if(old.coordinator?.main?.conversationId!==m.conversationId)return false;
-       else if(BigInt(m.revision)<BigInt(old.coordinator.main.revision))return false;
+         if((!selection||selection.projectId!==c.projectId||selection.conversationId!==m.conversationId||selection.viewRevision!==c.viewRevision||selection.mainRevision!==m.revision)&&!this.handoff?.admitCoordinatorNavigation(c))return false;
+       }else{
+         const prior=old.coordinator?.main;
+         if(prior?.conversationId!==m.conversationId){if(!this.handoff?.admitCoordinatorNavigation(c))return false;}
+         else if(BigInt(m.revision)<BigInt(prior.revision))return false;
+       }
      }
      const scope={projectId:c.projectId,taskId:m.conversationId,generation:c.generation,revision:c.viewRevision,snapshot:null,coordinator:c,history:history??null,offer:null};
-     if(old&&!old.snapshot){this.state.set({...scope,epoch:old.epoch});}else this.replace(scope);
+     if(old&&!old.snapshot&&old.coordinator?.main?.conversationId===m.conversationId){this.state.set({...scope,epoch:old.epoch});}else this.replace(scope);
+     this.handoff?.bindCoordinator(c,old?.snapshot?.locale??'zh-CN');
+     if(handoffs)this.handoff?.receive({version:1,type:'research.handoff-history.snapshot',history:handoffs});
      return true;
    }
    if(raw.type==='research.task-history.snapshot'){
@@ -132,9 +143,7 @@ export class ResearchPanelOwner {
      if(!h||!old||!s||p?.selection!=='task'||h.projectId!==old.projectId||h.taskId!==old.taskId||h.generation!==old.generation||h.viewRevision!==old.revision||h.attemptId!==p.lastAttemptId||!p.attempts?.some(a=>a.id===h.attemptId))return false;
      this.state.set({...old,history:h});return true;
    }
-   // Handoff/evidence/artifact detail use their own existing owner APIs.
-   // This partial Angular mount does not request, acknowledge or fabricate them.
-   return false;
+   return this.handoff?.receive(raw)??false;
  }
  selectCoordinator(epoch:number,expectedRevision:number):boolean{
    const c=this.state(),offer=c?.offer,main=offer?.main;

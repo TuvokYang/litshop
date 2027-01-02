@@ -12,7 +12,7 @@
     "prebuild:development": "node prepare-assets.mjs",
     "prestart": "node prepare-assets.mjs",
     "pretest": "node prepare-assets.mjs",
-    "build:owners": "node prepare-assets.mjs && ng build --configuration production,research-owner && ng build --configuration production,settings-owner && ng build --configuration production,independent-owner && ng build --configuration production,native-research-owner",
+    "build:owners": "node prepare-assets.mjs && ng build --configuration production,research-owner && ng build --configuration production,settings-owner && ng build --configuration production,independent-owner && ng build --configuration production,native-research-owner && ng build --configuration production,quick-history-owner && ng build --configuration production,native-reader-owner",
     "build:preview": "node prepare-assets.mjs && ng build --configuration production,workbench-preview"
   },
   "engines": {
