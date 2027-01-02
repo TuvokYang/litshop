@@ -5,6 +5,9 @@ pub const ORIGIN: &str = "https://litshop.localhost";
 pub const MAX_BODY: usize = 2 * 1024;
 pub const MAX_REPLY: usize = 1024 * 1024;
 pub const MAX_PENDING: usize = 8;
+#[path = "asset_catalog.rs"]
+mod asset_catalog;
+use asset_catalog::role_media_icon;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ReadRoute {
@@ -55,7 +58,15 @@ pub fn classify<'a>(method: &str, path: &'a str, query: Option<&str>,
     }
     if method != "GET" || body_bytes != 0 { return None; }
     let leaf = path.strip_prefix('/')?;
-    let leaf_name = leaf.strip_prefix("icons/").unwrap_or(leaf);
+    // Angular emitted exactly six media aliases. All other nested
+    // routes remain forbidden; the exact compiled-table lookup remains the
+    // final authority in both manifest versions.
+    let leaf_name = if leaf.starts_with("media/") {
+        role_media_icon(leaf)?;
+        leaf.strip_prefix("media/")?
+    } else {
+        leaf.strip_prefix("icons/").unwrap_or(leaf)
+    };
     if leaf_name.is_empty() || leaf_name.contains("..") ||
         !leaf_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
         return None;
@@ -111,6 +122,22 @@ mod tests {
         assert_eq!(classify("GET","/browser.css",Some(&format!("v={}","a".repeat(64))),false,false,0),
                    Some(RequestKind::Asset("browser.css")));
         assert_eq!(classify("GET","/browser.js",Some("v=x"),false,false,0),None);
+    }
+    #[test]
+    fn angular_media_paths_are_exact_role_aliases_only() {
+        for &(name, _) in asset_catalog::ROLE_MEDIA {
+            let path=format!("/{name}");
+            assert_eq!(classify("GET",&path,None,false,false,0),Some(RequestKind::Asset(name)));
+            for (method,query,body) in [("POST",None,0),("GET",Some("v=x"),0),("GET",None,1)] {
+                assert_eq!(classify(method,&path,query,false,false,body),None);
+            }
+        }
+        for path in ["/media/agent.svg","/media/agent-executor.js","/media/agent-planner.svg",
+            "/media/AGENT-WRITER.svg","/media/agent-writer.svg/extra","/media/../icons/agent-writer.svg",
+            "/media/%61gent-executor.svg","//media/agent-writer.svg","/media//agent-writer.svg",
+            "/media/nested/agent-writer.svg","/media/agent-writer.svg%00","/media/agent-writer.svg\\"] {
+            assert_eq!(classify("GET",path,None,false,false,0),None,"{path}");
+        }
     }
     #[test]
     fn physical_bounds_one_scaling_and_clipping() {
