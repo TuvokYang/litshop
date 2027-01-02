@@ -1,3 +1,4 @@
+import {bindComposerPopup} from './composer-popup.js';
 import {createEvidenceDialog,type EvidenceLoader} from './research-evidence-dialog.js';
 import {graphRevisionLabel} from './research-graph-records.js';
 import {renderRichContent} from './rich-content.js';
@@ -217,9 +218,11 @@ export class ResearchView {
   private documentPanel?:ArtifactTabPanel;
   private overlay?:'progress';
   private headerExpanded=true;
+  private renderedComposerScope?:string;
   private releaseStatsAnchor?:()=>void;
   private statsDialog?:ReturnType<typeof createApiStatisticsPanel>;
   private activeTab:'work'|'activity'='work';
+  private popupBinding?:ReturnType<typeof bindComposerPopup>;
   private panel?:'policy'|'usage'|'agent'|'model'|'thinking'|'queue'|'context'|'quota'|'balance'|'capabilities';
   private drafts=new Map<string,string>();
   private request=0;
@@ -257,13 +260,13 @@ export class ResearchView {
   }
   applyHostMessage(raw:unknown):boolean {
     const m=decodeHostMessage(raw);if(!m)return false;
-    if(m.type==='research.clear'){this.evidenceDialog?.dispose();this.evidenceDialog=undefined;this.cardDetails?.invalidate();this.documentPanel?.clear();this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;this.snapshot=undefined;this.bindNativeReadSelection();this.overlay=undefined;this.panel=undefined;this.closeStatistics(false);this.root.replaceChildren();return true}
+    if(m.type==='research.clear'){this.popupBinding?.dispose();this.popupBinding=undefined;this.renderedComposerScope=undefined;this.evidenceDialog?.dispose();this.evidenceDialog=undefined;this.cardDetails?.invalidate();this.documentPanel?.clear();this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;this.snapshot=undefined;this.bindNativeReadSelection();this.overlay=undefined;this.panel=undefined;this.closeStatistics(false);this.root.replaceChildren();return true}
     const old=this.snapshot,s=m.snapshot;
     if(old&&old.projectId===s.projectId&&old.taskId===s.taskId&&s.revision<=old.revision)return false;
     if(old&&old.projectId===s.projectId&&old.progress?.projectGeneration===s.progress?.projectGeneration&&old.progress?.selection==='project'&&s.progress?.selection==='project'){this.evidenceDialog?.invalidate();}
     else{this.evidenceDialog?.dispose();this.evidenceDialog=undefined;}
     this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;
-    if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId){this.overlay=undefined;this.panel=undefined;this.headerExpanded=true;this.closeStatistics(false);this.activeTab='work'}
+    if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId||old.progress?.projectGeneration!==s.progress?.projectGeneration){this.overlay=undefined;this.panel=undefined;this.headerExpanded=true;this.closeStatistics(false);this.activeTab='work'}
     const key=this.key(s),pending=this.pendingSubmissions.get(key);
     if(pending&&s.submissionResult?.requestId===pending.requestId){
       if(s.submissionResult.accepted&&this.drafts.get(key)===pending.text)this.drafts.delete(key);
@@ -335,7 +338,29 @@ export class ResearchView {
   }
   private glyph(name:string){const img=el('img','glyph');img.alt='';img.setAttribute('aria-hidden','true');img.src=new URL(name+'.svg',this.iconBase).href;return img}
   private iconButton(name:string,label:string,action:()=>void,disabled=false){const b=button('','iconbtn',action);b.title=label;b.setAttribute('aria-label',label);b.disabled=disabled;b.append(this.glyph(name));return b}
-  private toggle(panel:typeof this.panel){this.panel=this.panel===panel?undefined:panel;this.render()}
+  private toggle(panel:typeof this.panel){
+    if(this.panel===panel&&this.popupBinding){this.popupBinding.close(true);return}
+    this.panel=panel;this.render();
+    this.root.querySelector<HTMLButtonElement>('.composer-shell button[aria-expanded="true"]')?.focus({preventScroll:true});
+  }
+  private bindPopup(){
+    this.popupBinding?.dispose();this.popupBinding=undefined;
+    const shell=this.root.querySelector<HTMLElement>('.composer-shell'),trigger=shell?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]');
+    const popup=trigger?.parentElement?.querySelector<HTMLElement>(':scope > .popup');
+    if(shell&&trigger&&popup)this.popupBinding=bindComposerPopup(shell,trigger,popup,()=>{this.panel=undefined;this.popupBinding=undefined});
+    else this.panel=undefined;
+  }
+  private popupHadFocus(scope:string){
+    if(this.renderedComposerScope!==scope||!this.panel)return false;
+    const active=this.root.ownerDocument.activeElement;
+    const trigger=this.root.querySelector<HTMLButtonElement>('.composer-shell button[aria-expanded="true"]');
+    return !!trigger&&(trigger===active||!!trigger.parentElement?.querySelector(':scope > .popup')?.contains(active));
+  }
+  private restorePopupFocus(hadFocus:boolean){
+    // A new host revision can replace a sensitive action; return focus to
+    // the local opener, never to whatever action is now at the old index.
+    if(hadFocus&&!this.statsDialog?.open)this.root.querySelector<HTMLButtonElement>('.composer-shell button[aria-expanded="true"]:not(:disabled)')?.focus({preventScroll:true});
+  }
   private switchOverlay(overlay:typeof this.overlay){this.overlay=this.overlay===overlay?undefined:overlay;this.closeStatistics(false);this.render()}
   private ring(used:number,total:number,mini=true){const r=el('span',mini?'ring mini-ring':'ring');r.style.setProperty('--used',Math.max(0,Math.min(100,total?used/total*100:0))+'%');return r}
   private todoCounts(s:TodoChromeSnapshot):ProgressCounts {
@@ -493,8 +518,6 @@ export class ResearchView {
           e.preventDefault();
           const target=e.key==='Home'?0:e.key==='End'?names.length-1:(index+(e.key==='ArrowRight'?1:names.length-1))%names.length;
           select(target);controls[target]?.focus();
-        }else if(e.key==='Escape'){
-          e.stopPropagation();this.panel=undefined;this.render();this.root.querySelector<HTMLButtonElement>('.composer-capability-button')?.focus();
         }
       };
       controls.push(tab);tabs.append(tab);
@@ -540,11 +563,12 @@ export class ResearchView {
     const hint=el('span','composer-hint',owner?owner.statusHint:!enabled?'只读':s.canSend?'Ctrl+Enter 发送':'');actions.append(hint,el('span','spacer'));
     const nativeOp=()=>owner&&live()?owner.operation(input.value):undefined;
     let nativeSubmitted=!!owner&&this.nativeComposerSubmitted===owner.identity;
-    const submit=(when?:'next_turn'|'after_completion')=>{const text=input.value;
-      if(owner){if(when||nativeSubmitted||!live())return;const op=nativeOp();if(!op)return;nativeSubmitted=true;this.nativeComposerSubmitted=owner.identity;this.panel=undefined;
+    let composing=false;input.addEventListener?.('compositionstart',()=>{composing=true});input.addEventListener?.('compositionend',()=>{composing=false});
+    const submit=(when?:'next_turn'|'after_completion')=>{if(composing)return;const text=input.value;
+      if(owner){if(when||nativeSubmitted||!live())return;const op=nativeOp();if(!op)return;nativeSubmitted=true;this.nativeComposerSubmitted=owner.identity;this.popupBinding?.close();this.panel=undefined;
         owner.onDraft(op==='newtask'?'/newtask':text);owner.onIntent(op,op==='send'?text:undefined);send.disabled=true;return}
       if(!live()||!text.trim()||this.pendingSubmissions.has(key)||(!when&&!s.canSend)||(when&&!s.queueModes.includes(when)))return;
-      this.drafts.set(key,text);this.panel=undefined;
+      this.drafts.set(key,text);this.popupBinding?.close();this.panel=undefined;
       this.intent({kind:'submit',text,...(when?{when}:{})},requestId=>this.pendingSubmissions.set(key,{requestId,text}));send.disabled=!s.canStop;if(queueWrap)queueWrap.hidden=true;
     };
     let queueWrap:HTMLDivElement|undefined;
@@ -566,7 +590,7 @@ export class ResearchView {
     input.oninput=()=>{if(owner){if(owner.isCurrent()&&!input.readOnly){owner.onDraft(input.value);resize();updateNative()}return}if(!live())return;this.drafts.set(key,input.value);resize();send.disabled=canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key));if(queueWrap)queueWrap.hidden=!input.value.trim()||this.pendingSubmissions.has(key);
       if(contextEnabled&&input.value.endsWith('@')&&this.panel!=='context'){this.panel='context';this.render()}
     };
-    input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&live()&&(owner?!!nativeOp():s.canSend)){e.preventDefault();submit()}if(e.key==='Escape'&&this.panel){this.panel=undefined;this.render()}};
+    input.onkeydown=e=>{if(!composing&&!e.isComposing&&e.keyCode!==229&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'&&live()&&(owner?!!nativeOp():s.canSend)){e.preventDefault();submit()}};
     comp.append(input,actions);shell.append(comp);
     const bar=el('div','composer-toolbar'),left=el('div','toolbar-left');
     const stat=enabled?s.stats:undefined;
@@ -596,10 +620,11 @@ export class ResearchView {
   /** Preserve the top-layer dialog and its controls across background RPC updates.
    * Removing and reinserting a dialog would silently release native modality. */
   private replaceView(content:HTMLElement){
+    this.popupBinding?.dispose();this.popupBinding=undefined;
     const d=this.statsDialog;
-    if(!d?.open||d.parentElement!==this.root){this.releaseStatsAnchor?.();this.releaseStatsAnchor=undefined;this.statsDialog=undefined;this.root.replaceChildren(content);return}
+    if(!d?.open||d.parentElement!==this.root){this.releaseStatsAnchor?.();this.releaseStatsAnchor=undefined;this.statsDialog=undefined;this.root.replaceChildren(content);this.bindPopup();return}
     for(const n of Array.from(this.root.children))if(n!==d)n.remove();
-    this.root.insertBefore(content,d);
+    this.root.insertBefore(content,d);this.bindPopup();
     this.releaseStatsAnchor?.();this.releaseStatsAnchor=anchorApiStatistics(d,content.querySelector('.conversation-pane'));
     const h=this.coordinator?this.coordinatorHistory:this.taskHistory;
     d.updateHistory(h?.availability==='available'?h.turns:[],h?.hasMore)
@@ -666,7 +691,7 @@ export class ResearchView {
   }
   private coordinatorRender(c:CoordinatorSnapshot){
     const main=c.main;if(!main)return;
-    const oldInput=this.root.querySelector('textarea'),focused=document.activeElement===oldInput,caret=focused?oldInput?.selectionStart:undefined,oldScroll=this.root.querySelector('.conversation'),bottom=!oldScroll||oldScroll.scrollHeight-oldScroll.scrollTop-oldScroll.clientHeight<64;
+    const scope='main/'+c.projectId+'/'+c.generation+'/'+main.conversationId,oldInput=this.root.querySelector('textarea'),popupFocused=this.popupHadFocus(scope),focused=this.renderedComposerScope===scope&&oldInput!==null&&document.activeElement===oldInput,selection=focused?[oldInput.selectionStart,oldInput.selectionEnd,oldInput.selectionDirection] as const:undefined,oldScroll=this.root.querySelector('.conversation'),bottom=!oldScroll||oldScroll.scrollHeight-oldScroll.scrollTop-oldScroll.clientHeight<64;
     const v=el('div','mock-chat research-view');const title=main.title??main.name;
     const presentation:Omit<ResearchSnapshot,'status'>={projectId:c.projectId,taskId:main.conversationId,revision:c.viewRevision,taskTitle:title,role:'coordinator',todos:main.todos,messages:[],attachments:[],queueModes:[],queue:[],canSend:false,canStop:false,canAttach:false};
     // The scope is a recorded main conversation, not a child TaskState.
@@ -676,13 +701,13 @@ export class ResearchView {
     const pane=el('div','conversation-pane'),conversation=el('div','conversation');conversation.setAttribute('role','log');
     if(this.activeTab==='activity'){const entry=el('section','recorded-progress');const phase={reserved:'已保留',active:'已记录活动',closed:'已关闭',interrupted:'已中断'}[main.phase];entry.append(el('span','projection-label',phase));if(main.todos.length)entry.append(this.todoOverlay(presentation,true,main.todoCounts));conversation.append(entry)}
     if(this.activeTab==='work'){if(this.coordinatorHistory)this.mountRecordedHistory(pane,conversation,this.coordinatorHistory,false);else this.handoffRows(conversation)}
-    pane.prepend(conversation);if(this.overlay==='progress'&&main.todos.length)pane.append(this.todoOverlay(presentation,false,main.todoCounts));v.append(pane,this.mainComposer(presentation));this.replaceView(v);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(focused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}});
+    pane.prepend(conversation);if(this.overlay==='progress'&&main.todos.length)pane.append(this.todoOverlay(presentation,false,main.todoCounts));v.append(pane,this.mainComposer(presentation));this.replaceView(v);this.renderedComposerScope=scope;if(selection){const input=v.querySelector('textarea');input?.focus({preventScroll:true});input?.setSelectionRange(...selection)}else this.restorePopupFocus(popupFocused);requestAnimationFrame(()=>{if(v.isConnected&&this.coordinator===c)conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0});
   }
   private render(){
     if(this.nativeChromeRender){this.nativeChromeRender();return}this.cardDetails?.close();if(this.coordinator){this.coordinatorRender(this.coordinator);return}
     const s=this.snapshot;if(!s)return;
-    const oldInput=this.root.querySelector('textarea');const wasFocused=document.activeElement===oldInput;
-    const caret=wasFocused?oldInput?.selectionStart:undefined;const oldScroll=this.root.querySelector('.conversation');const bottom=!oldScroll||oldScroll.scrollHeight-oldScroll.scrollTop-oldScroll.clientHeight<64;
+    const scope='task/'+s.projectId+'/'+(s.progress?.projectGeneration??'')+'/'+s.taskId,oldInput=this.root.querySelector('textarea'),popupFocused=this.popupHadFocus(scope);const wasFocused=this.renderedComposerScope===scope&&oldInput!==null&&document.activeElement===oldInput;
+    const selection=wasFocused?[oldInput.selectionStart,oldInput.selectionEnd,oldInput.selectionDirection] as const:undefined;const oldScroll=this.root.querySelector('.conversation');const bottom=!oldScroll||oldScroll.scrollHeight-oldScroll.scrollTop-oldScroll.clientHeight<64;
     const view=el('div','mock-chat research-view');const {head,counts}=this.taskHeader(s);view.append(head);
     if(s.progress){const tabs=el('div','research-work-tabs');tabs.setAttribute('role','tablist');for(const [key,label] of [['work','工作'],['activity','活动']] as const){const tab=button(label,'research-work-tab',()=>{this.activeTab=key;this.overlay=undefined;this.closeStatistics(false);this.render()});tab.setAttribute('role','tab');tab.setAttribute('aria-selected',String(this.activeTab===key));tabs.append(tab)}view.append(tabs)}
     const pane=el('div','conversation-pane');
@@ -698,6 +723,6 @@ export class ResearchView {
     if(this.activeTab==='work'){const artifacts=this.artifacts(s);if(artifacts)conversation.append(artifacts);const permission=this.permissionCard(s);if(permission)conversation.append(permission)}
     if(this.activeTab==='work'){if(this.taskHistory)this.mountRecordedHistory(pane,conversation,this.taskHistory,true);else this.handoffRows(conversation)}pane.prepend(conversation);if(this.overlay==='progress'&&(s.todos.length||counts.total>0))pane.append(this.todoOverlay(s));view.append(pane);
     if(s.queue.length){const queue=el('div','queuepanel');for(const q of s.queue){const row=el('div','queue-row');row.append(el('small','',q.when==='next_turn'?'下一轮':'完成后'),el('span','queued-text',q.text),this.iconButton('close','移除排队',()=>this.intent({kind:'remove_queue',entryId:q.id})));queue.append(row)}view.append(queue)}
-    view.append(this.mainComposer(s));if(this.documentPanel?.available){const workspace=el('div','research-with-artifact-panel');workspace.append(view,this.documentPanel.element);this.replaceView(workspace)}else this.replaceView(view);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(wasFocused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}})
+    view.append(this.mainComposer(s));if(this.documentPanel?.available){const workspace=el('div','research-with-artifact-panel');workspace.append(view,this.documentPanel.element);this.replaceView(workspace)}else this.replaceView(view);this.renderedComposerScope=scope;if(selection){const input=view.querySelector('textarea');input?.focus({preventScroll:true});input?.setSelectionRange(...selection)}else this.restorePopupFocus(popupFocused);requestAnimationFrame(()=>{if(view.isConnected&&this.snapshot===s)conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0})
   }
 }

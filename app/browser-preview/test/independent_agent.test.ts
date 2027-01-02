@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {mkdtemp,realpath,rm,lstat,readdir,mkdir,writeFile,readFile} from 'node:fs/promises';
-import {openIndependentAgentPreview} from '../src/independent_agent_server';
+import {openIndependentAgentPreview,loadIndependentPreviewAssets} from '../src/independent_agent_server';
 import {verifyIndependentFixtureLaunch} from '../../vscode/src/independent_agent_client';
 import {decodeIndependentFixtureControl,decodeIndependentFixtureView,type IndependentFixtureView,type IndependentFixtureControl} from '../../../ui/webview/src/independent-agent-contract';
 const daemon=process.env.LITSHOP_PREVIEW_TEST_DAEMON,assets=path.resolve(__dirname,'../../../ui/webview/dist');
@@ -14,6 +14,14 @@ test('ordinary fixture wire rejects unscoped fields and noncanonical input',()=>
  const v={viewId:randomUUID(),operation:'send',text:'中文'};
  assert(decodeIndependentFixtureControl(v));
  for(const bad of [{...v,profileId:randomUUID()},{...v,argv:['run']},{...v,text:'测'.repeat(1366)},{...v,operation:'stop'},{...v,text:'\u0001'},{...v,viewId:'not-an-id'}])assert.equal(decodeIndependentFixtureControl(bad),undefined);
+});
+test('Independent preview loads the exact complete ESM asset closure without unrelated files',async()=>{
+ const loaded=await loadIndependentPreviewAssets(assets),seen=new Set<string>(),pending=['independent-agent-preview.js'];
+ while(pending.length){const name=pending.pop()!;if(seen.has(name))continue;seen.add(name);
+  const asset=loaded.get('/'+name);assert(asset,'Missing module '+name);assert.equal(asset.type,'text/javascript; charset=utf-8');
+  for(const match of asset.bytes.toString('utf8').matchAll(/(?:from|import)\s*['"]\.\/([A-Za-z0-9_-]+\.js)['"]/g))pending.push(match[1]);
+ }
+ assert(seen.has('composer-popup.js')&&seen.has('research-evidence-dialog.js'));assert(!loaded.has('/package.json')&&!loaded.has('/browser.js'));
 });
 function request(port:number,route:string,method='GET',headers:Record<string,string>={},data?:string){
  return new Promise<{status:number;headers:http.IncomingHttpHeaders;body:string}>((resolve,reject)=>{const req=http.request({hostname:'127.0.0.1',port,path:route,method,headers},res=>{const chunks:Buffer[]=[];res.on('data',b=>chunks.push(b));res.on('end',()=>resolve({status:res.statusCode!,headers:res.headers,body:Buffer.concat(chunks).toString('utf8')}))});req.on('error',reject);req.end(data)})

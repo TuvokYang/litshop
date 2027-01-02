@@ -9,8 +9,8 @@ import {boardSequence,decodeBoardEventBatch,type BoardEventBatch} from './resear
 import {decodeHandoffHistory,decodeHandoffDetail,sameHandoffQuery,matchHandoffDetail,type HandoffHistory,type HandoffQuery,type HandoffDetailQuery} from './handoff-presentation.js';
 import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery} from './task-card-details.js';
 import {decodeNativeAgentSettingsReadOnlySnapshot,type SettingsSnapshot} from './agent-settings-contract.js';
-export interface BrowserCapabilities {version:1;readOnly:true;library:true;researchProgress:boolean;libraryPagination?:true;researchPagination?:true;sealedResearchResultList?:true;independentChatRead?:true;independentChatCreate?:true;researchProgressEvents?:true;researchTaskDetails?:true;researchCoordinatorProgress?:true;researchCoordinatorHistory?:true;researchTaskHistory?:true;researchHandoffHistory?:true;researchBoardSignals?:true;researchEvidence?:true;researchProgressCoordinatorEvents?:true;agentSettingsRead?:true}
-export interface LibraryPage {items:LibraryItemSummary[];hasMore:boolean;nextToken?:string}
+export interface BrowserCapabilities {version:1;readOnly:true;library:true;researchProgress:boolean;libraryMetadataSearch?:true;libraryPageRestore?:true;libraryPagination?:true;researchPagination?:true;sealedResearchResultList?:true;independentChatRead?:true;independentChatCreate?:true;researchProgressEvents?:true;researchTaskDetails?:true;researchCoordinatorProgress?:true;researchCoordinatorHistory?:true;researchTaskHistory?:true;researchHandoffHistory?:true;researchBoardSignals?:true;researchEvidence?:true;researchProgressCoordinatorEvents?:true;agentSettingsRead?:true}
+export interface LibraryPage {items:LibraryItemSummary[];hasMore:boolean;nextToken?:string;query?:string;restoreToken?:string}
 export interface SealedResultLibraryPage extends LibraryPage {examined:number;unverified:number;nextToken?:string}
 export interface ResearchProject {id:string;name:string;generation:string}
 export interface ProjectPage {projects:ResearchProject[];hasMore:boolean;nextToken?:string}
@@ -31,8 +31,8 @@ export interface IndependentChatCursor {messageIndex:number;byteOffset:number}
 export interface IndependentChatChunk extends IndependentChatCursor {human:boolean;text:string;messageComplete:boolean}
 export interface IndependentChatHistory {summary:IndependentChatSummary;chunks:IndependentChatChunk[];next?:IndependentChatCursor}
 export interface AssetsVersion {version:1;cssRevision:string;jsRevision:string}
-export type PreviewSelection={mode:'library';itemId?:string;sealedResults?:true}|{mode:'research';projectId?:string;taskId?:string;coordinatorId?:string;chatId?:string};
-type Route='capabilities'|'library'|'library/page'|'library/results'|'library/results/page'|'library/select'|'research'|'research/page'|'research/select'|'research/task'|'research/task-details'|'research/evidence'|'research/events'|'research/coordinator'|'research/coordinator-history'|'research/task-history'|'research/handoffs'|'research/handoff-detail'|'chats'|'chats/page'|'chats/read'|'chats/create'|'clear'|'assets-version'|'agent/settings';
+export type PreviewSelection={mode:'library';itemId?:string;sealedResults?:true;restoreToken?:string}|{mode:'research';projectId?:string;taskId?:string;coordinatorId?:string;chatId?:string};
+type Route='capabilities'|'library'|'library/search'|'library/page'|'library/restore'|'library/results'|'library/results/page'|'library/select'|'research'|'research/page'|'research/select'|'research/task'|'research/task-details'|'research/evidence'|'research/events'|'research/coordinator'|'research/coordinator-history'|'research/task-history'|'research/handoffs'|'research/handoff-detail'|'chats'|'chats/page'|'chats/read'|'chats/create'|'clear'|'assets-version'|'agent/settings';
 const record=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const text=(x:unknown):x is string=>typeof x==='string'&&x.length<=8192&&!x.includes('\0');
 const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(x)&&x!=='00000000-0000-0000-0000-000000000000';
@@ -41,7 +41,7 @@ const hash=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x
 // snapshot, transcript, metadata, file path, credentials, generation or hash.
 export function parsePreviewSelection(raw:unknown):PreviewSelection|undefined{
  if(!record(raw))return undefined;
- if(raw.mode==='library'&&Object.keys(raw).every(k=>k==='mode'||k==='itemId'||k==='sealedResults')&&(raw.itemId===undefined||uuid(raw.itemId))&&(raw.sealedResults===undefined||raw.sealedResults===true))return {mode:'library',...(raw.itemId?{itemId:raw.itemId}:{}),...(raw.sealedResults?{sealedResults:true}:{})};
+ if(raw.mode==='library'&&Object.keys(raw).every(k=>k==='mode'||k==='itemId'||k==='sealedResults'||k==='restoreToken')&&(raw.restoreToken===undefined||uuid(raw.restoreToken)&&raw.sealedResults===undefined)&&(raw.itemId===undefined||uuid(raw.itemId))&&(raw.sealedResults===undefined||raw.sealedResults===true))return {mode:'library',...(raw.itemId?{itemId:raw.itemId}:{}),...(raw.sealedResults?{sealedResults:true}:{}),...(uuid(raw.restoreToken)?{restoreToken:raw.restoreToken}:{})};
  if(raw.mode==='research'&&Object.keys(raw).every(k=>k==='mode'||k==='chatId')&&uuid(raw.chatId))return {mode:'research',chatId:raw.chatId};
  if(raw.mode==='research'&&Object.keys(raw).every(k=>k==='mode'||k==='projectId'||k==='taskId'||k==='coordinatorId')&&(raw.projectId===undefined||uuid(raw.projectId))&&(raw.taskId===undefined||(uuid(raw.projectId)&&uuid(raw.taskId)))&&(raw.coordinatorId===undefined||(raw.taskId===undefined&&uuid(raw.projectId)&&uuid(raw.coordinatorId)&&raw.coordinatorId!==raw.projectId)))return {mode:'research',...(raw.projectId?{projectId:raw.projectId}:{}),...(raw.taskId?{taskId:raw.taskId}:{}),...(raw.coordinatorId?{coordinatorId:raw.coordinatorId}:{})};
  return undefined;
@@ -56,7 +56,7 @@ export function refreshedStylesheet(href:string,base:string,revision:string):str
  }catch{return undefined}
 }
 const positiveInt=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>0;
-type PreviewErrorCode='transport'|'http-stale'|'http-unavailable'|'projection'|'too-large'|'invalid-json';
+type PreviewErrorCode='library-reload-reset'|'transport'|'http-stale'|'http-unavailable'|'projection'|'too-large'|'invalid-json';
 class PreviewError extends Error {constructor(readonly code:PreviewErrorCode){super(code)}}
 export function previewErrorCategory(error:unknown):PreviewErrorCode|'unexpected'{return error instanceof PreviewError?error.code:'unexpected'}
 function demand(ok:unknown):asserts ok {if(!ok)throw new PreviewError('projection')}
@@ -123,9 +123,9 @@ export class BrowserReadHost {
   this.nativeTaskReadFence=fence;return ()=>{if(this.nativeTaskReadFence===fence)this.nativeTaskReadFence=undefined}
  }
  private async request(route:Route,body?:Record<string,string|number>,signal?:AbortSignal):Promise<unknown>{
-  if(this.hostMode==='native-read'&&(route==='chats/create'||route==='assets-version'))throw new PreviewError('projection');
+  if(this.hostMode==='native-read'&&(route==='chats/create'||route==='assets-version'||route==='library/search'||route==='library/restore'))throw new PreviewError('projection');
   if(route==='agent/settings'&&(!this.canReadAgentSettings()||body!==undefined||signal?.aborted))throw new PreviewError('projection');
-  if((route==='library/page'||route==='research/page')&&this.hostMode!=='native-read')throw new PreviewError('projection');
+  if(route==='research/page'&&this.hostMode!=='native-read')throw new PreviewError('projection');
   const taskFence=this.hostMode==='native-read'&&route!=='capabilities'?this.nativeTaskReadFence:undefined;
   const taskRead=taskFence?.();if(taskFence&&!taskRead)throw new PreviewError('http-stale');
   const timeout=AbortSignal.timeout(20_000);const combined=signal?AbortSignal.any([signal,timeout]):timeout;
@@ -144,11 +144,11 @@ export class BrowserReadHost {
   // A new actual capability query retires the old settings read permit,
   // including errors/abort and out-of-order capability responses.
   const settingsProbe={};this.settingsCapabilityProbe=settingsProbe;this.settingsReadPermit=undefined;
-  const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean'&&(this.hostMode!=='native-read'||!Object.hasOwn(value,'independentChatCreate')));demand(value.libraryPagination===undefined||this.hostMode==='native-read'&&value.libraryPagination===true);demand(value.researchPagination===undefined||this.hostMode==='native-read'&&value.researchPagination===true);demand(value.sealedResearchResultList===undefined||value.sealedResearchResultList===true);demand(value.researchProgressEvents===undefined||value.researchProgressEvents===true&&value.researchProgress===true);demand(value.researchCoordinatorProgress===undefined||value.researchCoordinatorProgress===true&&value.researchProgress===true);demand(value.researchTaskDetails===undefined||value.researchTaskDetails===true&&value.researchProgress===true);demand(value.researchCoordinatorHistory===undefined||value.researchCoordinatorHistory===true&&value.researchCoordinatorProgress===true);demand(value.researchProgressCoordinatorEvents===undefined||value.researchProgressCoordinatorEvents===true&&value.researchCoordinatorProgress===true&&value.researchProgressEvents===true);demand(value.researchHandoffHistory===undefined||value.researchHandoffHistory===true&&value.researchProgress===true);demand(value.researchEvidence===undefined||value.researchEvidence===true&&value.researchProgress===true);demand(value.researchBoardSignals===undefined||value.researchBoardSignals===true&&value.researchHandoffHistory===true&&value.researchProgressEvents===true);demand(value.researchTaskHistory===undefined||value.researchTaskHistory===true&&value.researchProgress===true);demand(value.independentChatRead===undefined||value.independentChatRead===true);demand(value.independentChatCreate===undefined||value.independentChatCreate===true&&value.independentChatRead===true);
+  const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean'&&(this.hostMode!=='native-read'||!Object.hasOwn(value,'independentChatCreate')));demand(value.libraryMetadataSearch===undefined||this.hostMode==='browser-preview'&&value.libraryMetadataSearch===true);demand(value.libraryPageRestore===undefined||this.hostMode==='browser-preview'&&value.libraryPageRestore===true);demand(value.libraryPagination===undefined||this.hostMode==='native-read'&&value.libraryPagination===true);demand(value.researchPagination===undefined||this.hostMode==='native-read'&&value.researchPagination===true);demand(value.sealedResearchResultList===undefined||value.sealedResearchResultList===true);demand(value.researchProgressEvents===undefined||value.researchProgressEvents===true&&value.researchProgress===true);demand(value.researchCoordinatorProgress===undefined||value.researchCoordinatorProgress===true&&value.researchProgress===true);demand(value.researchTaskDetails===undefined||value.researchTaskDetails===true&&value.researchProgress===true);demand(value.researchCoordinatorHistory===undefined||value.researchCoordinatorHistory===true&&value.researchCoordinatorProgress===true);demand(value.researchProgressCoordinatorEvents===undefined||value.researchProgressCoordinatorEvents===true&&value.researchCoordinatorProgress===true&&value.researchProgressEvents===true);demand(value.researchHandoffHistory===undefined||value.researchHandoffHistory===true&&value.researchProgress===true);demand(value.researchEvidence===undefined||value.researchEvidence===true&&value.researchProgress===true);demand(value.researchBoardSignals===undefined||value.researchBoardSignals===true&&value.researchHandoffHistory===true&&value.researchProgressEvents===true);demand(value.researchTaskHistory===undefined||value.researchTaskHistory===true&&value.researchProgress===true);demand(value.independentChatRead===undefined||value.independentChatRead===true);demand(value.independentChatCreate===undefined||value.independentChatCreate===true&&value.independentChatRead===true);
   demand(value.agentSettingsRead===undefined||value.agentSettingsRead===true&&this.hostMode==='native-read');
   const settingsRead=value.agentSettingsRead===true&&this.settingsCapabilityProbe===settingsProbe&&!signal?.aborted;
   if(settingsRead)this.settingsReadPermit=settingsProbe;
-  return this.capabilitiesValue={version:1,readOnly:true,library:true,researchProgress:value.researchProgress,...(settingsRead?{agentSettingsRead:true as const}:{}),...(value.libraryPagination===true?{libraryPagination:true as const}:{}),...(value.researchPagination===true?{researchPagination:true as const}:{}),...(value.sealedResearchResultList===true?{sealedResearchResultList:true as const}:{}),...(value.independentChatRead===true?{independentChatRead:true as const}:{}),...(value.independentChatCreate===true?{independentChatCreate:true as const}:{}),...(value.researchProgressEvents===true?{researchProgressEvents:true as const}:{}),...(value.researchTaskDetails===true?{researchTaskDetails:true as const}:{}),...(value.researchCoordinatorProgress===true?{researchCoordinatorProgress:true as const}:{}),...(value.researchCoordinatorHistory===true?{researchCoordinatorHistory:true as const}:{}),...(value.researchTaskHistory===true?{researchTaskHistory:true as const}:{}),...(value.researchHandoffHistory===true?{researchHandoffHistory:true as const}:{}),...(value.researchBoardSignals===true?{researchBoardSignals:true as const}:{}),...(value.researchEvidence===true?{researchEvidence:true as const}:{}),...(value.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true as const}:{})};
+  return this.capabilitiesValue={version:1,readOnly:true,library:true,researchProgress:value.researchProgress,...(settingsRead?{agentSettingsRead:true as const}:{}),...(value.libraryMetadataSearch===true?{libraryMetadataSearch:true as const}:{}),...(value.libraryPageRestore===true?{libraryPageRestore:true as const}:{}),...(value.libraryPagination===true?{libraryPagination:true as const}:{}),...(value.researchPagination===true?{researchPagination:true as const}:{}),...(value.sealedResearchResultList===true?{sealedResearchResultList:true as const}:{}),...(value.independentChatRead===true?{independentChatRead:true as const}:{}),...(value.independentChatCreate===true?{independentChatCreate:true as const}:{}),...(value.researchProgressEvents===true?{researchProgressEvents:true as const}:{}),...(value.researchTaskDetails===true?{researchTaskDetails:true as const}:{}),...(value.researchCoordinatorProgress===true?{researchCoordinatorProgress:true as const}:{}),...(value.researchCoordinatorHistory===true?{researchCoordinatorHistory:true as const}:{}),...(value.researchTaskHistory===true?{researchTaskHistory:true as const}:{}),...(value.researchHandoffHistory===true?{researchHandoffHistory:true as const}:{}),...(value.researchBoardSignals===true?{researchBoardSignals:true as const}:{}),...(value.researchEvidence===true?{researchEvidence:true as const}:{}),...(value.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true as const}:{})};
  }
  /** Only a current actual native capability can offer this closed read.
   * Presentation cannot choose a path, arbitrary route, write or launch. */
@@ -182,8 +182,7 @@ export class BrowserReadHost {
   }
   demand(raw.nextToken===undefined&&token===undefined);return undefined;
  }
- async library(signal?:AbortSignal):Promise<LibraryPage>{return this.readLibraryPage(undefined,signal)}
- async libraryPage(token:string,signal?:AbortSignal):Promise<LibraryPage>{return this.readLibraryPage(token,signal)}
+ async libraryPage(token:string,signal?:AbortSignal):Promise<LibraryPage>{demand(this.hostMode==='native-read');return this.readLibraryPage(token,signal)}
  private async readLibraryPage(token:string|undefined,signal?:AbortSignal):Promise<LibraryPage>{
   const epoch=this.beginIndexPage('library',token),native=this.hostMode==='native-read'&&this.capabilitiesValue?.libraryPagination===true;
   const raw=await this.request(token===undefined?'library':'library/page',token===undefined?undefined:{token},signal);
@@ -191,6 +190,24 @@ export class BrowserReadHost {
   const items:LibraryItemSummary[]=raw.items.map(value=>{demand(record(value)&&uuid(value.id)&&text(value.title)&&isItemRevision(value.revision)&&(!native||exactKeys(value,['id','title','revision'])));return {id:value.id,title:value.title,revision:value.revision}});
   demand(new Set(items.map(x=>x.id)).size===items.length);
   const nextToken=this.finishIndexPage('library',epoch,raw,token);return {items,hasMore:raw.hasMore,...(nextToken?{nextToken}:{})};
+ }
+ async library(signal?:AbortSignal,token?:string,query?:string):Promise<LibraryPage>{
+  if(this.hostMode==='native-read'){demand(query===undefined);return this.readLibraryPage(token,signal)}
+  demand(token===undefined||uuid(token));
+  demand(query===undefined||this.capabilitiesValue?.libraryMetadataSearch===true&&typeof query==='string'&&query.trim()===query&&query.length>0&&!query.includes('\0')&&new TextEncoder().encode(query).length<=4096);
+  const raw=await this.request(token!==undefined?'library/page':query!==undefined?'library/search':'library',token!==undefined?{token}:query!==undefined?{query}:undefined,signal);
+  return this.decodeLibraryPage(raw,token,query,false);
+ }
+ async restoreLibrary(token:string,signal?:AbortSignal):Promise<LibraryPage>{
+  demand(this.hostMode==='browser-preview'&&this.capabilitiesValue?.libraryPageRestore===true&&uuid(token));
+  return this.decodeLibraryPage(await this.request('library/restore',{token},signal),token,undefined,true);
+ }
+ private decodeLibraryPage(raw:unknown,token:string|undefined,query:string|undefined,restoring:boolean):LibraryPage{
+  demand(record(raw));
+  if(restoring){demand(raw.query===undefined||this.capabilitiesValue?.libraryMetadataSearch===true&&typeof raw.query==='string'&&raw.query.trim()===raw.query&&raw.query.length>0&&!raw.query.includes('\0')&&bytes(raw.query)<=4096);query=raw.query as string|undefined;}
+  demand(exactKeys(raw,['items','hasMore'],['nextToken','query','restoreToken'])&&raw.query===query&&Array.isArray(raw.items)&&raw.items.length<=64&&typeof raw.hasMore==='boolean'&&raw.hasMore===(raw.nextToken!==undefined)&&(!raw.hasMore||raw.items.length===64)&&(raw.nextToken===undefined||uuid(raw.nextToken)&&raw.nextToken!==token)&&(this.capabilitiesValue?.libraryPageRestore===true?uuid(raw.restoreToken)&&raw.restoreToken!==token&&raw.restoreToken!==raw.nextToken:raw.restoreToken===undefined));
+  const items:LibraryItemSummary[]=raw.items.map(value=>{demand(record(value)&&uuid(value.id)&&text(value.title)&&isItemRevision(value.revision));return {id:value.id,title:value.title,revision:value.revision}});
+  demand(new Set(items.map(x=>x.id)).size===items.length);return {items,hasMore:raw.hasMore,...(raw.nextToken?{nextToken:raw.nextToken}:{}),...(query!==undefined?{query}:{}),...(uuid(raw.restoreToken)?{restoreToken:raw.restoreToken}:{})};
  }
  async sealedResults(token?:string,signal?:AbortSignal):Promise<SealedResultLibraryPage>{
   demand(this.capabilitiesValue?.sealedResearchResultList===true&&(token===undefined||uuid(token)));
@@ -203,7 +220,7 @@ export class BrowserReadHost {
  }
  async selectItem(item:LibraryItemSummary,signal?:AbortSignal,requireSealed=false):Promise<LibraryHostMessage>{
   demand(uuid(item.id)&&isItemRevision(item.revision));
-  const decoded=decodeLibraryHostMessage(await this.request('library/select',{itemId:item.id,revision:item.revision},signal));
+  const decoded=decodeLibraryHostMessage(await this.request('library/select',{itemId:item.id,revision:item.revision},signal),this.hostMode==='native-read');
   demand(decoded?.type==='library.snapshot'&&decoded.snapshot.detail?.summary.id===item.id&&decoded.snapshot.detail.summary.revision===item.revision&&decoded.snapshot.detail.summary.title===item.title&&!decoded.snapshot.canReviewMetadata&&!decoded.snapshot.detail.editable&&!decoded.snapshot.detail.manifestSha256&&(!requireSealed||!!decoded.snapshot.detail.researchResult)&&(decoded.snapshot.nativeReader===undefined||this.hostMode==='native-read'&&decoded.snapshot.mode==='detail'));
   return decoded;
  }

@@ -22,6 +22,12 @@ Open **/preview.html** (or /): it deliberately uses an explicitly labeled synthe
 
     EVIDENCE_DIR=/tmp/litshop-webview-proof node test/browser.mjs
 
+For the **complete browser interaction regression**, use the separate command:
+
+    CHROMIUM=/absolute/path/to/chromium EVIDENCE_DIR=/tmp/litshop-webview-proof npm run test:browser
+
+This runs every current interactive browser suite sequentially (settings, statistics, board, composer, handoff, independent and research native host entries, and sidebar), and fails if a suite fails or the browser cannot start. Each uses its own temporary fixture; this is separate from real litshopd RPC acceptance and physical GPUI testing. Never count Node-only tests as browser passes.
+
 The browser test starts its own independent loopback server and exercises progress overlay, input, authorization, responsive width, and the empty production entry. In the original build environment the Chromium wrapper had no executable (/usr/lib/chromium/chromium missing); Node tests were run, but the actual browser test must run on a machine with Chromium. No mock result is a claim of browser validation.
 
 ## Host boundary

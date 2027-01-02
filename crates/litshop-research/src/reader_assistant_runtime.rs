@@ -60,8 +60,7 @@ pub fn reader_profile_eligible(profile: &AgentProfile, purpose: ReaderAssistantK
         ReaderAssistantKind::Translation=>AgentRoleKind::Translator,
         ReaderAssistantKind::Conversation|ReaderAssistantKind::Summary=>AgentRoleKind::Assistant,
     };
-    profile.allows_role(role) && profile.cwd.is_none() && !profile.require_os_isolation
-        && profile.environment_refs.iter().all(|n| n.eq_ignore_ascii_case("CODEX_PATH"))
+    profile.reader_role_eligible(role)
 }
 /// Native owner-only review. Not a serializable credential or an RPC input.
 /// No profile is created or edited on the owner's behalf.

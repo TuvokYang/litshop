@@ -23,6 +23,8 @@ pub const LEFT_WIDTH: f32 = 200.;
 pub const INSPECTOR_WIDTH: f32 = 320.;
 
 const ASSETS: &[(&str, &[u8])] = &[
+    // Same confirmed WebView statistics glyph; do not redraw separate native artwork.
+    ("lit/icons/chart.svg", include_bytes!("../../../ui/webview/static/icons/chart.svg")),
     ("lit/icons/quick-assistant.svg", include_bytes!("design/icons/quick-assistant.svg")),
     ("lit/icons/agent-coordinator.svg", include_bytes!("design/icons/agent-coordinator.svg")),
     ("lit/icons/agent-translator.svg", include_bytes!("design/icons/agent-translator.svg")),
@@ -195,11 +197,11 @@ pub(super) fn tree_caret(id:impl Into<ElementId>,open:bool,color:u32,tip:SharedS
         .flex().items_center().justify_center().cursor_pointer()
         // Native GPUI assigns focus on mouse-down unless default is
         // prevented before its bubble handler. Click routing is separate;
-        // leave the keyboard Tab/Enter/Space path and its focus outline.
+        // leave the keyboard Tab/Enter/Space path and a neutral underline.
         .capture_any_mouse_down(|event,window,_|{
             if event.button==gpui::MouseButton::Left{window.blur();window.prevent_default();}
         })
-        .focus(|s|s.border_1().border_color(rgb(ACCENT)))
+        .focus(|s|s.border_b_1().border_color(rgb(MUTED)))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .child(icon(if open{"chevron-down"}else{"chevron-right"},color,14.))
 }
@@ -209,18 +211,25 @@ pub(super) fn tree_row_shell(active:bool)->Div{
         .bg(rgb(if active{SELECTED}else{SIDEBAR}))
         .hover(move|s|s.bg(rgb(if active{SELECTED}else{HOVER})))
 }
+/// Selection/hover belongs to the full row, not a blue focus rectangle
+/// on its title child. Mouse selection retains its neutral row fill. Keyboard
+/// focus is still distinguishable by text decoration without adding geometry.
+pub(super) fn tree_row_focus(row:Stateful<Div>)->Stateful<Div>{
+    row.capture_any_mouse_down(|event,window,_|{
+        if event.button==gpui::MouseButton::Left{window.blur();window.prevent_default();}
+    }).focus(|s|s.underline())
+}
 pub(super) fn tree_row_body(id:impl Into<ElementId>)->Stateful<Div>{
-    div().id(id).tab_index(0).h_full().flex_1().min_w_0()
-        .flex().items_center().gap_1().pr_1().cursor_pointer().text_sm()
-        .focus(|s|s.border_1().border_color(rgb(ACCENT)))
+    tree_row_focus(div().id(id).tab_index(0).h_full().flex_1().min_w_0()
+        .flex().items_center().gap_1().pr_1().cursor_pointer().text_sm())
 }
 /// A sidebar section header is itself a single keyboard-operable disclosure;
 /// actions like Add/Reset are separate siblings, never nested click handlers.
 pub(super) fn section_title(id:impl Into<ElementId>,label:crate::i18n::ActionText,open:bool,show_tooltip:bool)->Stateful<Div>{
     let tip=label.full;
-    div().id(id).tab_index(0).h_full().flex_1().min_w_0().flex().items_center().gap_1()
+    tree_row_focus(div().id(id).tab_index(0).h_full().flex_1().min_w_0().flex().items_center().gap_1()
         .cursor_pointer().text_sm().text_color(rgb(INK))
-        .hover(|s|s.bg(rgb(HOVER))).focus(|s|s.border_1().border_color(rgb(ACCENT)))
+        .hover(|s|s.bg(rgb(HOVER))))
         // The library root has a native context menu of its own; no delayed
         // tooltip may cover that actual interaction.
         .when(show_tooltip,|d|d.tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)))
@@ -382,10 +391,12 @@ mod tests {
             assert!(seen.insert(*path));
             assert!(path.starts_with("lit/icons/") && path.ends_with(".svg"));
             let text=std::str::from_utf8(bytes).unwrap();
-            // The confirmed shared Quick Assistant avatar intentionally
-            // uses its original 40×40 design viewBox (and is byte-checked
-            // against WebView above). All other bundled glyphs stay 24×24.
+            // Only the confirmed original Quick Assistant avatar is 40x40.
+            // Bind the exception to the exact canonical WebView asset bytes;
+            // all other glyphs, including the shared chart, stay 24x24.
             let expected_viewbox=if *path=="lit/icons/quick-assistant.svg"{
+                let canonical=include_bytes!("../../../ui/webview/static/icons/quick-assistant.svg");
+                assert_eq!(*bytes,&canonical[..],"{path}");
                 "viewBox=\"0 0 40 40\""
             }else{"viewBox=\"0 0 24 24\""};
             assert!(text.contains(expected_viewbox) && !text.contains("<script") && !text.contains("href="),"{path}");

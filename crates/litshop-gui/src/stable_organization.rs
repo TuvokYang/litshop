@@ -8,6 +8,8 @@ use litshop_core::{
 use std::collections::BTreeMap;
 #[path="library_reference_tree.rs"]
 mod reference_tree;
+/// Shared presentation-only indentation guides for other native navigation trees.
+pub(crate) fn tree_guides(depth:usize,width:f32)->Div{reference_tree::guides(depth,width)}
 #[derive(Clone, Debug)]
 struct TreeRow {
     id: String,
@@ -194,6 +196,7 @@ pub struct StableOrg {
     pub state: Option<LibraryOrganization>,
     pub selected: Option<String>,
     pub active_collection: Option<String>,
+    pub(super) active_unclassified:bool,
     selected_saved: Option<String>,
     pub(super) active_saved: Option<SavedSearchDefinition>,
     saved_sidebar_open: bool,
@@ -224,6 +227,7 @@ impl StableOrg {
             state: None,
             selected: None,
             active_collection: None,
+            active_unclassified:false,
             selected_saved: None,
             active_saved: None,
             saved_sidebar_open: true,
@@ -340,6 +344,12 @@ impl Workbench {
             .map(|s| crate::i18n::format_text("dynamic.organization.unrestored",&[("name",format!("{s}"))]))
             .unwrap_or_else(|| crate::i18n::format_text("dynamic.organization.unrestored-id",&[("id",format!("{id}"))]))
     }
+    /// Initial projection comes from the sole background writer. New epoch
+    /// clears any old tree pages; do not re-open the library or load pages.
+    pub(super) fn install_initial_organization(&mut self,data:LibraryOrganization,count:u64){
+        let _=self.stable_org.reference_tree.rebind(&self.library_open_epoch,&data,count);
+        self.stable_org.state=Some(data);
+    }
     pub fn refresh_stable_org(&mut self) -> Result<()> {
         let data = self.lib()?.organization()?;
         if self
@@ -369,11 +379,12 @@ impl Workbench {
             self.stable_org.selected_saved = None;
             self.stable_org.saved_plan = None;
         }
-        let refresh=self.stable_org.reference_tree.rebind(&self.library_open_epoch,&data);
+        let count=self.lib()?.desktop_unclassified_count()?;
+        let refresh=self.stable_org.reference_tree.rebind(&self.library_open_epoch,&data,count);
         self.stable_org.state = Some(data);
         // A real page failure never turns an unloaded collection into an
         // empty one. The expanded node keeps its meaningful load row.
-        for id in refresh{let _=self.load_reference_page(&id,false);}
+        for id in refresh{let _=self.load_reference_page(id.as_deref(),false);}
         Ok(())
     }
     fn select_managed_collection(
@@ -407,6 +418,7 @@ impl Workbench {
         }
         self.select_managed_collection(id.clone(), window, cx);
         self.stable_org.active_collection = Some(id);
+        self.stable_org.active_unclassified=false;
         self.stable_org.active_saved = None;
         self.tag_facets.clear();
         self.typed_query_baseline = Some(SearchQuery {

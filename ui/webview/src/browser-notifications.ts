@@ -8,6 +8,7 @@ type Severity='warning'|'error';
 export type NotificationRowId=number|string;
 interface Entry {id:number;source:NotificationSource;category:NotificationCategory;time:number;severity:Severity;unread:boolean}
 const categories:Record<NotificationCategory,{zh:string;en:string;severity:Severity}>={
+ 'library-reload-reset':{zh:'上次的文献浏览位置未能完整恢复，请重新确认。',en:'The previous library view could not be fully restored. Check your selection.',severity:'warning'},
  transport:{zh:'无法连接到预览服务。请检查服务是否运行。',en:'Unable to connect to the preview service. Check that it is running.',severity:'error'},
  'http-stale':{zh:'数据已变化。请刷新后重新选择。',en:'The data has changed. Refresh and select again.',severity:'warning'},
  'http-unavailable':{zh:'预览服务无法完成此请求。',en:'The preview service could not complete this request.',severity:'error'},

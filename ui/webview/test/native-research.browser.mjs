@@ -51,12 +51,20 @@ try{
  await evaluate('document.querySelector(".ring-button").click()');
  await evaluate('document.querySelector(\'button[aria-label="请求收回任务"]\').click()');assert.deepEqual(await evaluate('window.testIntents.at(-1)'),{version:1,type:'nativeResearch.intent',revision:1,operation:'reclaim'});
  await writeFile(path.join(evidence,'native-research-ready.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
+
+ // Preserve both selection endpoints/direction on status, with no
+ // submit intent from a Ctrl+Enter IME composition event.
+ const beforeIme=await evaluate('window.testIntents.length');
+ await evaluate(`(()=>{const t=document.querySelector('textarea');t.value='甲乙丙丁';t.focus();t.dispatchEvent(new Event('input',{bubbles:true}));t.setSelectionRange(1,3,'backward');t.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,isComposing:true,bubbles:true}))})()`);
+ assert.equal(await evaluate('window.testIntents.length'),beforeIme);
+ await send({...ready,revision:2});
+ assert.deepEqual(await evaluate(`(()=>{const t=document.querySelector('textarea');return {value:t.value,start:t.selectionStart,end:t.selectionEnd,direction:t.selectionDirection,focused:document.activeElement===t}})()`),{value:'甲乙丙丁',start:1,end:3,direction:'backward',focused:true});
  await evaluate(`(()=>{const t=document.querySelector('textarea');t.value='手动发送';t.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('button[aria-label="发送"]').click()})()`);
- assert.deepEqual(await evaluate('window.testIntents.at(-1)'),{version:1,type:'nativeResearch.intent',revision:1,operation:'send',text:'手动发送'});
- await send({...ready,revision:2,state:{...ready.state,phase:'running',canSend:false,canStop:true,activeText:'正在核对实验。'},clearDraft:'手动发送'});
+ assert.deepEqual(await evaluate('window.testIntents.at(-1)'),{version:1,type:'nativeResearch.intent',revision:2,operation:'send',text:'手动发送'});
+ await send({...ready,revision:3,state:{...ready.state,phase:'running',canSend:false,canStop:true,activeText:'正在核对实验。'},clearDraft:'手动发送'});
  assert.equal(await evaluate('document.querySelector("textarea").value'),'');
  await evaluate('document.querySelector(\'button[aria-label="暂停"]\').click()');
- assert.deepEqual(await evaluate('window.testIntents.at(-1)'),{version:1,type:'nativeResearch.intent',revision:2,operation:'stop'});
+ assert.deepEqual(await evaluate('window.testIntents.at(-1)'),{version:1,type:'nativeResearch.intent',revision:3,operation:'stop'});
  await evaluate('document.body.classList.add("vscode-dark")');await wait('document.documentElement.dataset.theme==="dark"');
  await writeFile(path.join(evidence,'native-research-running-dark.png'),Buffer.from((await call('Page.captureScreenshot',{format:'png'})).data,'base64'));
  // The same production pane can mount a separately selected Coordinator,

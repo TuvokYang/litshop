@@ -24,7 +24,7 @@ export interface NativeLibraryReader {
 }
 export interface LibrarySnapshot {
   viewRevision:number;locale:Locale;mode:'detail'|'list_detail';items:LibraryItemSummary[];
-  selectedItemId?:string;detail?:LibraryItemDetail;canSelect:boolean;canSearch:boolean;hasMore:boolean;query?:string;canReviewMetadata:boolean;resultListing?:true;nativeReader?:NativeLibraryReader;
+  selectedItemId?:string;detail?:LibraryItemDetail;canSelect:boolean;canSearch:boolean;hasMore:boolean;query?:string;canReviewMetadata:boolean;resultListing?:true;pageListing?:true;nativeReader?:NativeLibraryReader;
 }
 export type LibraryCommand=
   | {kind:'select_item';itemId:string;expectedRevision:string}
@@ -79,7 +79,7 @@ function validNativeReader(x:unknown,s:LibrarySnapshot):x is NativeLibraryReader
  // transport projection into the enclosing list-detail host; only that
  // actual visible list-detail can issue an open. Never derive from count.
  if(!record(x)||Object.keys(x).some(k=>!['owner','viewRevision','itemId','itemRevision','choices','truncated'].includes(k))
-  ||s.mode==='list_detail'&&!s.canSelect||!s.detail||!s.selectedItemId
+  ||s.mode==='list_detail'&&!s.canSelect||!s.detail||!s.selectedItemId||s.canReviewMetadata||s.detail.editable!==undefined||s.detail.manifestSha256!==undefined
   ||!readerAlias(x.owner)||!uint(x.viewRevision)||x.viewRevision===0
   ||x.itemId!==s.selectedItemId||x.itemId!==s.detail.summary.id||x.itemRevision!==s.detail.summary.revision
   ||!bool(x.truncated)||!Array.isArray(x.choices)||x.choices.length<1||x.choices.length>64
@@ -95,21 +95,22 @@ function validNativeReader(x:unknown,s:LibrarySnapshot):x is NativeLibraryReader
  return true;
 }
 const isLocale=(x:unknown)=>x==='zh-CN'||x==='en-US';
-export function decodeLibraryHostMessage(value:unknown):LibraryHostMessage|undefined{
+export function decodeLibraryHostMessage(value:unknown,allowNativeReader=false):LibraryHostMessage|undefined{
  if(!record(value)||value.version!==1)return undefined;
  if(value.type==='library.clear')return {version:1,type:'library.clear'};
  if(value.type!=='library.snapshot'||!record(value.snapshot))return undefined;
  const s=value.snapshot;
- if(!Object.keys(s).every(k=>['viewRevision','locale','mode','items','selectedItemId','detail','canSelect','canSearch','hasMore','query','canReviewMetadata','resultListing','nativeReader'].includes(k)))return undefined;
+ if(!Object.keys(s).every(k=>['viewRevision','locale','mode','items','selectedItemId','detail','canSelect','canSearch','hasMore','query','canReviewMetadata','resultListing','pageListing','nativeReader'].includes(k)))return undefined;
  if(!uint(s.viewRevision)||s.viewRevision===0||!isLocale(s.locale)||(s.mode!=='detail'&&s.mode!=='list_detail')||!array(s.items,256,summary)||!optional(s.selectedItemId,uuid)||!optional(s.detail,detail)||!bool(s.canSelect)||!bool(s.canSearch)||!bool(s.hasMore)||!optional(s.query,y=>text(y,4096))||!bool(s.canReviewMetadata))return undefined;
  const typed=s as unknown as LibrarySnapshot;
+ if(s.pageListing!==undefined&&(s.pageListing!==true||typed.mode!=='list_detail'||typed.resultListing||typed.canReviewMetadata||typed.query!==undefined&&!typed.canSearch))return undefined;
  if(s.resultListing!==undefined&&(s.resultListing!==true||typed.mode!=='list_detail'||typed.canSearch||typed.canReviewMetadata||typed.detail&&!typed.detail.researchResult||typed.items.some(i=>BigInt(i.revision)<=1n)))return undefined;
  const items=new Map(typed.items.map(item=>[item.id,item]));if(items.size!==typed.items.length)return undefined;
  if(typed.mode==='detail'&&(typed.items.length||typed.canSelect||typed.canSearch||typed.hasMore))return undefined;
  if(typed.selectedItemId&&typed.mode==='list_detail'&&!items.has(typed.selectedItemId))return undefined;
  if(typed.detail){if(typed.detail.summary.id!==typed.selectedItemId)return undefined;const listed=items.get(typed.detail.summary.id);if(listed&&!sameSummary(listed,typed.detail.summary))return undefined;}
  if(typed.canReviewMetadata&&(!typed.detail?.editable||!digest(typed.detail.manifestSha256)))return undefined;
- if(typed.nativeReader!==undefined&&!validNativeReader(typed.nativeReader,typed))return undefined;
+ if(Object.hasOwn(s,'nativeReader')&&(!allowNativeReader||!validNativeReader(typed.nativeReader,typed)))return undefined;
  const bytes=new TextEncoder().encode(JSON.stringify(typed)).length;if(bytes>512*1024)return undefined;
  return {version:1,type:'library.snapshot',snapshot:typed};
 }
@@ -152,13 +153,13 @@ export function writableFields(s:LibrarySnapshot):{field:MetadataField;action:'e
 // This validates presentation-bound intent, not authority. Native host must
 // re-fetch the exact ItemDetail, preserve unedited fields and route through
 // existing owner-reviewed mutation/recovery RPC before any durable write.
-export function matchLibraryIntent(s:LibrarySnapshot,raw:unknown):LibraryCommand|undefined{
+export function matchLibraryIntent(s:LibrarySnapshot,raw:unknown,allowNativeReader=false):LibraryCommand|undefined{
  if(!record(raw)||raw.version!==1||raw.type!=='library.intent'||raw.expectedViewRevision!==s.viewRevision||typeof raw.requestId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(raw.requestId)||!record(raw.command))return undefined;
  const c=raw.command;
  if(c.kind==='select_item'&&s.mode==='list_detail'&&s.canSelect){const row=s.items.find(item=>item.id===c.itemId&&item.revision===c.expectedRevision);if(row)return {kind:c.kind,itemId:row.id,expectedRevision:row.revision};}
  if(c.kind==='search'&&s.mode==='list_detail'&&s.canSearch&&text(c.query,4096))return {kind:c.kind,query:c.query};
  if(c.kind==='load_more'&&s.mode==='list_detail'&&s.hasMore)return {kind:c.kind};
- if(c.kind==='open_native_document'&&s.mode==='list_detail'&&s.canSelect&&s.nativeReader&&validNativeReader(s.nativeReader,s)){
+ if(allowNativeReader&&c.kind==='open_native_document'&&s.mode==='list_detail'&&s.canSelect&&s.nativeReader&&validNativeReader(s.nativeReader,s)){
   // Unlike legacy display-only intents, this owner command rejects every
   // extra field. The independent native host must again check the exact
   // held row, one-use aliases and physical child conceal before admission.

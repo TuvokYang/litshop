@@ -40,7 +40,7 @@ export class IndependentChatView{
  private icon(name:string){const image=el('img','glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
  render(history:StandaloneHistory,keepScroll=false,live?:StandaloneLiveControls){
   const oldScroll=this.root.querySelector<HTMLElement>('.conversation'),scroll=oldScroll?.scrollTop??0,nearBottom=!oldScroll||oldScroll.scrollHeight-oldScroll.clientHeight-scroll<48;
-  const oldInput=this.root.querySelector('textarea'),focused=oldInput!==null&&document.activeElement===oldInput,selection=focused?[oldInput.selectionStart,oldInput.selectionEnd] as const:undefined;
+  const oldInput=this.root.querySelector('textarea'),focused=oldInput!==null&&document.activeElement===oldInput,selection=focused?[oldInput.selectionStart,oldInput.selectionEnd,oldInput.selectionDirection] as const:undefined;
   const {summary,messages,next}=history;
   if(!live){this.nativeHistory=history;this.nativeTask?.bind(decodeNativeTaskSelection({kind:'independent',chatId:summary.id,catalogRevision:summary.revision}));}
   else{this.nativeHistory=undefined;this.nativeTask?.bind(undefined)}
@@ -85,8 +85,9 @@ export class IndependentChatView{
    const send=el('button','iconbtn ghost');send.type='button';send.title=canStop?this.label('暂停','Stop'):this.label('发送','Send');send.setAttribute('aria-label',send.title);send.append(this.icon(canStop?'stop':'send'));
    const valid=(value:string)=>task?!!task.operation(value):(live?.native?validNativeInput(value):validFixtureInput(value));
    const update=()=>{send.disabled=!canStart()||busy||(canStop?false:!canSend||!valid(input.value));};
-   const submit=()=>{if(canStart()&&!busy&&canSend&&valid(input.value)){if(task)task.onIntent('send',input.value);else live?.dispatch('send',input.value)}};
-   input.oninput=()=>{if(task)task.onDraft(input.value);else this.draft=input.value;update()};input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();submit()}};
+   let composing=false;input.addEventListener?.('compositionstart',()=>{composing=true});input.addEventListener?.('compositionend',()=>{composing=false;update()});
+   const submit=()=>{if(!composing&&canStart()&&!busy&&canSend&&valid(input.value)){if(task)task.onIntent('send',input.value);else live?.dispatch('send',input.value)}};
+   input.oninput=()=>{if(task)task.onDraft(input.value);else this.draft=input.value;update()};input.onkeydown=e=>{if(!composing&&!e.isComposing&&e.keyCode!==229&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();submit()}};
    send.onclick=()=>{if(canStart()&&canStop&&!busy){if(task)task.onIntent('stop');else live?.dispatch('stop')}else submit()};update();
    actions.append(hint,spacer,send);composer.append(input,actions);
    const toolbar=el('div','composer-toolbar');toolbar.append(el('span','toolbar-stats',task?'':live?.native?this.nativePhase(live.state):this.label('固定 ACP 验收 · 非真实模型','Fixed ACP fixture · not a real model')));shell.append(composer,toolbar);

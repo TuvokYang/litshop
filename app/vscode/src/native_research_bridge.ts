@@ -17,6 +17,7 @@ export type NativeResearchWarning='unavailable'|'uncertain'|'archive-failed'|'st
  * is entered in a trusted native widget, never read from a WebView flag. */
 export class NativeResearchBridge<T extends NativeResearchChoice>{
  private current?:NativeResearchView;private revision=0;private active=false;private retired=false;private disposed=false;private ready=false;private timer?:ReturnType<typeof setTimeout>;
+ private refreshing=false;private rejectedDuringRefresh=false;
  constructor(private readonly client:NativeResearchPort<T>,private readonly locale:NativeResearchView['locale'],
  private readonly select:(profiles:ReadonlyArray<T>)=>Promise<T|undefined>,
  private readonly reason:()=>Promise<string|undefined>,private readonly post:(view:NativeResearchView)=>void,
@@ -34,8 +35,8 @@ export class NativeResearchBridge<T extends NativeResearchChoice>{
   if(!next||this.current&&(next.kind!==this.current.kind||next.role!==this.current.role))throw Error('Native research actor presentation changed');this.current=next;
  }
  private async refresh(){
-  if(this.disposed||this.retired||this.active)return;this.active=true;this.stopTimer();
-  try{await this.read();this.publish(false)}catch{this.fail('unavailable')}finally{this.active=false;this.schedule()}
+  if(this.disposed||this.retired||this.active)return;this.active=true;this.refreshing=true;this.rejectedDuringRefresh=false;this.stopTimer();
+  try{await this.read();this.publish(false);if(!this.disposed&&this.rejectedDuringRefresh)this.warn('stale')}catch{this.fail('unavailable')}finally{this.refreshing=false;this.rejectedDuringRefresh=false;this.active=false;this.schedule()}
  }
  /** Serialize a native-only Rules read with ordinary status polls. No UI
   * message can call this; it does not rebind or consume an actor view. */
@@ -56,7 +57,14 @@ export class NativeResearchBridge<T extends NativeResearchChoice>{
   if(this.disposed||this.client.isClosed||this.retired)return;const i=decodeNativeResearchIntent(raw);if(!i)return;
   if(i.type==='nativeResearch.ready'){if(this.ready)return;this.ready=true;await this.refresh();return}
   if(!this.ready||!this.current)return;
-  if(this.active||i.revision!==this.current.revision){if(!this.active)this.publish(false);return}
+  if(this.active||i.revision!==this.current.revision){
+   // An exact click racing a status read cannot reuse that read's later
+   // authority. Report definite non-admission once the fresh state arrives;
+   // never queue or silently retry the click.
+   if(this.refreshing)this.rejectedDuringRefresh=true;
+   else if(!this.active){this.publish(false);this.warn('stale')}
+   return
+  }
   const expected=this.current,op=i.operation,eligible=()=>op==='start'?this.current?.state.canStart:op==='send'?this.current?.state.canSend:op==='stop'?this.current?.state.canStop:op==='close'?this.current?.state.canClose:op==='reclaim'?this.current?.state.canReclaim:false;
   this.active=true;this.stopTimer();this.publish(true);let started=false,clearDraft:string|undefined;
   try{

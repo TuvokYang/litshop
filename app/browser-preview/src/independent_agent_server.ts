@@ -9,9 +9,9 @@ import {IndependentAgentApplicationClient,type IndependentFixtureLaunch} from '.
 import {decodeIndependentFixtureControl} from '../../../ui/webview/src/independent-agent-contract';
 import {RpcProblem} from '../../vscode/src/rpc';
 const MAX_JSON=12*1024*1024,MAX_BODY=16384;
-const scripts=['independent-agent.html','independent-agent-preview.js','independent-agent-contract.js','independent-chat-view.js','chat-history-assembly.js','browser-host.js','native-independent-contract.js','handoff-presentation.js','handoff-card.js','library-contracts.js','research-view.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','native-research-contract.js','native-task-port.js','agent-settings-contract.js','rich-content.js','api-statistics.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-hover.js','task-card-details.js','research-board-events.js','projected-conveyor.js','two-phase-conveyor.js','projected-scrollbar.js','gallery.css','research.css','rich-content.css','api-statistics.css','browser.css','independent-agent.css'];
+const scripts=['composer-popup.js','research-evidence-dialog.js','research-evidence-presentation.js','research-graph-records.js','independent-agent.html','independent-agent-preview.js','independent-agent-contract.js','independent-chat-view.js','chat-history-assembly.js','browser-host.js','native-independent-contract.js','handoff-presentation.js','handoff-card.js','library-contracts.js','research-view.js','rich-content.js','api-statistics.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-hover.js','task-card-details.js','research-board-events.js','projected-conveyor.js','two-phase-conveyor.js','projected-scrollbar.js','gallery.css','research.css','rich-content.css','api-statistics.css','browser.css','independent-agent.css','native-research-contract.js','native-task-port.js','agent-settings-contract.js'];
 const contentType=(name:string)=>name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':name.endsWith('.css')?'text/css; charset=utf-8':'image/svg+xml';
-async function fixedAssets(root:string){
+export async function loadIndependentPreviewAssets(root:string){
  await plainPath(root,'directory');const icons=await readdir(await plainPath(path.join(root,'icons'),'directory'));if(icons.length>256||icons.some(n=>!/^[A-Za-z0-9_-]+\.svg$/.test(n)))throw Error('Invalid standalone fixture preview assets');
  const assets=new Map<string,{bytes:Buffer;type:string}>();let total=0;
  for(const name of [...scripts,...icons.map(n=>'icons/'+n)]){const p=await plainPath(path.join(root,name),'file'),st=await lstat(p);if(st.size>1024*1024||(total+=st.size)>8*1024*1024)throw Error('Standalone fixture preview assets exceed bound');const bytes=await readFile(p);if(bytes.length!==st.size)throw Error('Standalone fixture asset changed');assets.set('/'+name,{bytes,type:contentType(name)})}
@@ -33,7 +33,7 @@ async function body(req:IncomingMessage){
 }
 export async function openIndependentAgentPreview(options:IndependentFixtureLaunch&{assets:string;port:number}){
  if(!Number.isInteger(options.port)||options.port<0||options.port>65535)throw Error('Invalid standalone fixture preview port');
- const assets=await fixedAssets(options.assets),client=await IndependentAgentApplicationClient.connect({executable:options.executable,fixtureRoot:options.fixtureRoot});
+ const assets=await loadIndependentPreviewAssets(options.assets),client=await IndependentAgentApplicationClient.connect({executable:options.executable,fixtureRoot:options.fixtureRoot});
  // Confirm actual fresh standalone fixture authority before listening on loopback.
  try{const initial=await client.status();if(initial.phase!=='disconnected')throw Error('Standalone fixture not fresh')}catch(e){await client.dispose();throw e}
  const token=randomBytes(32).toString('hex');let port=0,closed=false,busy=false;

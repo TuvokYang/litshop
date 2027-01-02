@@ -25,19 +25,27 @@ test('read-only layout does not require or accept live provider/policy capabilit
 
 // Minimal inert DOM test double, not a browser or CSS/layout test. It mounts
 // the actual production view and records the real control handlers/children.
-class DomNode {
- constructor(tag){this.tagName=tag;this.children=[];this.className='';this.attributes=new Map();this.style={setProperty:(k,v)=>this.style[k]=v};this.dataset={};this.disabled=false;this.hidden=false;this.scrollHeight=72;this.scrollTop=0;this.clientHeight=0;this.value='';this.content=''}
+class DomNode extends EventTarget {
+ constructor(tag){super();this.tagName=tag;this.children=[];this.className='';this.attributes=new Map();this.style={setProperty:(k,v)=>this.style[k]=v};this.dataset={};this.disabled=false;this.hidden=false;this.scrollHeight=72;this.scrollTop=0;this.clientHeight=0;this.value='';this.content=''}
  set textContent(v){this.content=v;this.children=[]}
  get textContent(){return this.content+this.children.map(n=>n.textContent??String(n)).join('')}
  get childElementCount(){return this.children.length}
- append(...nodes){this.children.push(...nodes)}
- prepend(...nodes){this.children.unshift(...nodes)}
- replaceChildren(...nodes){this.children=nodes}
+ append(...nodes){for(const n of nodes){n.parentElement=this;this.children.push(n)}}
+ prepend(...nodes){for(const n of nodes)n.parentElement=this;this.children.unshift(...nodes)}
+ replaceChildren(...nodes){for(const n of this.children)n.parentElement=undefined;this.children=[];this.append(...nodes)}
+ contains(n){return n===this||this.children.some(c=>c.contains?.(n))}
+ get isConnected(){return this.tagName==='main'||!!this.parentElement?.isConnected}
+ remove(){if(this.parentElement){const parent=this.parentElement;parent.children=parent.children.filter(n=>n!==this);this.parentElement=undefined}}
+
  setAttribute(k,v){this.attributes.set(k,String(v))}
  getAttribute(k){return this.attributes.get(k)??null}
- querySelector(selector){return descendants(this).find(n=>selector.startsWith('.')?n.className.split(' ').includes(selector.slice(1)):n.tagName===selector)}
+ querySelector(selector){
+  if(selector===':scope > .popup')return this.children.find(n=>n.className.split(' ').includes('popup'))??null;
+  if(selector.includes('button[aria-expanded="true"]')){const scope=selector.startsWith('.composer-shell ')?this.querySelector('.composer-shell'):this;return scope?descendants(scope).find(n=>n.tagName==='button'&&n.getAttribute('aria-expanded')==='true'&&(!selector.includes(':not(:disabled)')||!n.disabled))??null:null}
+  return descendants(this).find(n=>selector.startsWith('.')?n.className.split(' ').includes(selector.slice(1)):n.tagName===selector)??null
+ }
  click(){if(!this.disabled)this.onclick?.()}
- focus(){}
+ focus(){this.ownerDocument.activeElement=this}
  setSelectionRange(){}
 }
 const descendants=n=>[...n.children,...n.children.flatMap(c=>c instanceof DomNode?descendants(c):[])];
@@ -48,7 +56,7 @@ test('actual ResearchView mounts the entire disabled composer and only authorize
  const {ResearchView}=await import('../dist/research-view.js');
  const oldDocument=globalThis.document,oldFrame=globalThis.requestAnimationFrame;
  const root=new DomNode('main'),intents=[];
- globalThis.document={activeElement:null,defaultView:{navigator:{}},createElement:t=>{const node=new DomNode(t);node.ownerDocument=globalThis.document;return node}};
+ globalThis.document=Object.assign(new EventTarget(),{activeElement:null,defaultView:{navigator:{}},createElement:t=>{const node=new DomNode(t);node.ownerDocument=globalThis.document;return node}});root.ownerDocument=globalThis.document;
  globalThis.requestAnimationFrame=f=>{f();return 0};
  try{
    const view=new ResearchView(root,{send:m=>intents.push(m)});
@@ -64,7 +72,7 @@ test('actual ResearchView mounts the entire disabled composer and only authorize
    // directory, and cannot issue host commands.
    label(shell,'能力').click();shell=cls(root,'composer-shell')[0];
    let card=cls(shell,'composer-capability-card')[0],tabs=cls(card,'composer-capability-tab');
-   assert.equal(cls(shell,'composer-capability-card').length,1);
+   assert.equal(cls(shell,'composer-capability-card').length,1);assert.equal(document.activeElement,label(shell,'能力'));
    assert.deepEqual(tabs.map(t=>t.textContent),['MCP','Subagent','Skills','Workflow']);
    for(let i=0;i<tabs.length;i++){
      tabs[i].onmouseenter();
@@ -72,7 +80,7 @@ test('actual ResearchView mounts the entire disabled composer and only authorize
      assert.equal(cls(card,'composer-capability-unavailable')[0].textContent,'当前会话能力列表暂不可用');
      assert.equal(buttons(card).length,4);
    }
-   assert.equal(intents.length,0);label(shell,'能力').click();shell=cls(root,'composer-shell')[0];
+   assert.equal(intents.length,0);const previousShell=shell;label(shell,'能力').click();shell=cls(root,'composer-shell')[0];assert.equal(shell,previousShell);assert.equal(cls(shell,'composer-capability-card').length,0);
    buttons(shell).filter(n=>n.disabled).forEach(n=>n.click());assert.equal(intents.length,0);
    cls(shell,'ring-button')[0].click();shell=cls(root,'composer-shell')[0];
    assert.deepEqual(cls(shell,'context-breakdown')[0].children.filter(n=>n.tagName==='dd').map(n=>n.textContent),['—','—','—','—']);

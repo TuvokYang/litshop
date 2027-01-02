@@ -306,8 +306,9 @@ impl Workbench {
         self.search_source = None;
         self.media = None;
         self.tabs.active = None;
+        // Management/detail pages do not overwrite the last reading cursor.
+        // A close/reopen also retires the exact native host generation.
         self.tabs.bump_host_generation();
-        if self.desktop.details{self.remember_literature_details();}
     }
     pub fn navigate_location(&mut self, location: Location, cx: &mut Context<Self>) -> Result<()> {
         self.navigate_location_inner(location,None,cx)

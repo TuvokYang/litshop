@@ -28,12 +28,17 @@ test('native library/research page tokens are exact, independent, and replaced o
  replies.push(response({error:'stale'},409));
  await assert.rejects(host.libraryPage(current.nextToken));await assert.rejects(host.libraryPage(current.nextToken));assert.equal(calls.length,6);
 });
-test('legacy ordinary browser does not synthesize paging or accept a native capability',async()=>{
+test('ordinary browser requires the HTTP-issued continuation, and cannot accept native capability or native page helper',async()=>{
  const {host,calls,replies}=harness('legacy');
  const ordinary={version:1,readOnly:true,library:true,researchProgress:true};
- replies.push(response(ordinary),response({items:[item(1)],hasMore:true}));await host.capabilities();const p=await host.library();assert.deepEqual(p,{items:[item(1)],hasMore:true});
- await assert.rejects(host.libraryPage(id(101)));assert.equal(calls.length,2);
- replies.push(response(caps));await assert.rejects(host.capabilities());assert.equal(calls.length,3);
+ // Dev ordinary pagination is now real and bounded; the pre-dev legacy
+ // truncated list shape must not silently become a fabricated continuation.
+ replies.push(response(ordinary),response({items:[item(1)],hasMore:true}));await host.capabilities();
+ await assert.rejects(host.library());
+ const issued=page('items',Array.from({length:64},(_,i)=>item(i+1)),id(101));
+ replies.push(response(issued));assert.deepEqual(await host.library(),issued);
+ await assert.rejects(host.libraryPage(id(101)));assert.equal(calls.length,3);
+ replies.push(response(caps));await assert.rejects(host.capabilities());assert.equal(calls.length,4);
 });
 test('native malformed, mismatched, superseded page replies cannot issue a next token',async()=>{
  const {host,calls,replies}=harness();replies.push(response(caps));await host.capabilities();

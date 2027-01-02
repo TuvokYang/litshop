@@ -83,3 +83,45 @@ test('sealed result root requires actual capability, uses opaque continuation, a
  assert.deepEqual(parsePreviewSelection({mode:'library',sealedResults:true,itemId:rid}),{mode:'library',sealedResults:true,itemId:rid});
  assert.equal(parsePreviewSelection({mode:'library',sealedResults:true,cursor:token}),undefined);
 });
+
+test('ordinary library uses exact opaque continuation and keeps each page bounded',async()=>{
+ const token='10000000-0000-4000-8000-000000000002';
+ const row=i=>({id:'20000000-0000-4000-8000-'+String(i).padStart(12,'0'),title:'Fixture '+i,revision:'1'});
+ const first={items:Array.from({length:64},(_,i)=>row(i+1)),hasMore:true,nextToken:token},second={items:[row(65)],hasMore:false};
+ const requests=[];
+ const host=new BrowserReadHost(async(url,options)=>{requests.push([url,options.body]);return Response.json(url.endsWith('/page')?second:first)});
+ assert.deepEqual(await host.library(),first);assert.deepEqual(await host.library(undefined,token),second);
+ assert.deepEqual(requests,[['/api/preview/library',undefined],['/api/preview/library/page',JSON.stringify({token})]]);
+ for(const invalid of [{...first,nextToken:undefined},{...first,nextToken:'raw key'},{...first,items:[row(1)]},{...first,items:[...first.items,row(65)]},{...first,hasMore:false},{...first,cursor:{title:'private',id:row(64).id}}]){
+  await assert.rejects(()=>new BrowserReadHost(async()=>Response.json(invalid)).library());
+ }
+ await assert.rejects(()=>new BrowserReadHost(async()=>Response.json(first)).library(undefined,token));
+ await assert.rejects(()=>host.library(undefined,'untrusted'));
+});
+
+test('ordinary metadata search is explicitly advertised; continuation retains exact query without sending a raw cursor',async()=>{
+ const query='Fixture literature',token='10000000-0000-4000-8000-000000000004';
+ const items=Array.from({length:64},(_,i)=>({...summary,id:'21000000-0000-4000-8000-'+String(i+1).padStart(12,'0')}));
+ const requests=[];
+ const host=new BrowserReadHost(async(url,options)=>{requests.push([url,options.body]);if(url.endsWith('/capabilities'))return Response.json({version:1,readOnly:true,library:true,libraryMetadataSearch:true,researchProgress:false});if(url.endsWith('/search'))return Response.json({items,hasMore:true,nextToken:token,query});return Response.json({items:[],hasMore:false,query})});
+ await assert.rejects(()=>host.library(undefined,undefined,query));
+ assert.equal((await host.capabilities()).libraryMetadataSearch,true);
+ assert.deepEqual(await host.library(undefined,undefined,query),{items,hasMore:true,nextToken:token,query});
+ assert.deepEqual(await host.library(undefined,token,query),{items:[],hasMore:false,query});
+ assert.deepEqual(requests.slice(1),[['/api/preview/library/search',JSON.stringify({query})],['/api/preview/library/page',JSON.stringify({token})]]);
+ await assert.rejects(()=>host.library(undefined,token,'different query'));
+ for(const q of ['','  ',' trimmed ','\0','中'.repeat(1366)])await assert.rejects(()=>host.library(undefined,undefined,q));
+});
+
+test('full reload reissues only the current opaque page anchor, with fresh selection rows and query',async()=>{
+ const anchor='10000000-0000-4000-8000-000000000010',fresh='10000000-0000-4000-8000-000000000011';
+ const caps={version:1,readOnly:true,library:true,libraryMetadataSearch:true,libraryPageRestore:true,researchProgress:false};
+ const page={items:[summary],hasMore:false,query:'Actual typed',restoreToken:fresh};
+ assert.deepEqual(parsePreviewSelection({mode:'library',itemId:id,restoreToken:anchor}),{mode:'library',itemId:id,restoreToken:anchor});
+ for(const raw of [{mode:'library',restoreToken:anchor,query:'private'},{mode:'library',restoreToken:anchor,cursor:anchor},{mode:'library',restoreToken:anchor,sealedResults:true},{mode:'library',restoreToken:'not-opaque'}])assert.equal(parsePreviewSelection(raw),undefined);
+ const host=new BrowserReadHost(async(url,options)=>{if(url.endsWith('/capabilities'))return Response.json(caps);assert.equal(url,'/api/preview/library/restore');assert.deepEqual(JSON.parse(options.body),{token:anchor});return Response.json(page)});
+ await assert.rejects(()=>host.restoreLibrary(anchor));await host.capabilities();assert.deepEqual(await host.restoreLibrary(anchor),page);
+ for(const response of [{...page,restoreToken:anchor},{...page,restoreToken:undefined},{...page,query:' padded '},{...page,query:'中'.repeat(1366)},{...page,path:'/private'}]){
+  const bad=new BrowserReadHost(async(url)=>Response.json(url.endsWith('/capabilities')?caps:response));await bad.capabilities();await assert.rejects(()=>bad.restoreLibrary(anchor));
+ }
+});

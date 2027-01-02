@@ -10,15 +10,15 @@ export class LibraryView {
  private state?:LibrarySnapshot;
  private request=0;
  private fieldMenu=false;
- constructor(private readonly root:HTMLElement,private readonly host:LibraryHost,private readonly iconBase=new URL('icons/',import.meta.url)){}
+ constructor(private readonly root:HTMLElement,private readonly host:LibraryHost,private readonly iconBase=new URL('icons/',import.meta.url),private readonly allowNativeReader=false){}
  applyHostMessage(raw:unknown):boolean{
-  const message=decodeLibraryHostMessage(raw);if(!message)return false;
+  const message=decodeLibraryHostMessage(raw,this.allowNativeReader);if(!message)return false;
   if(message.type==='library.clear'){this.state=undefined;this.fieldMenu=false;this.root.replaceChildren();return true}
   if(this.state&&message.snapshot.viewRevision<=this.state.viewRevision)return false;
   this.state=message.snapshot;this.fieldMenu=false;this.render();return true;
  }
  private intent(state:LibrarySnapshot,command:LibraryCommand){
-  if(this.state!==state)return;
+  if(this.state!==state||command.kind==='open_native_document'&&!this.allowNativeReader)return;
   this.host.send({version:1,type:'library.intent',expectedViewRevision:state.viewRevision,requestId:'library-'+(++this.request),command});
  }
  private glyph(name:string){const icon=el('img','library-glyph');icon.alt='';icon.setAttribute('aria-hidden','true');icon.src=new URL(name+'.svg',this.iconBase).href;return icon}
@@ -30,18 +30,20 @@ export class LibraryView {
  }
  private list(s:LibrarySnapshot){
   const l=labels[s.locale],pane=el('section','lib-table shared-library-list');
-  if(s.canSearch){const form=el('form','lib-tools');const search=el('label','searchbox');search.append(this.glyph('search'));const input=el('input');input.type='search';input.maxLength=1024;input.value=s.query??'';input.placeholder=l.search;input.setAttribute('aria-label',l.search);search.append(input);form.append(search);form.onsubmit=e=>{e.preventDefault();this.intent(s,{kind:'search',query:input.value})};pane.append(form)}
+  if(s.canSearch){const form=el('form','lib-tools');const search=el('label','searchbox');search.append(this.glyph('search'));const input=el('input');input.type='search';input.maxLength=1024;input.value=s.query??'';input.dataset.libraryQuery=s.query??'';const searchLabel=s.pageListing?(s.locale==='en-US'?'Search literature metadata':'搜索文献元数据'):l.search;input.placeholder=searchLabel;input.setAttribute('aria-label',searchLabel);search.append(input);form.append(search);form.onsubmit=e=>{e.preventDefault();this.intent(s,{kind:'search',query:input.value})};pane.append(form)}
   const head=el('div','lib-col',l.title);pane.append(head);
   const rows=el('div','shared-library-rows');rows.setAttribute('role','listbox');rows.setAttribute('aria-label',l.title);
   for(const item of s.items){
     const selected=item.id===s.selectedItemId;
     const row=s.canSelect?btn('','lit-row',()=>this.intent(s,{kind:'select_item',itemId:item.id,expectedRevision:item.revision})):el('div','lit-row');
+    row.dataset.libraryItem=item.id;row.dataset.libraryRevision=item.revision;
     if(selected)row.classList.add('selected');row.setAttribute('role','option');row.setAttribute('aria-selected',String(selected));
     const title=el('span','row-title');const compound=this.glyph(s.resultListing?'research':'lit-unit');compound.classList.add('compound');title.append(compound,el('span','library-title',item.title));row.title=item.title;row.append(title);rows.append(row);
   }
   pane.append(rows);
+  if(s.pageListing&&s.query&&!s.items.length)pane.append(el('span','library-empty',s.locale==='en-US'?'No matching literature.':'没有匹配的文献。'));
   if(s.resultListing&&!s.items.length)pane.append(el('span','library-empty',s.locale==='en-US'?(s.hasMore?'No verified results on this page. Continue to the next page.':'No verified results on this page.'):(s.hasMore?'本页无已核验成果，可继续下一页。':'本页无已核验成果。')));
-  if(s.hasMore)pane.append(btn(s.resultListing?(s.locale==='en-US'?'Next page':'下一页'):l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
+  if(s.hasMore)pane.append(btn(s.resultListing||s.pageListing?(s.locale==='en-US'?'Next page':'下一页'):l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
  }
  private counts(s:LibrarySnapshot,d:LibraryItemDetail){
   const l=labels[s.locale],box=el('div','library-counts');
@@ -53,7 +55,7 @@ export class LibraryView {
  private nativeDocuments(s:LibrarySnapshot){
   // The ordinary Browser/VS Code projections omit this capability. Keep
   // their confirmed inspector unchanged; never invent an attachment row.
-  const r=s.nativeReader;if(!r||s.mode!=='list_detail'||!s.canSelect)return undefined;
+  const r=s.nativeReader;if(!this.allowNativeReader||!r||s.mode!=='list_detail'||!s.canSelect)return undefined;
   const l=labels[s.locale],list=el('div','library-reader-documents');
   list.setAttribute('role','group');list.setAttribute('aria-label',l.attachments);
   for(const document of r.choices){
@@ -95,10 +97,25 @@ export class LibraryView {
  }
  private render(){
   const s=this.state;if(!s)return;
+  const oldList=this.root.querySelector<HTMLElement>('.shared-library-rows'),scroll=oldList?.scrollTop;
+  const active=this.root.ownerDocument.activeElement;
+  const oldSearch=this.root.querySelector<HTMLInputElement>('input[type=search]');
+  const searchDraft=s.pageListing&&s.canSearch&&oldSearch&&active===oldSearch&&oldSearch.dataset.libraryQuery===(s.query??'')?{value:oldSearch.value,start:oldSearch.selectionStart,end:oldSearch.selectionEnd,direction:oldSearch.selectionDirection}:undefined;
+  const focused=active instanceof HTMLButtonElement&&oldList?.contains(active)?{id:active.dataset.libraryItem,revision:active.dataset.libraryRevision}:undefined;
   const pane=el('div','shared-library-view '+(s.mode==='detail'?'detail-only':'list-detail'));
   pane.lang=s.locale;
   if(s.mode==='list_detail')pane.append(this.list(s));
   if(s.detail)pane.append(this.inspector(s));
   this.root.replaceChildren(pane);
+  if(searchDraft){
+   const input=pane.querySelector<HTMLInputElement>('input[type=search]');
+   if(input){input.value=searchDraft.value;input.focus({preventScroll:true});if(searchDraft.start!==null&&searchDraft.end!==null)input.setSelectionRange(searchDraft.start,searchDraft.end,searchDraft.direction??undefined);}
+  }
+  const list=pane.querySelector<HTMLElement>('.shared-library-rows');
+  if(list&&scroll!==undefined)list.scrollTop=scroll;
+  if(list&&s.canSelect&&focused?.id&&focused.revision){
+   const row=[...list.querySelectorAll<HTMLButtonElement>('button.lit-row')].find(b=>b.dataset.libraryItem===focused.id&&b.dataset.libraryRevision===focused.revision);
+   if(row&&!row.disabled)row.focus({preventScroll:true});
+  }
  }
 }
