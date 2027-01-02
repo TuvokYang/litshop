@@ -19,7 +19,7 @@ use reader::NativePresentedReaderLane;
 mod task;
 use task::{NativeTaskLane,TaskPresentation};
 mod artifact;
-use artifact::{NativePresentedArtifactLane,Staged,ReadDone};
+use artifact::{NativePresentedArtifactLane,Staged,ReadDone,ArtifactObservation};
 // Explicit local debug acceptance only. Neither the ordinary feature,
 // release builds, nor renderer messages can activate this experimental lane.
 // Every actual task/physical/receipt/lease owner check still runs.
@@ -626,17 +626,24 @@ impl Workbench{
                         ||runtime.artifact_read.as_ref().is_some_and(|w|w.join.is_finished());
                     let physical=if observe||finishing{runtime.running_artifact_selection()}else{None};
                     if observe||finishing{
-                        let stale=cx.update(|window,app|weak.update(app,|this,cx|control.artifact.borrow_mut()
-                            .withdraw_if_stale(this,window,cx,&control,physical.as_ref())))
-                            .ok().and_then(|v|v.ok()).unwrap_or(true);
-                        if stale||physical.is_none()&&runtime.artifact_published{runtime.cancel_artifact(&control);}
+                        let definitive_nonrunning=runtime.artifact_definitive_nonrunning();
+                        let observation=cx.update(|window,app|weak.update(app,|this,cx|control.artifact.borrow_mut()
+                            .withdraw_if_stale(this,window,cx,&control,physical.as_ref(),definitive_nonrunning)))
+                            .ok().and_then(|v|v.ok()).unwrap_or(ArtifactObservation::Lost);
+                        match observation{
+                            ArtifactObservation::Current=>{},
+                            ArtifactObservation::Refresh=>runtime.withdraw_artifact(&control,false),
+                            ArtifactObservation::Historical=>runtime.withdraw_artifact(&control,true),
+                            ArtifactObservation::Lost=>runtime.cancel_artifact(&control),
+                        }
                     }
                     // Physical read/visibility may have expired after the
                     // owner was installed. Never re-use the retired revision.
                     if runtime.artifact_published&&!runtime.artifact_current(){
-                        runtime.cancel_artifact(&control);
-                        control.artifact.borrow_mut().withdraw();
+                        if control.artifact.borrow().refresh_pending(){runtime.withdraw_artifact(&control,false);}
+                        else{runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
                     }
+                    if !control.artifact.borrow().has_lineage(){runtime.clear_artifact_display();}
                     if runtime.artifact_read.as_ref().is_some_and(|work|!work.job.current()){
                         runtime.cancel_artifact(&control);
                     }
@@ -651,8 +658,8 @@ impl Workbench{
                                 let installed=cx.update(|window,app|weak.update(app,|this,cx|
                                     control.artifact.borrow_mut().install(this,window,cx,&control,stage)))
                                     .ok().and_then(|v|v.ok()).unwrap_or(false);
-                                if !installed{runtime.cancel_artifact(&control);}
-                            }else{runtime.cancel_artifact(&control);}
+                                if !installed{runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
+                            }else{runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
                         }}
                         control.artifact_work_live.borrow_mut().take();
                     }
@@ -670,7 +677,7 @@ impl Workbench{
                         let restored=accepted&&held.is_some_and(|held|cx.update(|window,app|weak.update(app,|this,cx|
                             control.artifact.borrow_mut().restore(this,window,cx,&control,held)))
                             .ok().and_then(|v|v.ok()).unwrap_or(false));
-                        if !restored{runtime.cancel_artifact(&control);control.artifact.borrow_mut().withdraw();}
+                        if !restored{runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
                         control.artifact_work_live.borrow_mut().take();
                     }
                     if runtime.artifact_stage.is_none()&&runtime.artifact_read.is_none()&&!control.retiring.get()&&control.visible.get(){
@@ -685,9 +692,9 @@ impl Workbench{
                                 let live=Arc::new(AtomicBool::new(true));let guard=live.clone();let operation=job.intent().operation;
                                 match thread::Builder::new().name("lit-native-artifact-read".into()).spawn(move||artifact::read(held,choice,operation,&guard)){
                                     Ok(join)=>{*control.artifact_work_live.borrow_mut()=Some(live.clone());runtime.artifact_read=Some(ArtifactReadWork{job,join,live});}
-                                    Err(_)=>{let _=runtime.complete_artifact(job,ArtifactReply::Unavailable);runtime.cancel_artifact(&control);}
+                                    Err(_)=>{let _=runtime.complete_artifact(job,ArtifactReply::Unavailable);runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
                                 }
-                            }else{let _=runtime.complete_artifact(job,ArtifactReply::Unavailable);runtime.cancel_artifact(&control);control.artifact.borrow_mut().withdraw();}
+                            }else{let _=runtime.complete_artifact(job,ArtifactReply::Unavailable);runtime.cancel_artifact(&control);control.artifact.borrow_mut().fail_display();}
                         }else if let Some(physical)=physical.filter(|_|observe){
                             let prepared=cx.update(|window,app|weak.update(app,|this,cx|
                                 control.artifact.borrow_mut().stage(this,window,cx,&control,&physical)))
@@ -1074,6 +1081,11 @@ impl Runtime{
         if self.task_clear_pending&&self.host.as_mut().is_none_or(|host|host.clear_task().is_ok()){self.task_clear_pending=false;}
     }
     fn artifact_observation_due(&mut self)->bool{artifact_observation_due_at(&mut self.next_artifact_observation,Instant::now())}
+    fn artifact_definitive_nonrunning(&self)->bool{
+        self.host.as_ref().is_some_and(|h|h.task_projection_current())&&self.task_published.as_ref()
+            .and_then(|bytes|serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .is_some_and(|v|v["projection"]["kind"].as_str().is_some_and(|kind|kind!="running_task"))
+    }
     fn running_artifact_selection(&self)->Option<NativeTaskSelection>{
         self.task_published.as_ref()?;self.host.as_ref()?.current_running_artifact_selection()
     }
@@ -1087,11 +1099,19 @@ impl Runtime{
     fn complete_artifact(&mut self,job:ArtifactJob,reply:ArtifactReply)->bool{
         self.host.as_mut().is_some_and(|h|h.complete_artifact(job,reply).unwrap_or(false))
     }
-    fn cancel_artifact(&mut self,control:&Control){
+    fn cancel_artifact_worker(&mut self,control:&Control){
         if let Some(live)=control.artifact_work_live.borrow_mut().take(){live.store(false,Ordering::Release);}
         if let Some(work)=&self.artifact_stage{work.live.store(false,Ordering::Release);}
         if let Some(work)=&self.artifact_read{work.live.store(false,Ordering::Release);}
-        if self.artifact_published||self.artifact_read.is_some(){if let Some(host)=self.host.as_mut(){let _=host.clear_artifact();}}
+    }
+    fn clear_artifact_display(&mut self){
+        if let Some(host)=self.host.as_mut(){let _=host.clear_artifact();}
+        self.artifact_published=false;
+    }
+    fn cancel_artifact(&mut self,control:&Control){self.cancel_artifact_worker(control);self.clear_artifact_display();}
+    fn withdraw_artifact(&mut self,control:&Control,historical:bool){
+        self.cancel_artifact_worker(control);
+        if let Some(host)=self.host.as_mut(){if host.withdraw_artifact(historical).is_err(){let _=host.clear_artifact();control.artifact.borrow_mut().fail_display();}}
         self.artifact_published=false;
     }
     fn tick(&mut self,control:&Control,input:Option<&Input>,locale:NativeWebviewLocale)->Result<()>{

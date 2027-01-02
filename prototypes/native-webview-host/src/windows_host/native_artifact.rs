@@ -101,7 +101,7 @@ fn checked_reference(v:&Value,project:&str,generation:&str)->Option<bool>{
 pub(super) fn checked_projection(bytes:&[u8],serial:u64)->Option<(Value,ArtifactProjection,Expected)>{
  if bytes.is_empty()||bytes.len()>MAX_PROJECTION{return None}
  let value:Value=serde_json::from_slice(bytes).ok()?;
- if !exact(&value,&["version","type","owner","viewRevision","selection","choices"])||value["version"]!=1||value["type"]!="nativeArtifact.snapshot"{return None}
+ if !exact(&value,&["version","type","owner","lineage","viewRevision","selection","choices"])||value["version"]!=1||value["type"]!="nativeArtifact.snapshot"{return None}
  let selection=parse_task_selection(&serde_json::to_vec(&value["selection"]).ok()?)?;
  let NativeTaskSelection::Task{project_id,generation,..}=&selection else{return None};
  let choices=value["choices"].as_array()?;if choices.is_empty()||choices.len()>64{return None}
@@ -114,7 +114,7 @@ pub(super) fn checked_projection(bytes:&[u8],serial:u64)->Option<(Value,Artifact
   if expected.insert(id.clone(),(choice["artifact"].clone(),before.clone())).is_some(){return None}
   rows.push(ArtifactChoice{id,preview,diff:before.is_some()});
  }
- let projection=ArtifactProjection::checked(serial,selection,value["owner"].as_str()?.into(),value["viewRevision"].as_u64()?,rows)?;
+ let projection=ArtifactProjection::checked(serial,selection,value["owner"].as_str()?.into(),value["lineage"].as_str()?.into(),value["viewRevision"].as_u64()?,rows)?;
  Some((value,projection,expected))
 }
 fn checked_payload(job:&ArtifactJob,bytes:&[u8],diff:bool)->Option<Value>{
@@ -139,6 +139,15 @@ pub(super) fn result_wire(job:&ArtifactJob,reply:ArtifactReply)->(Value,bool){
  let (outcome,content)=payload.map_or(("unavailable",None),|(kind,v)|(kind,Some(v)));
  let mut wire=json!({"version":1,"type":"workbench.artifact.result","requestId":job.intent.request_id,"owner":job.intent.owner,"viewRevision":job.intent.view_revision,"choice":job.intent.choice,"operation":job.intent.operation.wire(),"outcome":outcome});
  let success=content.is_some();if let Some(content)=content{wire["payload"]=content;} (wire,success)
+}
+/// The only renderer display continuity stamp, copied exclusively from
+/// an actual posted host publication. It is not used to permit any request.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(super) struct PresentationStamp{pub(super) owner:String,pub(super) lineage:String,pub(super) revision:u64}
+impl PresentationStamp{
+ pub(super) fn from_projection(p:&ArtifactProjection)->Self{Self{owner:p.owner.clone(),lineage:p.lineage.clone(),revision:p.revision}}
+ pub(super) fn clear_wire(&self)->Value{json!({"version":1,"type":"workbench.artifact.clear","owner":self.owner,"lineage":self.lineage,"viewRevision":self.revision})}
+ pub(super) fn withdraw_wire(&self,historical:bool)->Value{json!({"version":1,"type":"workbench.artifact.withdraw","owner":self.owner,"lineage":self.lineage,"viewRevision":self.revision,"mode":if historical{"historical"}else{"refresh"}})}
 }
 pub(super) fn post(view:&WebView,value:Value)->Result<bool>{
  if !sender_source(&view.webview()){return Ok(false)}let wire=serde_json::to_string(&value)?;

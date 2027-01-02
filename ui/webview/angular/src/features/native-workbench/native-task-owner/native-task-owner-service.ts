@@ -67,8 +67,9 @@ function nativeDisplay(display:NativeTaskDisplay|undefined,retained:ResearchSnap
  * smaller nativeOwner projection. Display archived research/chat history
  * from the separate exact read owner; this service supplies live controls only. */
 export class NativeTaskOwnerService{
- private artifactFence?:{pending:()=>boolean;retire:()=>void};
- bindArtifactFence(f:{pending:()=>boolean;retire:()=>void}):()=>void{if(this.destroyed||this.artifactFence)throw Error("Artifact fence unavailable");this.artifactFence=f;return()=>{if(this.artifactFence===f)this.artifactFence=undefined;};}
+ private artifactReadRefreshing=false;
+ private artifactFence?:{pending:()=>boolean;retire:()=>void;suspendForRead:()=>void};
+ bindArtifactFence(f:{pending:()=>boolean;retire:()=>void;suspendForRead:()=>void}):()=>void{if(this.destroyed||this.artifactFence)throw Error("Artifact fence unavailable");this.artifactFence=f;return()=>{if(this.artifactFence===f)this.artifactFence=undefined;};}
  currentArtifactSelection():NativeTaskSelection|undefined{const s=this.selection(),p=this.snapshot();return s&&p?.projection.kind==='running_task'&&this.bindingCurrent(s)&&same(p.selection,s.selection)?s.selection:undefined;}
  private readonly selection=signal<SelectionState|null>(null);
  private readonly snapshot=signal<NativeTaskSnapshot|null>(null);
@@ -114,7 +115,7 @@ export class NativeTaskOwnerService{
    const completion=this.transport.beginRead();if(!completion)return;
    // Every noncapability read retires the old exact action view before bytes
    // arrive. Local draft/IME belongs to the retained actor, not a poll head.
-   this.invalidateProjection();this.stopPoll();return completion;
+   this.artifactReadRefreshing=true;this.invalidateProjection(true);this.stopPoll();return completion;
   });
  }
  setLocale(locale:Locale):void{this.locale.set(locale);}
@@ -140,6 +141,7 @@ export class NativeTaskOwnerService{
   const permit=this.transport.captureSelection(hint),state=this.selection();
   // A trusted new logical entry retires the prior editable mount before the
   // asynchronous retained read begins. An ordinary refresh keeps its draft.
+  if(permit)this.artifactFence?.retire();
   if(permit&&state&&state.local.actor!==actor(hint)){this.stopPoll();this.invalidateProjection();this.selection.set(null);this.newEpoch();}
   return permit;
  }
@@ -150,7 +152,7 @@ export class NativeTaskOwnerService{
   const old=this.selection(),key=actor(selection),sameActor=old?.local.actor===key&&old.physicalEpoch===physicalEpoch;
   if(!sameActor)this.newEpoch();
   const state:SelectionState={selection,binding:{},local:{epoch:this.localEpoch,actor:key},inputSeen:sameActor?old!.inputSeen:false,physicalEpoch,current};
-  if(!same(old?.selection,selection)||!sameActor)this.invalidateProjection();
+  if(!same(old?.selection,selection)||!sameActor)this.invalidateProjection(sameActor&&this.artifactReadRefreshing);
   this.selection.set(state);return state;
  }
  private clearCapabilityPresentation():void{this.capabilitySource=undefined;this.capabilityPresentation.set(undefined);}
@@ -163,7 +165,7 @@ export class NativeTaskOwnerService{
   // owner/selection/action and directory observation were already checked.
   this.capabilityPresentation.set({owner:prior?.owner??{},revision:(prior?.revision??0)+1,rows:directory.rows});
  }
- private invalidateProjection():void{this.artifactFence?.retire();this.snapshot.set(null);this.clearCapabilityPresentation();this.closeConfiguration();}
+ private invalidateProjection(soft=false):void{if(soft)this.artifactFence?.suspendForRead();else{this.artifactReadRefreshing=false;this.artifactFence?.retire();}this.snapshot.set(null);this.clearCapabilityPresentation();this.closeConfiguration();}
  /** The caller may retire the entire selected lane before changing mode. No
   * physical request in flight is discarded or retried by this operation. */
  unbind():boolean{
@@ -176,13 +178,13 @@ export class NativeTaskOwnerService{
   if(edge==='withdraw'){
    // A select request can legitimately receive physical withdraw before its
    // exact select snapshot. Rights already absent; retain that admission.
-   this.invalidateProjection();this.stopPoll();return;
+   this.invalidateProjection(this.artifactReadRefreshing);this.stopPoll();return;
   }
   if(edge==='ready'||edge==='clear'){
    this.invalidateProjection();this.observed=undefined;this.stopPoll();this.selecting.set(false);this.newEpoch();this.enabled.set(edge==='ready');
    this.selection.set(null);
    if(edge==='ready')this.refresh('ready');
-  }else if(edge==='refresh'){this.invalidateProjection();this.stopPoll();this.refresh('refresh');}
+  }else if(edge==='refresh'){this.artifactReadRefreshing=true;this.invalidateProjection(true);this.stopPoll();this.refresh('refresh');}
  }
  /** After the exact successful final history/handoff read, bind its real
   * public coordinates (only). A trusted original gesture permit authorizes
@@ -207,6 +209,7 @@ export class NativeTaskOwnerService{
   const sameActionRevision=next.projection.revision===this.highest;
   if((sameActionRevision&&!this.snapshot())||!nativeTaskSnapshotAdvances(this.observed,next))return false;
   if(sameActionRevision&&JSON.stringify(this.snapshot())===JSON.stringify(next))return true;
+  this.artifactReadRefreshing=false;if(next.projection.kind!=='running_task')this.artifactFence?.retire();
   this.highest=next.projection.revision;this.observed=nativeTaskSnapshotWitness(this.observed,next);this.snapshot.set(next);this.updateCapabilityPresentation(next.capabilityDirectory);
   // The same logical input remains mounted through its later read revisions.
   // Do not replace SelectionState while the transport awaits select receipt.

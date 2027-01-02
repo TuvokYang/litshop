@@ -13,6 +13,9 @@ use std::{collections::BTreeSet,path::Path};
 #[path="native_profile_defaults.rs"]
 mod defaults_apply;
 pub use defaults_apply::{NativeDefaultsPublication,NativeProfileConfiguration,safe_configuration_name};
+#[path="native_profile_probe.rs"]
+mod probe_choices;
+pub use probe_choices::NativeProbeChoices;
 
 pub struct NativeAgentSettingsRead {
     owner:AgentSettingsOwner,
@@ -25,6 +28,12 @@ pub struct NativeAgentSettingsSnapshot {
 }
 impl NativeAgentSettingsSnapshot {
     pub fn value(&self)->&Value{&self.value}
+    /// Only the actual GUI owner passes a current exact negotiated probe.
+    /// No provider/raw option ID is serialized or accepted here.
+    pub fn probe_choices(&self,id:&str,revision:u64,caps:&litshop_plugins::acp_sessions::NegotiatedCapabilities,guard:&ResultGuard)->Option<NativeProbeChoices>{
+        let profile=self.registry.profiles.iter().find(|p|p.id==id&&p.revision==revision)?;
+        let choices=NativeProbeChoices::from_probe(profile,caps,guard);choices.display()?;Some(choices)
+    }
     /// Host-only exact registry recheck for existing native editor reload.
     pub fn matches_registry(&self,current:&AgentRegistry)->bool{same_registry(&self.registry,current)}
     /// For a later exact native form takeover; no profile configuration
@@ -196,6 +205,25 @@ impl NativeAgentSettingsRead{
             self.verify_snapshot(snapshot,guard).is_ok()&&self.owner.verify_controls(Some(profile_id)).is_ok()&&current();
         if !verify(){return NativeDefaultsPublication::Rejected}
         defaults_apply::publish_configuration(&self.owner.registry_path(),&snapshot.registry,profile_id,expected_revision,config,verify)
+    }
+    /// Same exact native user Apply, with a host-only held Ready probe.
+    /// Ordinals are meaningful only in that immutable view and never raw
+    /// provider values. The GUI must keep its actual probe Arc current.
+    pub fn apply_profile_configuration_with_probe(&self,snapshot:&NativeAgentSettingsSnapshot,profile_id:&str,expected_revision:u64,config:NativeProfileConfiguration,
+        caps:&litshop_plugins::acp_sessions::NegotiatedCapabilities,patch:&std::collections::BTreeMap<String,u8>,guard:&ResultGuard,current:impl Fn()->bool)->NativeDefaultsPublication{
+        let Ok(expected)=default_registry_path()else{return NativeDefaultsPublication::Rejected};
+        let Some(profile)=snapshot.registry.profiles.iter().find(|p|p.id==profile_id&&p.revision==expected_revision)else{return NativeDefaultsPublication::Rejected};
+        if !safe_id(profile_id)||config.name.as_deref().is_some_and(|name|!safe_configuration_name(name)||guard.check_bytes(name.as_bytes()).is_err()||guard.check_json(&json!(name)).is_err()){
+            return NativeDefaultsPublication::Rejected
+        }
+        let Some(choices)=NativeProbeChoices::from_probe(profile,caps,guard).resolve(profile,patch)else{return NativeDefaultsPublication::Rejected};
+        // Guard resolved cleartext privately too; saved options have passed
+        // existing profile validation but never leave the native owner.
+        if guard.check_json(&json!(choices)).is_err(){return NativeDefaultsPublication::Rejected}
+        let verify=||current()&&self.verify_expected_registry(&expected).is_ok()&&
+            self.verify_snapshot(snapshot,guard).is_ok()&&self.owner.verify_controls(Some(profile_id)).is_ok()&&current();
+        if !verify(){return NativeDefaultsPublication::Rejected}
+        defaults_apply::publish_configuration_choices(&self.owner.registry_path(),&snapshot.registry,profile_id,expected_revision,config,Some(choices),verify)
     }
     fn verify_snapshot(&self,snapshot:&NativeAgentSettingsSnapshot,guard:&ResultGuard)->Result<()>{
         let actual=self.owner.read_registry()?;

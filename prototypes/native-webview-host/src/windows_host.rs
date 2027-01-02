@@ -206,7 +206,7 @@ impl Drop for ProvisionalView<'_>{
 }
 /// Hold in the exact GPUI root entity, never in an unrelated detached modal.
 pub struct NativeWebViewHost {
-    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, notify:Rc<RefCell<NotifyLane>>, reader:Rc<RefCell<ReaderLane>>,reader_busy:Rc<std::cell::Cell<bool>>,task:Rc<RefCell<TaskLane>>,task_busy:Rc<std::cell::Cell<bool>>,artifact:Rc<RefCell<ArtifactLane>>,artifact_busy:Rc<std::cell::Cell<bool>>,artifact_was_posted:bool,task_delivered_offer:Option<(u64,String)>,settings_clear_pending:bool, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
+    owner:Rc<OwnerState>, hwnd:HWND, router:Rc<RefCell<Router>>, view:Option<WebView>, container:Option<PrivateContainer>, owner_pin:Rc<NativePin>, menu:Rc<RefCell<MenuLane>>, notify:Rc<RefCell<NotifyLane>>, reader:Rc<RefCell<ReaderLane>>,reader_busy:Rc<std::cell::Cell<bool>>,task:Rc<RefCell<TaskLane>>,task_busy:Rc<std::cell::Cell<bool>>,artifact:Rc<RefCell<ArtifactLane>>,artifact_busy:Rc<std::cell::Cell<bool>>,artifact_was_posted:bool,artifact_presented:Option<native_artifact::PresentationStamp>,artifact_withdrawn_mode:Option<bool>,task_delivered_offer:Option<(u64,String)>,settings_clear_pending:bool, started:bool, page_loaded:Rc<std::cell::Cell<bool>>, library_ready:bool, capabilities_ready:bool, visible:bool,
 }
 impl NativeWebViewHost {
     /// # Safety
@@ -264,7 +264,7 @@ impl NativeWebViewHost {
         // owner subsequently replays the exact deferred ordinary close.
         if !creation.publish(){return Err(denied("owner close deferred during attach").into())}
         let view=provisional.take();drop(provisional);
-        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,notify,reader,reader_busy,task,task_busy,artifact,artifact_busy,artifact_was_posted:false,task_delivered_offer:None,settings_clear_pending:false,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
+        Ok(Self{owner:owner.inner.clone(),hwnd,router,view:Some(view),container:Some(container),owner_pin,menu,notify,reader,reader_busy,task,task_busy,artifact,artifact_busy,artifact_was_posted:false,artifact_presented:None,artifact_withdrawn_mode:None,task_delivered_offer:None,settings_clear_pending:false,started:false,page_loaded,library_ready:false,capabilities_ready:false,visible:false})
     }
     fn check(&self,window:&impl HasWindowHandle,owner:&OwnerBinding)->Result<&WebView>{
         if !Rc::ptr_eq(&self.owner,&owner.inner)||!self.owner.live.get()||!owner.pin_current(self.hwnd)||!self.owner_pin.current(self.hwnd)||exact_hwnd(window)?!=self.hwnd {
@@ -744,7 +744,7 @@ impl NativeWebViewHost {
     /// Only live-action projection withdrawn. Keep the exact current read
     /// offer for explicit user selection, never an old action revision.
     pub fn withdraw_task_snapshot(&mut self)->Result<()> {
-        let _=self.clear_artifact();
+        let _=self.withdraw_artifact(false);
         self.task.borrow_mut().withdraw_actions();
         let Some(view)=self.menu_view()else{return Ok(())};
         let _call=self.owner.call(false)?;let _=native_task::post(view,native_task::withdraw_wire())?;Ok(())
@@ -793,12 +793,17 @@ impl NativeWebViewHost {
     pub fn artifact_projection_current(&self)->bool{self.menu_view().is_some()&&self.artifact.borrow().publication_current()}
     fn artifact_no_overlap(&self)->bool{!self.reader_busy.get()&&!self.task_busy.get()&&self.router.borrow().pending.is_empty()&&!self.menu.borrow().intent_pending()&&!self.notify.borrow().intent_pending()}
     pub fn publish_artifact_snapshot(&mut self,bytes:&[u8])->Result<bool>{
-        if self.artifact_was_posted{self.clear_artifact()?;if self.artifact_was_posted{return Ok(false)}}
         if !self.artifact_no_overlap(){return Ok(false)}
-        let Some(view)=self.menu_view()else{return Ok(false)};let _call=self.owner.call(false)?;
-        if !native_menu::current_document(view){self.artifact.borrow_mut().invalidate();return Ok(false)}
         let serial=self.router.borrow().reader_fence.get();
         let Some((value,p,expected))=native_artifact::checked_projection(bytes,serial)else{return Ok(false)};
+        let stamp=native_artifact::PresentationStamp::from_projection(&p);
+        if self.artifact_presented.as_ref().is_some_and(|old|old.lineage!=stamp.lineage){
+            self.clear_artifact()?;if self.artifact_presented.is_some(){return Ok(false)}
+        }else if self.artifact_was_posted{
+            self.withdraw_artifact(false)?;if self.artifact_was_posted{return Ok(false)}
+        }
+        let Some(view)=self.menu_view()else{return Ok(false)};let _call=self.owner.call(false)?;
+        if !native_menu::current_document(view){self.artifact.borrow_mut().invalidate();return Ok(false)}
         let context={self.artifact.borrow().publication_context(&p)};
         let Some((document,surface,serial))=context else{return Ok(false)};
         if !native_artifact::post(view,value)?{self.artifact.borrow_mut().invalidate();return Ok(false)}
@@ -806,9 +811,10 @@ impl NativeWebViewHost {
         let mut needs_clear=true;
         if !installed{
             self.artifact.borrow_mut().invalidate();
-            needs_clear=!native_artifact::post(view,serde_json::json!({"version":1,"type":"workbench.artifact.clear"})).unwrap_or(false);
+            needs_clear=!native_artifact::post(view,stamp.clear_wire()).unwrap_or(false);
         }
-        self.artifact_was_posted=needs_clear;Ok(installed)
+        self.artifact_was_posted=needs_clear;
+        self.artifact_presented=needs_clear.then_some(stamp);self.artifact_withdrawn_mode=None;Ok(installed)
     }
     pub fn take_artifact(&mut self)->Option<ArtifactJob>{
         let Some(view)=self.menu_view()else{self.artifact.borrow_mut().invalidate();return None};
@@ -831,12 +837,24 @@ impl NativeWebViewHost {
         let accepted=self.artifact.borrow_mut().consume_after_post(&job,success&&posted.as_ref().is_ok_and(|v|*v));
         posted?;Ok(accepted)
     }
+    /// Temporary projection withdrawal. Keep exact posted lineage only
+    /// as a display stamp; all physical action/choice permits are gone.
+    pub fn withdraw_artifact(&mut self,historical:bool)->Result<()>{
+        self.artifact.borrow_mut().invalidate();
+        if self.artifact_withdrawn_mode==Some(historical){return Ok(())}
+        let Some(stamp)=self.artifact_presented.clone()else{return Ok(())};
+        let posted=if let Some(view)=self.menu_view(){let _call=self.owner.call(false)?;if native_menu::current_document(view){native_artifact::post(view,stamp.withdraw_wire(historical))?}else{false}}else{false};
+        if !posted{return Err(denied("native artifact withdrawal unavailable").into())}
+        self.artifact_was_posted=false;self.artifact_withdrawn_mode=Some(historical);Ok(())
+    }
+    /// Definitive owner/selection/attempt loss, including a previously
+    /// withdrawn view: target the exact posted stamp, not a newer display.
     pub fn clear_artifact(&mut self)->Result<()>{
         self.artifact.borrow_mut().invalidate();
-        if !self.artifact_was_posted{return Ok(())}
+        let Some(stamp)=self.artifact_presented.clone()else{return Ok(())};
         if !self.owner.live.get()||!self.owner_pin.current(self.hwnd)||!self.container.as_ref().is_some_and(|c|c.current()){return Ok(())}
-        let posted=if let Some(view)=self.view.as_ref(){let _call=self.owner.call(true)?;native_artifact::post(view,serde_json::json!({"version":1,"type":"workbench.artifact.clear"}))?}else{false};
-        if posted{self.artifact_was_posted=false;}
+        let posted=if let Some(view)=self.view.as_ref(){let _call=self.owner.call(true)?;native_artifact::post(view,stamp.clear_wire())?}else{false};
+        if posted{self.artifact_was_posted=false;self.artifact_presented=None;self.artifact_withdrawn_mode=None;}
         Ok(())
     }
     /// Existing native close/dirty guard calls this only after it has itself

@@ -6,11 +6,11 @@
  //! bounded read job off the UI lane, and conceal its WebView before native
  //! form handoff. No new platform IPC route is registered here.
 use super::*;
-use litshop_rpc::native_agent_settings_view::{NativeAgentSettingsRead,NativeAgentSettingsSnapshot};
+use litshop_rpc::native_agent_settings_view::{NativeAgentSettingsRead,NativeAgentSettingsSnapshot,NativeProbeChoices};
 use litshop_plugins::execution_result_guard::ResultGuard;
 use serde::Deserialize;
 use serde_json::{json,Value};
-use std::{collections::BTreeSet,path::PathBuf,sync::{Arc,atomic::Ordering}};
+use std::{collections::{BTreeSet,BTreeMap},path::PathBuf,sync::{Arc,atomic::Ordering}};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -123,28 +123,34 @@ fn optional_profile_name<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Resu
 enum NativeSettingsCommand{
     AddProfile{},
     EditProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
+    ReviewProfileProbe{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     DeleteProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     SetRole{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,role:AgentRoleKind,enabled:bool},
     ReviewProfileDefaults{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,#[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles},
     ApplyProfileDefaults{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,#[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles},
     ApplyProfileConfiguration{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,
         #[serde(default,deserialize_with="optional_profile_name")] name:Option<String>,enabled:bool,#[serde(rename="timeoutSeconds")] timeout_seconds:u64,
-        #[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles},
+        #[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles,
+        #[serde(default)] choices:BTreeMap<String,u8>},
 }
 impl NativeSettingsCommand{
-    fn matches(&self,snapshot:&NativeAgentSettingsSnapshot)->bool{
+    fn matches(&self,snapshot:&NativeAgentSettingsSnapshot,probes:&BTreeMap<String,PresentedProbe>)->bool{
         match self{
             Self::AddProfile{}=>snapshot.value()["profiles"].as_array().is_some_and(|p|p.len()<64),
             Self::EditProfile{profile_id,profile_revision}|Self::DeleteProfile{profile_id,profile_revision}=>
                 snapshot.matches_selection(profile_id,*profile_revision,None),
+            Self::ReviewProfileProbe{profile_id,profile_revision}=>snapshot.matches_selection(profile_id,*profile_revision,None)&&
+                snapshot.value()["profiles"].as_array().is_some_and(|rows|rows.iter().any(|row|row["id"].as_str()==Some(profile_id.as_str())&&row["enabled"].as_bool()==Some(true))),
             Self::SetRole{profile_id,profile_revision,role,enabled}=>
                 snapshot.matches_selection(profile_id,*profile_revision,Some((*role,*enabled))),
             Self::ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}|Self::ApplyProfileDefaults{profile_id,profile_revision,context_budget,roles}=>
                 native_defaults_budget(context_budget).is_some_and(|budget|defaults_changed(snapshot,profile_id,*profile_revision,budget,roles.value())),
-            Self::ApplyProfileConfiguration{profile_id,profile_revision,name,enabled,timeout_seconds,context_budget,roles}=>
+            Self::ApplyProfileConfiguration{profile_id,profile_revision,name,enabled,timeout_seconds,context_budget,roles,choices}=>
+                (1..=3600).contains(timeout_seconds)&&name.as_deref().is_none_or(litshop_rpc::native_agent_settings_view::safe_configuration_name)&&
                 native_defaults_budget(context_budget).is_some_and(|budget|native_configuration_changed(snapshot,profile_id,*profile_revision,&litshop_rpc::native_agent_settings_view::NativeProfileConfiguration{
                     name:name.clone(),enabled:*enabled,timeout_seconds:*timeout_seconds,context_budget:budget,roles:roles.value()
-                })),
+                })||(snapshot.matches_selection(profile_id,*profile_revision,None)&&!choices.is_empty()&&probes.get(profile_id).is_some_and(|p|p.revision==*profile_revision&&p.choices.matches(choices))))&&
+                (choices.is_empty()||probes.get(profile_id).is_some_and(|p|p.revision==*profile_revision&&p.choices.matches(choices))),
         }
     }
 }
@@ -152,11 +158,18 @@ fn request_uuid(s:&str)->Option<Uuid>{
     let id=Uuid::parse_str(s).ok()?;
     (id.get_version_num()==4&&id.to_string()==s).then_some(id)
 }
+struct PresentedProbe{revision:u64,caps:Arc<NegotiatedCapabilities>,choices:NativeProbeChoices}
+impl PresentedProbe{
+ fn current(&self,owner:&AgentWindow,id:&str)->bool{
+    owner.profile_probes.get(id).is_some_and(|p|p.revision==self.revision&&p.phase==SessionPhase::Ready&&p.capabilities.as_ref().is_some_and(|c|Arc::ptr_eq(c,&self.caps)))
+ }
+}
 struct Presented{
     snapshot:NativeAgentSettingsSnapshot,
     view_id:String,
     revision:u64,
     handoff:bool,
+    probes:BTreeMap<String,PresentedProbe>,
 }
 struct Pending{ticket:Arc<()>,view_id:String,revision:u64,mode:NativeSettingsPresentation}
 pub(crate) struct NativeAgentSettingsBridge{
@@ -210,12 +223,27 @@ impl NativeAgentSettingsBridge{
             value["capabilities"]["deleteProfile"]=json!(true);
             value["capabilities"]["editRoles"]=json!(true);
         }
+        let mut probes=BTreeMap::new();
+        if handoff{if let Some(rows)=value.get_mut("profiles").and_then(Value::as_array_mut){
+            for row in rows{
+                let (Some(id),Some(revision))=(row["id"].as_str().map(str::to_owned),row["revision"].as_u64())else{continue};
+                let probe=owner.profile_probes.get(&id).filter(|p|p.revision==revision);
+                if let Some(probe)=probe{if let Some(status)=match probe.phase{
+                    SessionPhase::Ready=>Some("ready"),SessionPhase::Failed=>Some("failed"),SessionPhase::Closed=>Some("closed"),_=>None
+                }{row["probeStatus"]=json!(status);}}
+                if let Some(caps)=probe.filter(|p|p.phase==SessionPhase::Ready).and_then(|p|p.capabilities.clone()){
+                    if let Some(choices)=snapshot.probe_choices(&id,revision,&caps,&self.guard){
+                        if let Some(display)=choices.display(){row["probeChoices"]=display;probes.insert(id,PresentedProbe{revision,caps,choices});}
+                    }
+                }
+            }
+        }}
         // Keep live credential guard through final UI-side release. No
         // native form data or profile secrets are on this lane.
         self.guard.check_json(&value).ok()?;
         self.guard.check_bytes(&serde_json::to_vec(&value).ok()?).ok()?;
         self.reader=Some(reader);
-        self.presented=Some(Presented{snapshot,view_id:pending.view_id,revision:pending.revision,handoff});
+        self.presented=Some(Presented{snapshot,view_id:pending.view_id,revision:pending.revision,handoff,probes});
         Some(value)
     }
     /// Consume exactly one matching current view before taking over the
@@ -227,7 +255,7 @@ impl NativeAgentSettingsBridge{
         let id=request_uuid(&intent.request_id)?;
         let view=self.presented.as_ref()?;
         if intent.version!=1||intent.kind!=IntentKind::Review||intent.view_id!=view.view_id||intent.expected_revision!=view.revision||
-            !view.handoff||self.seen.contains(&id)||!intent.command.matches(&view.snapshot){return None;}
+            !view.handoff||self.seen.contains(&id)||!intent.command.matches(&view.snapshot,&view.probes){return None;}
         let reader=self.reader.clone()?;
         let view=self.presented.take()?;
         self.revoke_handoff();self.seen.insert(id);
@@ -235,7 +263,7 @@ impl NativeAgentSettingsBridge{
         // scan, provider launch, or modal side effect is done here.
         reader.verify_current(&view.snapshot,&self.guard).ok()?;
         let token=Arc::new(std::sync::atomic::AtomicBool::new(true));self.issued_handoff=Some(token.clone());
-        Some(NativeSettingsFormHandoff{scope:self.scope.clone(),reader,snapshot:view.snapshot,guard:self.guard.clone(),command:intent.command,token})
+        Some(NativeSettingsFormHandoff{scope:self.scope.clone(),reader,snapshot:view.snapshot,guard:self.guard.clone(),command:intent.command,token,probes:view.probes})
     }
 }
 
@@ -254,6 +282,7 @@ pub(crate) struct NativeSettingsFormHandoff{
     guard:ResultGuard,
     command:NativeSettingsCommand,
     token:Arc<std::sync::atomic::AtomicBool>,
+    probes:BTreeMap<String,PresentedProbe>,
 }
 impl NativeSettingsFormHandoff{
     /// Explicit, trusted, one-use Angular Apply is distinct from legacy form
@@ -275,11 +304,16 @@ impl NativeSettingsFormHandoff{
                 let result=self.reader.apply_profile_defaults(&self.snapshot,&profile_id,profile_revision,budget,role_values,&self.guard,current);
                 (profile_id,result)
             },
-            NativeSettingsCommand::ApplyProfileConfiguration{profile_id,profile_revision,name,enabled,timeout_seconds,context_budget,roles}=>{
+            NativeSettingsCommand::ApplyProfileConfiguration{profile_id,profile_revision,name,enabled,timeout_seconds,context_budget,roles,choices}=>{
                 let Some(budget)=native_defaults_budget(&context_budget)else{return Rejected};
                 let config=NativeProfileConfiguration{name,enabled,timeout_seconds,context_budget:budget,roles:roles.value()};
-                if !native_configuration_changed(&self.snapshot,&profile_id,profile_revision,&config){return Rejected}
-                let result=self.reader.apply_profile_configuration(&self.snapshot,&profile_id,profile_revision,config,&self.guard,current);
+                let result=if choices.is_empty(){
+                    if !native_configuration_changed(&self.snapshot,&profile_id,profile_revision,&config){return Rejected}
+                    self.reader.apply_profile_configuration(&self.snapshot,&profile_id,profile_revision,config,&self.guard,current)
+                }else{
+                    let Some(probe)=self.probes.get(&profile_id).filter(|p|p.revision==profile_revision&&p.choices.matches(&choices)&&p.current(owner,&profile_id))else{return Rejected};
+                    self.reader.apply_profile_configuration_with_probe(&self.snapshot,&profile_id,profile_revision,config,&probe.caps,&choices,&self.guard,||current()&&probe.current(owner,&profile_id))
+                };
                 (profile_id,result)
             },
             _=>return Rejected,
@@ -310,6 +344,17 @@ impl NativeSettingsFormHandoff{
                 },
                 EditProfile{profile_id,profile_revision}=>{
                     if !owner.open_settings_profile_exact(profile_id,profile_revision,&self.snapshot,window,cx)?{return Ok(false);}
+                },
+                ReviewProfileProbe{profile_id,profile_revision}=>{
+                    if !owner.open_settings_profile_exact(profile_id.clone(),profile_revision,&self.snapshot,window,cx)?{return Ok(false);}
+                    anyhow::ensure!(owner.registry.profiles.iter().any(|p|p.id==profile_id&&p.revision==profile_revision&&p.enabled),"Profile unavailable");
+                    // Existing native review is the sole permission to start
+                    // the test's temporary process. No launch/approval here.
+                    owner.settings_page=SettingsPage::Capabilities;
+                    owner.test_connection(&profile_id,window,cx)?;
+                    // Let the actual test review/session settle, then return
+                    // to a fresh Angular physical document with real probe.
+                    owner.profile_expanded=false;
                 },
                 DeleteProfile{profile_id,profile_revision}=>{
                     if !owner.open_settings_profile_exact(profile_id,profile_revision,&self.snapshot,window,cx)?{return Ok(false);}

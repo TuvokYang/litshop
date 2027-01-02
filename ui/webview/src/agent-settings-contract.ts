@@ -47,10 +47,16 @@ export interface AgentModelOverview {
   acpPromptCapabilities?:{text:boolean;image:boolean;audio:boolean;embeddedContext:boolean};
   offerId?:{providerId:string;apiModelId:string};priceInfo:ModelPriceInfo[];catalogReference?:ModelCatalogReference;catalogLongDecode?:ModelLongDecodeReference;
 }
+/** Public labels plus view-local ordinal; only dedicated native physical
+ * settings owner may publish these from an exact Ready probe. */
+export type ProfileProbeKind='model'|'thinking';
+export interface ProfileProbeChoice{values:string[];selected:number;current:string}
+export type ProfileProbeChoices=Partial<Record<ProfileProbeKind,ProfileProbeChoice>>;
 export interface AgentProfileRow {
   id:string;revision:number;name:string;enabled:boolean;roles:AgentRole[];
   provider?:string;model?:string;thinking?:string;contextBudget?:number;
   modelConfigured?:boolean;thinkingConfigured?:boolean;modelOverview?:AgentModelOverview;
+  probeChoices?:ProfileProbeChoices;probeStatus?:'ready'|'failed'|'closed';
   connection?:ProfileConnection;prompt?:ProfilePrompt;network?:ProfileNetwork;
   capabilities?:string[];transport?:'native'|'xml'|'both';toolCount?:number;
   // These are owner-configured preferences, not discovered provider capability.
@@ -163,7 +169,14 @@ export function validAgentModelOverview(v:unknown):v is AgentModelOverview {
     (v.catalogReference===undefined||source!=='acp'&&validCatalogReference(v.catalogReference,v.model))&&(v.acpPromptCapabilities===undefined||source!=='catalog_reference')&&(v.offerId===undefined||source!=='acp')&&
     ((v.priceInfo as unknown[]).length===0||v.offerId!==undefined&&source!=='acp');
 }
-const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies','connection','prompt','network','modelConfigured','thinkingConfigured','modelOverview'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,8,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>profileLabel(x,256))&&opt(v.model,x=>profileLabel(x,256))&&opt(v.thinking,x=>profileLabel(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies)&&opt(v.connection,connection)&&opt(v.prompt,prompt)&&opt(v.network,network)&&opt(v.modelConfigured,bool)&&opt(v.thinkingConfigured,bool)&&opt(v.modelOverview,validAgentModelOverview);
+const publicThinkingLabel=(v:unknown)=>one(v,['none','off','minimal','low','medium','high','xhigh','max','auto','default','extra-high'] as const);
+function profileProbeChoices(v:unknown):boolean{
+ if(!only(v,['model','thinking'])||Object.keys(v).length===0)return false;
+ return Object.entries(v).every(([kind,c])=>only(c,['values','selected','current'])&&
+    list(c.values,64,kind==='model'?publicModelLabel:publicThinkingLabel)&&c.values.length>0&&unique(c.values,x=>x)&&
+    pos(c.selected)&&c.selected<=c.values.length+1&&c.values.includes(c.current));
+}
+const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies','connection','prompt','network','modelConfigured','thinkingConfigured','modelOverview','probeChoices','probeStatus'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,8,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>profileLabel(x,256))&&opt(v.model,x=>profileLabel(x,256))&&opt(v.thinking,x=>profileLabel(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies)&&opt(v.connection,connection)&&opt(v.prompt,prompt)&&opt(v.network,network)&&opt(v.modelConfigured,bool)&&opt(v.thinkingConfigured,bool)&&opt(v.modelOverview,validAgentModelOverview)&&opt(v.probeChoices,profileProbeChoices)&&opt(v.probeStatus,x=>one(x,['ready','failed','closed'] as const))&&(v.probeChoices===undefined||v.probeStatus==='ready');
 const resource=(v:unknown)=>only(v,['id','revision','name','level','module','selected','effective','applied','editable'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&one(v.level,['global','workspace','task'])&&one(v.module,['skills','workflows','mcp','rules'])&&bool(v.selected)&&bool(v.effective)&&opt(v.applied,bool)&&bool(v.editable)&&(!v.effective||v.selected);
 const workspace=(v:unknown)=>only(v,['operation','inside','outside','insideEditable','outsideEditable','effectiveInside','effectiveOutside','reviewerAvailable','mode','allowedModes'])&&one(v.operation,policyOperations)&&['inside','outside','insideEditable','outsideEditable'].every(k=>bool(v[k]))&&['effectiveInside','effectiveOutside','reviewerAvailable'].every(k=>opt(v[k],bool))&&opt(v.mode,x=>one(x,policyModes))&&opt(v.allowedModes,x=>list(x,3,y=>one(y,policyModes))&&unique(x,y=>y))&&(!v.allowedModes||v.mode!==undefined);
 const roleBinding=(v:unknown)=>only(v,['id','revision','role','name','profileId','profileRevision','preferred','available'])&&id(v.id)&&pos(v.revision)&&one(v.role,researchAgentRoles)&&text(v.name,256)&&id(v.profileId)&&opt(v.profileRevision,pos)&&bool(v.preferred)&&bool(v.available)&&(!v.available||v.profileRevision!==undefined);
@@ -193,6 +206,7 @@ export function decodeAgentSettings(value:unknown,ownerChannel:boolean):Settings
   // Even a forged payload with valid fields cannot turn the unprivileged lane
   // into an owner settings channel. It cannot carry pending private reviews.
   if(!ownerChannel&&(Object.values(c).some(Boolean)||s.pending||s.profiles||s.roleBindings||s.resources||s.workspacePolicy))return;
+  if(s.profiles?.some(p=>(p.probeChoices!==undefined||p.probeStatus!==undefined))&&(!ownerChannel||s.scope!==undefined||!c.editProfile))return;
   if(c.reviewPending!==!!s.pending)return;
   if((s.workspacePolicy||s.roleBindings)&&!s.scope)return;
   for(const r of s.resources??[]){if(r.level==='workspace'&&!s.scope?.workspaceId||r.level==='task'&&!s.scope?.taskId||r.editable&&!c.editResource)return}

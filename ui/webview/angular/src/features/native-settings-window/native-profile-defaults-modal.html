@@ -26,6 +26,20 @@
       @if(view.maxOutput;as output){<div><span>{{view.ordinaryOutput?(view.zh?'默认最大输出':'Ordinary max output'):(view.zh?'最大输出':'Max output')}}</span><span>{{output.value}} tokens @if(output.reference){<small class="defaults-reference">{{view.zh?'资料参考':'Reference'}}</small>}</span></div>}
     </div>
   }
+  @for(choice of view.probeOptions;track choice.kind){
+    <label class="defaults-field"><span>{{choice.kind==='model'?(view.zh?'模型':'Model'):(view.zh?'思考等级':'Thinking')}}</span>
+      <select class="defaults-input" [value]="choice.selected" (change)="store.setProbe(choice.kind,$event)">
+        @for(item of choice.items;track item.index){<option [value]="item.index" [selected]="item.index===choice.selected">{{item.label}}</option>}
+      </select>
+      <small class="defaults-help">{{view.zh?'测试时的选择':'Observed during test'}}：{{choice.current}}</small>
+    </label>
+  }
+  @if(view.probeStatus){
+    <small class="defaults-help" role="status">{{view.probeStatus==='ready'?(view.zh?'连接测试通过':'Connection test passed'):view.probeStatus==='failed'?(view.zh?'连接测试失败':'Connection test failed'):(view.zh?'连接测试已结束':'Connection test ended')}}</small>
+  }
+  @if(view.canProbe){
+    <button type="button" class="agent-settings-button defaults-probe" [disabled]="view.changed" (click)="probe.emit($event)">{{view.zh?'测试连接并读取可选模型':'Test connection & read model options'}}</button>
+  }
   <label class="defaults-field"><span>{{view.zh?'本地上下文限制':'Local context limit'}}</span>
     <input class="defaults-input" type="text" maxlength="32" [ngModel]="store.budget()" (ngModelChange)="store.setBudget($event)" [attr.aria-invalid]="!view.valid" [placeholder]="view.zh?'不另设限制':'No additional limit'">
     <small class="defaults-help">{{view.zh?'可输入整数、k 或 M。留空表示不另设本地限制，不会改变模型的上下文窗口或最大输出。':'Enter a positive integer, k or M. Blank means no extra local limit; this does not change the model context window or max output.'}}</small>
@@ -38,7 +52,7 @@
       }
     </div>
   </div>
-  <small class="defaults-help">{{view.zh?'应用保存上述配置。连接路径、模型选项和认证等在高级配置中编辑。':'Apply saves these settings. Edit connection paths, model choices and authentication in advanced settings.'}}</small>
+  <small class="defaults-help">{{view.zh?'应用保存上述配置。连接路径、其它高级选项和认证在高级配置中编辑。':'Apply saves these settings. Edit connection paths, additional options and authentication in advanced settings.'}}</small>
   <button type="button" class="agent-settings-button defaults-full-editor" [disabled]="view.changed" (click)="fullEditor.emit($event)">{{view.zh?'连接与高级配置…':'Connection & advanced settings…'}}</button>
  </div>
  <div modal-actions class="defaults-actions">

@@ -1,5 +1,5 @@
 import {computed,Injectable,signal} from '@angular/core';
-import {agentRoles,matchSettingsIntent,type AgentProfileRow,type AgentRole,type SettingsIntent,type SettingsSnapshot} from '../../../../src/agent-settings-contract.js';
+import {agentRoles,matchSettingsIntent,type AgentProfileRow,type ProfileProbeKind,type AgentRole,type SettingsIntent,type SettingsSnapshot} from '../../../../src/agent-settings-contract.js';
 import {fullRoleName} from '../agent-settings/settings-presentation';
 
 const MAX_CONTEXT_BUDGET=4_294_967_295;
@@ -13,9 +13,37 @@ export interface NativeDefaultsCommand {
 }
 export type NativeConfigurationCommand=Omit<NativeDefaultsCommand,'kind'>&{
  readonly kind:'apply_profile_configuration';readonly name?:string;readonly enabled:boolean;readonly timeoutSeconds:number;
+ readonly choices?:Readonly<Partial<Record<ProfileProbeKind,number>>>;
 };
 export type NativeProfileApplyCommand=NativeDefaultsCommand|NativeConfigurationCommand;
 export type NativeDefaultsIntent=Omit<SettingsIntent,'command'|'scope'>&{command:NativeProfileApplyCommand};
+export type NativeProbeCommand={kind:'review_profile_probe';profileId:string;profileRevision:number};
+export type NativeProbeIntent=Omit<SettingsIntent,'command'|'scope'>&{command:NativeProbeCommand};
+const probeKinds=['model','thinking'] as const;
+function exactEnvelope(current:SettingsSnapshot,raw:unknown):raw is Record<string,unknown>&{command:Record<string,unknown>}{
+ return current.scope===undefined&&current.capabilities.editProfile&&record(raw)&&
+   exact(raw,['version','type','viewId','expectedRevision','requestId','command'])&&raw.version===1&&raw.type==='agent.settings.review'&&
+   raw.viewId===current.viewId&&raw.expectedRevision===current.revision&&typeof raw.requestId==='string'&&
+   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(raw.requestId)&&record(raw.command);
+}
+export function matchNativeProbe(current:SettingsSnapshot,raw:unknown):NativeProbeCommand|undefined{
+ if(!exactEnvelope(current,raw))return;
+ const c=raw.command;if(c.kind!=='review_profile_probe'||!exact(c,['kind','profileId','profileRevision']))return;
+ const p=current.profiles?.find(p=>p.id===c.profileId&&p.revision===c.profileRevision&&p.enabled);
+ return p?{kind:'review_profile_probe',profileId:p.id,profileRevision:p.revision}:undefined;
+}
+function probePatch(p:AgentProfileRow,raw:unknown):Partial<Record<ProfileProbeKind,number>>|undefined{
+ if(!record(raw)||Object.keys(raw).length<1||Object.keys(raw).length>2)return;
+ const result:Partial<Record<ProfileProbeKind,number>>={};
+ for(const [key,index] of Object.entries(raw)){
+  if(!probeKinds.includes(key as ProfileProbeKind)||typeof index!=='number'||!Number.isInteger(index))return;
+  const descriptor=p.probeChoices?.[key as ProfileProbeKind];
+  if(!descriptor||index<1||index>descriptor.values.length+1||index===descriptor.selected)return;
+  result[key as ProfileProbeKind]=index;
+ }
+ return result;
+}
+
 const roleValues=(p:AgentProfileRow):DefaultsRoles=>Object.fromEntries(agentRoles.map(r=>[r,p.roles.includes(r)])) as DefaultsRoles;
 function canonicalBudget(value:string):string|undefined{
  const s=value.trim();if(!s)return 'default';
@@ -55,7 +83,7 @@ export function matchNativeDefaults(current:SettingsSnapshot,raw:unknown):Native
  const keys=['kind','profileId','profileRevision','contextBudget','roles'];
  const config=c.kind==='apply_profile_configuration';
  if(config){
-  const expected=[...keys,'enabled','timeoutSeconds',...(Object.hasOwn(c,'name')?['name']:[])];
+  const expected=[...keys,'enabled','timeoutSeconds',...(Object.hasOwn(c,'name')?['name']:[]),...(Object.hasOwn(c,'choices')?['choices']:[])];
   if(!exact(c,expected)||typeof c.enabled!=='boolean'||typeof c.timeoutSeconds!=='number'||!Number.isInteger(c.timeoutSeconds)||c.timeoutSeconds<1||c.timeoutSeconds>3600||
    (Object.hasOwn(c,'name')&&(typeof c.name!=='string'||!safeConfigurationName(c.name))))return;
  }else if(c.kind!=='apply_profile_defaults'||!exact(c,keys))return;
@@ -70,9 +98,11 @@ export function matchNativeDefaults(current:SettingsSnapshot,raw:unknown):Native
  if(config){
   const oldTimeout=savedTimeout(p);if(oldTimeout===undefined||typeof c.enabled!=='boolean'||typeof c.timeoutSeconds!=='number')return;
   const name=typeof c.name==='string'?c.name:undefined;
-  if(!defaultsChanged&&c.enabled===p.enabled&&c.timeoutSeconds===oldTimeout&&(name===undefined||name===p.name))return;
+  const choices=Object.hasOwn(c,'choices')?probePatch(p,c.choices):undefined;
+  if(Object.hasOwn(c,'choices')&&!choices)return;
+  if(!choices&&!defaultsChanged&&c.enabled===p.enabled&&c.timeoutSeconds===oldTimeout&&(name===undefined||name===p.name))return;
   return {kind:'apply_profile_configuration',profileId:p.id,profileRevision:p.revision,contextBudget:c.contextBudget,roles,
-   enabled:c.enabled,timeoutSeconds:c.timeoutSeconds,...(name===undefined?{}:{name})};
+   enabled:c.enabled,timeoutSeconds:c.timeoutSeconds,...(name===undefined?{}:{name}),...(choices?{choices}:{})};
  }
  if(!defaultsChanged)return;
  return {kind:'apply_profile_defaults',profileId:p.id,profileRevision:p.revision,contextBudget:c.contextBudget,roles};
@@ -89,6 +119,7 @@ export class NativeProfileDefaultsStore{
  readonly enabled=signal(false);
  readonly timeout=signal('');
  private readonly roleState=signal<DefaultsRoles|null>(null);
+ private readonly selections=signal<Partial<Record<ProfileProbeKind,number>>>({});
  readonly view=computed(()=>{
   const active=this.selected(),roles=this.roleState();if(!active||!roles)return null;
   const lang=active.snapshot.locale,zh=lang==='zh-CN',p=active.profile,overview=p.modelOverview;
@@ -98,12 +129,18 @@ export class NativeProfileDefaultsStore{
   const name=this.name()===p.name?p.name:this.name().trim();
   const timeout=metadataAvailable?canonicalTimeout(this.timeout()):undefined;
   const metadataChanged=metadataAvailable&&(name!==p.name||this.enabled()!==p.enabled||timeout!==oldTimeout);
+  const probeOptions=probeKinds.flatMap(kind=>{
+   const descriptor=p.probeChoices?.[kind];if(!descriptor||!metadataAvailable)return [];
+   return [{kind,items:[{index:1,label:zh?'默认':'Default'},...descriptor.values.map((label,i)=>({index:i+2,label}))],
+     current:descriptor.current,selected:this.selections()[kind]??descriptor.selected}];
+  });
+  const probeChanged=probeOptions.some(o=>o.selected!==p.probeChoices?.[o.kind]?.selected);
   const validMetadata=!metadataAvailable||((name===p.name||safeConfigurationName(name))&&timeout!==undefined);
   return {name:p.name,lang,zh,context,maxOutput,ordinaryOutput:overview?.catalogLongDecode!==undefined&&overview.maxOutputSource==='catalog_reference',
-   model:overview?.model??p.model,thinking:p.thinking,connection:p.connection,metadataAvailable,metadataChanged,
+   model:probeOptions.some(o=>o.kind==='model')?undefined:overview?.model??p.model,thinking:probeOptions.some(o=>o.kind==='thinking')?undefined:p.thinking,probeStatus:p.probeStatus,connection:p.connection,metadataAvailable,metadataChanged,probeOptions,probeChanged,canProbe:p.enabled,
    roles:agentRoles.map(key=>({key,label:fullRoleName(lang,key),checked:roles[key],disabled:!active.snapshot.capabilities.editRoles})),
    valid:canonicalBudget(this.budget())!==undefined&&validMetadata,
-   changed:metadataChanged||savedBudget(p)!==canonicalBudget(this.budget())||agentRoles.some(r=>p.roles.includes(r)!==roles[r])};
+   changed:probeChanged||metadataChanged||savedBudget(p)!==canonicalBudget(this.budget())||agentRoles.some(r=>p.roles.includes(r)!==roles[r])};
  });
  open(snapshot:SettingsSnapshot|null,request:SettingsIntent,epoch:number):boolean{
   if(this.selected()||!snapshot||snapshot.scope!==undefined||!snapshot.capabilities.editProfile)return false;
@@ -113,9 +150,9 @@ export class NativeProfileDefaultsStore{
   this.selected.set({snapshot,epoch,profile,requestId:request.requestId});
   this.budget.set(profile.contextBudget===undefined?'':String(profile.contextBudget));
   this.name.set(profile.name);this.enabled.set(profile.enabled);this.timeout.set(savedTimeout(profile)===undefined?'':String(savedTimeout(profile)));
-  this.roleState.set(roleValues(profile));return true;
+  this.selections.set({});this.roleState.set(roleValues(profile));return true;
  }
- close():boolean{const existed=this.selected()!==null;this.selected.set(null);this.roleState.set(null);this.budget.set('');this.name.set('');this.enabled.set(false);this.timeout.set('');return existed}
+ close():boolean{const existed=this.selected()!==null;this.selected.set(null);this.roleState.set(null);this.selections.set({});this.budget.set('');this.name.set('');this.enabled.set(false);this.timeout.set('');return existed}
  current(snapshot:SettingsSnapshot|null,epoch:number):boolean{
   const active=this.selected();return !!active&&active.snapshot===snapshot&&active.epoch===epoch;
  }
@@ -128,6 +165,16 @@ export class NativeProfileDefaultsStore{
   if(!this.selected()?.snapshot.capabilities.editRoles||!agentRoles.includes(role)||!(event.target instanceof HTMLInputElement))return;
   const checked=event.target.checked;
   this.roleState.update(old=>old?{...old,[role]:checked}:old);
+ }
+ setProbe(kind:ProfileProbeKind,event:Event):void{
+  const d=this.selected()?.profile.probeChoices?.[kind];
+  if(!d||!(event.target instanceof HTMLSelectElement))return;
+  const index=Number(event.target.value);if(Number.isInteger(index)&&index>=1&&index<=d.values.length+1)this.selections.update(old=>({...old,[kind]:index}));
+ }
+ probeIntent(snapshot:SettingsSnapshot|null,epoch:number):NativeProbeIntent|undefined{
+  const current=this.selected(),view=this.view();if(!current||!view||view.changed||!view.canProbe||!this.current(snapshot,epoch))return;
+  return {version:1,type:'agent.settings.review',viewId:current.snapshot.viewId,expectedRevision:current.snapshot.revision,requestId:current.requestId,
+   command:{kind:'review_profile_probe',profileId:current.profile.id,profileRevision:current.profile.revision}};
  }
  fullEditorIntent(snapshot:SettingsSnapshot|null,epoch:number):SettingsIntent|undefined{
   const current=this.selected(),view=this.view();if(!current||!view||view.changed||!this.current(snapshot,epoch))return;
@@ -143,10 +190,11 @@ export class NativeProfileDefaultsStore{
   const vm=this.view();if(!vm?.valid||!vm.changed)return;
   const basic={profileId:p.id,profileRevision:p.revision,contextBudget:budget,roles:{...roles}};
   let raw:NativeDefaultsIntent;
-  if(vm.metadataChanged){
+  if(vm.metadataChanged||vm.probeChanged){
    const timeout=canonicalTimeout(this.timeout());if(timeout===undefined)return;
    const name=this.name()===p.name?p.name:this.name().trim();
-   raw={...base,command:{kind:'apply_profile_configuration',...basic,enabled:this.enabled(),timeoutSeconds:timeout,...(name===p.name?{}:{name})}};
+   const choices=Object.fromEntries(vm.probeOptions.filter(o=>o.selected!==p.probeChoices?.[o.kind]?.selected).map(o=>[o.kind,o.selected]));
+   raw={...base,command:{kind:'apply_profile_configuration',...basic,enabled:this.enabled(),timeoutSeconds:timeout,...(name===p.name?{}:{name}),...(vm.probeChanged?{choices}:{})}};
   }else raw={...base,command:{kind:'apply_profile_defaults',...basic}};
   const command=matchNativeDefaults(current.snapshot,raw);return command?{...base,command}:undefined;
  }

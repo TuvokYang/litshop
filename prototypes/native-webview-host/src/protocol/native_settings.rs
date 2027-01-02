@@ -26,13 +26,14 @@ pub fn classify_settings_asset<'a>(method:&str,path:&'a str,query:Option<&str>,b
 pub enum SettingsCommand{
  AddProfile,
  EditProfile{profile_id:String,profile_revision:u64},
+ ReviewProfileProbe{profile_id:String,profile_revision:u64},
  DeleteProfile{profile_id:String,profile_revision:u64},
  SetRole{profile_id:String,profile_revision:u64,role:String,enabled:bool},
  /// Only saved host-local limit and eligibility draft; not a model override, save or grant.
  ReviewProfileDefaults{profile_id:String,profile_revision:u64,context_budget:Option<u32>,roles:BTreeSet<String>},
  /// Distinct explicit user Apply; an old REVIEW cannot acquire save semantics.
  ApplyProfileDefaults{profile_id:String,profile_revision:u64,context_budget:Option<u32>,roles:BTreeSet<String>},
- ApplyProfileConfiguration{profile_id:String,profile_revision:u64,name:Option<String>,enabled:bool,timeout_seconds:u32,context_budget:Option<u32>,roles:BTreeSet<String>},
+ ApplyProfileConfiguration{profile_id:String,profile_revision:u64,name:Option<String>,enabled:bool,timeout_seconds:u32,context_budget:Option<u32>,roles:BTreeSet<String>,choices:BTreeMap<String,u8>},
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct SettingsReview{pub view_id:String,pub revision:u64,pub request_id:String,pub command:SettingsCommand}
@@ -76,7 +77,7 @@ impl<'a>Parser<'a>{
  }
  fn object(&mut self,depth:usize)->Option<Fields<'a>>{
   if depth>4{return None}self.take(b'{')?;let mut out=Vec::new();
-  loop{let k=self.text()?;if k.is_empty()||!k.bytes().all(|c|c.is_ascii_alphanumeric())||out.len()>=8||out.iter().any(|(old,_)|*old==k){return None}
+  loop{let k=self.text()?;if k.is_empty()||!k.bytes().all(|c|c.is_ascii_alphanumeric())||out.len()>=9||out.iter().any(|(old,_)|*old==k){return None}
    self.take(b':')?;out.push((k,self.token(depth)?));self.ws();
    match self.b.get(self.p)?{b'}'=>{self.p+=1;return Some(out)},b','=>self.p+=1,_=>return None}
   }
@@ -129,6 +130,7 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
    let command=match text(&c,"kind")?{
     "add_profile" if c.len()==1=>SettingsCommand::AddProfile,
     "edit_profile" if c.len()==3=>SettingsCommand::EditProfile{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?},
+    "review_profile_probe" if c.len()==3=>SettingsCommand::ReviewProfileProbe{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?},
     "delete_profile" if c.len()==3=>SettingsCommand::DeleteProfile{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?},
     "set_role" if c.len()==5=>{
      let r=text(&c,"role")?;if !role(r){return None}
@@ -142,13 +144,19 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
      if kind=="apply_profile_defaults"{SettingsCommand::ApplyProfileDefaults{profile_id,profile_revision,context_budget:budget,roles}}
      else{SettingsCommand::ReviewProfileDefaults{profile_id,profile_revision,context_budget:budget,roles}}
     },
-    "apply_profile_configuration" if (7..=8).contains(&c.len())=>{
-     let name=match get(&c,"name"){Some(Token::Text(s)) if c.len()==8=>Some(profile_name(s)?),None if c.len()==7=>None,_=>return None};
+    "apply_profile_configuration" if (7..=9).contains(&c.len())=>{
+     let name=match get(&c,"name"){Some(Token::Text(s))=>Some(profile_name(s)?),None=>None,_=>return None};
+     let mut choices=BTreeMap::new();
+     if get(&c,"choices").is_some(){
+       let patch=fields(object(&c,"choices")?)?;if patch.is_empty()||patch.len()>2{return None}
+       for (key,_) in &patch{if !matches!(*key,"model"|"thinking"){return None}let index=u8::try_from(number(&patch,key)?).ok()?;if !(1..=65).contains(&index){return None}choices.insert((*key).to_owned(),index);}
+     }
+     if c.len()!=7+usize::from(name.is_some())+usize::from(!choices.is_empty()){return None}
      let timeout=u32::try_from(number(&c,"timeoutSeconds")?).ok()?;if !(1..=3600).contains(&timeout){return None}
      let budget=context_budget(text(&c,"contextBudget")?)?;
      let f=fields(object(&c,"roles")?)?;if f.len()!=ALL_ROLES.len(){return None}
      let mut roles=BTreeSet::new();for name in ALL_ROLES{if boolean(&f,name)?{roles.insert(name.to_owned());}}
-     SettingsCommand::ApplyProfileConfiguration{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?,name,enabled:boolean(&c,"enabled")?,timeout_seconds:timeout,context_budget:budget,roles}
+     SettingsCommand::ApplyProfileConfiguration{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?,name,enabled:boolean(&c,"enabled")?,timeout_seconds:timeout,context_budget:budget,roles,choices}
     },_=>return None,
    };
    Some((SettingsRequest::Review{binding,review:SettingsReview{view_id,revision,request_id:request_id.into(),command}},Some(raw)))
@@ -156,7 +164,7 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
  }
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) name:String,pub(crate) enabled:bool,pub(crate) timeout_seconds:Option<u32>,pub(crate) context_budget:Option<u32>,pub(crate) roles:BTreeSet<String>}
+pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) name:String,pub(crate) enabled:bool,pub(crate) timeout_seconds:Option<u32>,pub(crate) context_budget:Option<u32>,pub(crate) roles:BTreeSet<String>,pub(crate) probe_choices:BTreeMap<String,(u8,u8)>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct SettingsCapabilities{pub(crate) add:bool,pub(crate) edit:bool,pub(crate) delete:bool,pub(crate) roles:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -164,23 +172,25 @@ pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revisi
 impl SettingsProjection{
  fn valid(&self)->bool{
   safe_id(&self.view_id)&&safe_revision(self.revision)&&self.profiles.len()<=64&&
-   (!self.capabilities.add||self.profiles.len()<64)&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&!p.name.trim().is_empty()&&p.name.len()<=256&&p.timeout_seconds.is_none_or(|n|(1..=3600).contains(&n))&&p.context_budget.is_none_or(|n|n>0)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v)))
+   (!self.capabilities.add||self.profiles.len()<64)&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&!p.name.trim().is_empty()&&p.name.len()<=256&&p.timeout_seconds.is_none_or(|n|(1..=3600).contains(&n))&&p.context_budget.is_none_or(|n|n>0)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v))&&p.probe_choices.iter().all(|(k,(selected,max))|matches!(k.as_str(),"model"|"thinking")&&*selected>=1&&*selected<=*max&&(2..=65).contains(max)))
  }
  fn matches(&self,r:&SettingsReview)->bool{
   if self.view_id!=r.view_id||self.revision!=r.revision{return false}
   match &r.command{
    SettingsCommand::AddProfile=>self.capabilities.add,
    SettingsCommand::EditProfile{profile_id,profile_revision}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
+   SettingsCommand::ReviewProfileProbe{profile_id,profile_revision}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision&&p.enabled),
    SettingsCommand::DeleteProfile{profile_id,profile_revision}=>self.capabilities.delete&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
    SettingsCommand::SetRole{profile_id,profile_revision,role,enabled}=>self.capabilities.roles&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision&&p.roles.contains(role)!=*enabled),
    SettingsCommand::ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}|SettingsCommand::ApplyProfileDefaults{profile_id,profile_revision,context_budget,roles}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|{
     let budget_changed=p.context_budget!=*context_budget;let roles_changed=p.roles!=*roles;
     p.revision==*profile_revision&&(budget_changed||roles_changed)&&(!roles_changed||self.capabilities.roles)&&context_budget.is_none_or(|n|n>0)&&roles.iter().all(|r|role(r))
    }),
-   SettingsCommand::ApplyProfileConfiguration{profile_id,profile_revision,name,enabled,timeout_seconds,context_budget,roles}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|{
+   SettingsCommand::ApplyProfileConfiguration{profile_id,profile_revision,name,enabled,timeout_seconds,context_budget,roles,choices}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|{
     let roles_changed=p.roles!=*roles;
     let changed=name.as_ref().is_some_and(|name|&p.name!=name)||p.enabled!=*enabled||p.timeout_seconds!=Some(*timeout_seconds)||p.context_budget!=*context_budget||roles_changed;
-    p.revision==*profile_revision&&p.timeout_seconds.is_some()&&changed&&(!roles_changed||self.capabilities.roles)&&
+    let valid_choices=choices.len()<=2&&choices.iter().all(|(k,i)|p.probe_choices.get(k).is_some_and(|(old,max)|*i>=1&&*i<=*max&&i!=old));
+    p.revision==*profile_revision&&p.timeout_seconds.is_some()&&valid_choices&&(changed||!choices.is_empty())&&(!roles_changed||self.capabilities.roles)&&
      name.as_ref().is_none_or(|name|safe_configuration_name(name))&&(1..=3600).contains(timeout_seconds)&&context_budget.is_none_or(|n|n>0)&&roles.iter().all(|r|role(r))
    }),
   }
@@ -242,7 +252,7 @@ impl SettingsGate{
  use super::*;
  fn bind()->String{"a".repeat(64)}
  fn request(kind:&str)->String{format!(r#"{{"version":1,"type":"agent.settings.owner.request","binding":"{}","intent":{{"version":1,"type":"agent.settings.review","viewId":"view-a","expectedRevision":3,"requestId":"11111111-1111-4111-8111-111111111111","command":{kind}}}}}"#,bind())}
- fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,name:"Saved".into(),enabled:true,timeout_seconds:Some(180),context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()])})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true}}}
+ fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,name:"Saved".into(),enabled:true,timeout_seconds:Some(180),context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()]),probe_choices:BTreeMap::new()})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true}}}
  fn read()->SettingsRequest{SettingsRequest::Read{binding:bind()}}
  #[test]fn asset_namespace_is_exclusive(){
   assert_eq!(classify_settings_asset("GET",SETTINGS_ENTRY,None,0),Some("settings/settings.html"));
@@ -338,6 +348,26 @@ impl SettingsGate{
   assert!(!g.review_ended(&review));assert!(g.defaults_result(&review,SettingsDefaultsResult::Applied{profile_revision:8}));
   let mut missing=projection(3);missing.profiles.get_mut("profile-1").unwrap().timeout_seconds=None;
   let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());assert!(g.publish(missing));assert!(!g.offer(&r));
+ }
+
+ #[test]fn actual_probe_review_and_private_ordinals_require_exact_view_profile_and_change(){
+  let roles=r#"{"coordinator":false,"executor":false,"verifier":false,"writer":false,"reviewer":false,"translator":false,"assistant":false,"researcher":true}"#;
+  let wire=format!(r#"{{"kind":"apply_profile_configuration","profileId":"profile-1","profileRevision":7,"enabled":true,"timeoutSeconds":180,"contextBudget":"4096","roles":{roles},"choices":{{"model":3}}}}"#);
+  let parse=|s:&str|parse_settings_request(request(s).as_bytes()).map(|(r,_)|r);
+  let apply=parse(&wire).unwrap();
+  for bad in [wire.replace(r#""model":3"#,r#""model":0"#),wire.replace(r#""model":3"#,r#""model":66"#),wire.replace(r#""model":3"#,r#""model":"gpt-5""#),wire.replace(r#""model":3"#,r#""providerId":3"#),wire.replace(r#""model":3"#,r#""model":3,"model":2"#),wire.replace(r#""model":3"#,"")]{
+   assert!(parse(&bad).is_none(),"{bad}");
+  }
+  let gate=|projection|{let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());assert!(g.publish(projection));g};
+  let mut unprobed=gate(projection(3));assert!(!unprobed.offer(&apply));
+  let mut shown=projection(3);shown.profiles.get_mut("profile-1").unwrap().probe_choices.insert("model".into(),(2,3));
+  for bad in [wire.replace(r#""model":3"#,r#""model":2"#),wire.replace(r#""model":3"#,r#""model":4"#),wire.replace(r#""model":3"#,r#""thinking":2"#)]{
+   assert!(!gate(shown.clone()).offer(&parse(&bad).unwrap()),"{bad}");
+  }
+  let mut g=gate(shown.clone());assert!(g.offer(&apply));assert!(!g.offer(&apply));
+  let probe=parse(r#"{"kind":"review_profile_probe","profileId":"profile-1","profileRevision":7}"#).unwrap();
+  assert!(gate(shown.clone()).offer(&probe));shown.profiles.get_mut("profile-1").unwrap().enabled=false;assert!(!gate(shown).offer(&probe));
+  assert!(parse(r#"{"kind":"review_profile_probe","profileId":"profile-1","profileRevision":7,"approved":true}"#).is_none());
  }
 
 }

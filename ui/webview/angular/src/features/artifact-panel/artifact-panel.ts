@@ -1,4 +1,4 @@
-import {afterRenderEffect,ChangeDetectionStrategy,Component,effect,ElementRef,inject,input,untracked} from '@angular/core';
+import {afterRenderEffect,ChangeDetectionStrategy,Component,effect,ElementRef,inject,input,output,untracked} from '@angular/core';
 import type {ResearchSnapshot} from '../../../../src/contracts.js';
 import {Icon,IconButton} from '../../shared/icon/icon.js';
 import {ArtifactPanelStore,type ArtifactTabView} from './artifact-panel-store.js';
@@ -13,6 +13,8 @@ import {ArtifactRaster} from './artifact-raster.js';
 export class ArtifactPanel{
  readonly snapshot=input<ResearchSnapshot|null>(null);
  readonly locale=input<'zh-CN'|'en-US'>('zh-CN');
+ readonly emptied=output<ResearchSnapshot|null>();
+ readonly captureLabel=input<string|undefined>();
  protected readonly store=inject(ArtifactPanelStore);
  readonly available=this.store.available;
  readonly collapsed=this.store.collapsed;
@@ -30,7 +32,8 @@ export class ArtifactPanel{
  protected toggleMode(tab:ArtifactTabView):void{this.store.synchronize(this.snapshot());this.store.toggleMode(tab);}
  protected close(tab:ArtifactTabView):void{
   this.store.synchronize(this.snapshot());
-  const active=this.root.ownerDocument.activeElement;
+  const wasAvailable=this.store.available(),active=this.root.ownerDocument.activeElement;
   this.store.close(tab,active instanceof HTMLButtonElement&&this.root.contains(active));
+  if(wasAvailable&&!this.store.available())this.emptied.emit(this.snapshot());
  }
 }

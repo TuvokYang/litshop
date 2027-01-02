@@ -27,6 +27,10 @@ export class NativeSettingsWindow implements OnInit{
   const epoch=this.owner.epoch(),intent=this.defaults.intent(this.owner.snapshot(),epoch);if(!intent)return;
   if(this.owner.request(intent,event,epoch))this.defaults.close();
  }
+ protected probeDefaults(event:Event):void{
+  const epoch=this.owner.epoch(),intent=this.defaults.probeIntent(this.owner.snapshot(),epoch);if(!intent)return;
+  if(this.owner.request(intent,event,epoch))this.defaults.close();
+ }
  protected openFullDefaults(event:Event):void{
   const epoch=this.owner.epoch(),intent=this.defaults.fullEditorIntent(this.owner.snapshot(),epoch);if(!intent)return;
   if(this.owner.request(intent,event,epoch))this.defaults.close();

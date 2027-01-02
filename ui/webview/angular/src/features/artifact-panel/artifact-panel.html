@@ -14,6 +14,7 @@
   @if(store.current();as doc){
    <div class="artifact-tab-path">
     <span class="artifact-tab-relative" [title]="doc.relativePath">{{doc.relativePath}}</span>
+    @if(captureLabel();as captured){<small class="artifact-static-status">{{captured}}</small>}
     @if(store.toggleAvailable()){
      <div class="artifact-view-modes">
       <button class="artifact-view-mode artifact-view-toggle" type="button" [attr.aria-label]="store.toggleLabel()" [title]="store.toggleLabel()" (click)="toggleMode(doc)">

@@ -22,11 +22,11 @@ import {NativeProfileDefaultsStore} from './native-profile-defaults';
  .defaults-role-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 14px}
  .defaults-role-grid label{display:flex;align-items:center;gap:6px;min-width:0}
  .defaults-role-grid input{margin:0}
- .defaults-full-editor{justify-self:start}
+ .defaults-full-editor,.defaults-probe{justify-self:start}
  .defaults-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px}
  .defaults-actions button{min-width:66px}
  `})
 export class NativeProfileDefaultsModal{
  protected readonly store=inject(NativeProfileDefaultsStore);
- readonly applied=output<Event>();readonly dismissed=output<void>();readonly fullEditor=output<Event>();
+ readonly applied=output<Event>();readonly dismissed=output<void>();readonly fullEditor=output<Event>();readonly probe=output<Event>();
 }

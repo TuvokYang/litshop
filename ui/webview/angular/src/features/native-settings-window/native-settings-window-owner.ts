@@ -1,11 +1,11 @@
 import { InjectionToken,signal } from '@angular/core';
-import {matchNativeDefaults,type NativeDefaultsIntent} from './native-profile-defaults';
+import {matchNativeDefaults,matchNativeProbe,type NativeDefaultsIntent,type NativeProbeIntent} from './native-profile-defaults';
 import {decodeNativeAgentSettingsOwnerSnapshot,matchSettingsIntent,type SettingsSnapshot,type SettingsIntent} from '../../../../src/agent-settings-contract.js';
 
 export const NATIVE_SETTINGS_WINDOW_URL='https://litshop.localhost/settings/settings.html';
 export type NativeSettingsWindowPhase='waiting'|'reading'|'ready'|'handoff'|'applying'|'refreshing'|'retired'|'unavailable';
 type Read=Readonly<{version:1;type:'agent.settings.owner.read';binding:string}>;
-type WireIntent=Omit<SettingsIntent,'command'|'scope'>&{command:SettingsIntent['command']|NativeDefaultsIntent['command']};
+type WireIntent=Omit<SettingsIntent,'command'|'scope'>&{command:SettingsIntent['command']|NativeDefaultsIntent['command']|NativeProbeIntent['command']};
 type Request=Readonly<{version:1;type:'agent.settings.owner.request';binding:string;intent:WireIntent}>;
 interface PhysicalSettingsPort{
  postMessage(message:Read|Request):void;
@@ -18,7 +18,7 @@ const bindingToken=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{64}$
 const uuid4=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const revision=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
 const actualActivation=(event:Event):boolean=>event instanceof Event&&event.type==='click'&&event.isTrusted===true;
-const nativeCommands=new Set(['add_profile','edit_profile','delete_profile','set_role','apply_profile_defaults','apply_profile_configuration']);
+const nativeCommands=new Set(['add_profile','edit_profile','delete_profile','set_role','apply_profile_defaults','apply_profile_configuration','review_profile_probe']);
 type Pending=Readonly<{viewId:string;requestId:string;revision:number}> & (
  {kind:'form'}|{kind:'defaults';profileRevision:number}
 );
@@ -115,11 +115,11 @@ export class NativeSettingsWindowOwner{
   if(!next||!uuid4(next.viewId)||next.viewId===this.lastViewId||next.revision<=this.last){this.retire('unavailable');return false;}
   this.last=next.revision;this.lastViewId=next.viewId;this.resumeAllowed=false;this.localeState.set(next.locale);this.state.set(next);this.phaseState.set('ready');return true;
  }
- request(raw:SettingsIntent|NativeDefaultsIntent,activation:Event,shownEpoch:number):boolean{
+ request(raw:SettingsIntent|NativeDefaultsIntent|NativeProbeIntent,activation:Event,shownEpoch:number):boolean{
   const current=this.state(),binding=this.binding;
   if(this.disposed||!this.currentDocument()||!this.trusted(activation)||!binding||!current||this.phaseState()!=='ready'||this.pending||shownEpoch!==this.epoch()||!uuid4(raw?.requestId)||this.seenRequests.has(raw.requestId)||this.seenRequests.size>=256)return false;
   const defaults=matchNativeDefaults(current,raw);
-  const command=defaults??matchSettingsIntent(current,raw,true);
+  const command=defaults??matchNativeProbe(current,raw)??matchSettingsIntent(current,raw,true);
   if(!command||!nativeCommands.has(command.kind)||command.kind==='add_profile'&&(current.profiles?.length??64)>=64)return false;
   // Only the closed native form request or bounded local budget/roles
   // draft. No provider config, path, event, scope or save authority travels.

@@ -2,7 +2,7 @@
 //! metadata, local context limit and role eligibility. A trusted native caller supplies the held private registry
 //! snapshot and exact device-path/owner verification; no RPC/renderer path,
 //! provider launch, secret, arbitrary profile field or generic writer.
-use litshop_plugins::{agent_profiles::{AgentProfile,AgentRegistry,AgentRoles,ProfileUseLease},agent_runtime_options::ContextBudget};
+use litshop_plugins::{agent_profiles::{AgentProfile,AgentRegistry,AgentRoles,ProfileChoice,ProfileUseLease},agent_runtime_options::ContextBudget};
 use std::path::Path;
 const MAX_SAFE_PROFILE_REVISION:u64=9_007_199_254_740_991;
 /// A returned commit receipt is never a permission or refreshed projection.
@@ -33,11 +33,17 @@ pub(super) fn publish_defaults(path:&Path,before:&AgentRegistry,id:&str,revision
  publish_exact(path,before,id,revision,profile,verify)
 }
 pub(super) fn publish_configuration(path:&Path,before:&AgentRegistry,id:&str,revision:u64,config:NativeProfileConfiguration,verify:impl Fn()->bool)->NativeDefaultsPublication{
+ publish_configuration_choices(path,before,id,revision,config,None,verify)
+}
+/// Internal exact probe resolver is the only caller allowed to provide
+/// resolved configuration choices; ordinary metadata Apply has None.
+pub(super) fn publish_configuration_choices(path:&Path,before:&AgentRegistry,id:&str,revision:u64,config:NativeProfileConfiguration,choices:Option<Vec<ProfileChoice>>,verify:impl Fn()->bool)->NativeDefaultsPublication{
  use NativeDefaultsPublication::*;
  let Some(old)=before.profiles.iter().find(|p|p.id==id&&p.revision==revision)else{return Rejected};
  if !((1..=3600).contains(&config.timeout_seconds))||config.name.as_deref().is_some_and(|name|!safe_configuration_name(name)){return Rejected}
  let mut profile=old.clone();
  if let Some(name)=config.name{profile.name=name;}
+ if let Some(choices)=choices{profile.config_choices=choices;}
  profile.enabled=config.enabled;profile.timeout_seconds=config.timeout_seconds;profile.context_budget=config.context_budget;profile.roles=config.roles;
  if &profile==old{return Rejected}
  publish_exact(path,before,id,revision,profile,verify)
@@ -125,6 +131,20 @@ fn publish_exact(path:&Path,before:&AgentRegistry,id:&str,revision:u64,mut profi
   }
   for timeout in [0,3601]{let mut config=default.clone();config.timeout_seconds=timeout;assert!(matches!(publish_configuration(&path,&before,&id,1,config,||true),NativeDefaultsPublication::Rejected));}
   assert_eq!(fs::read(&path)?,original);Ok(())
+ }
+
+ #[test]fn exact_selected_options_use_one_actual_registry_cas_preserving_private_fields()->anyhow::Result<()>{
+  use litshop_plugins::agent_profiles::ConfigValue;
+  let (_dir,path,before,id,other_id)=fixture()?;let old=&before.profiles[0];
+  let config=NativeProfileConfiguration{name:None,enabled:old.enabled,timeout_seconds:old.timeout_seconds,context_budget:old.context_budget,roles:old.roles};
+  let choices=vec![ProfileChoice{id:"model".into(),value:ConfigValue::Select("gpt-5-mini".into())}];
+  let mut expected=old.clone();expected.config_choices=choices.clone();expected.revision+=1;
+  assert!(matches!(publish_configuration_choices(&path,&before,&id,1,config.clone(),Some(choices.clone()),||true),NativeDefaultsPublication::Applied{profile_revision:2,..}));
+  let loaded=AgentRegistry::load(&path)?;assert_eq!(loaded.profiles.iter().find(|p|p.id==id),Some(&expected));
+  assert_eq!(loaded.profiles.iter().find(|p|p.id==other_id),before.profiles.iter().find(|p|p.id==other_id));
+  let raw=fs::read(&path)?;
+  assert!(!matches!(publish_configuration_choices(&path,&before,&id,1,config,Some(choices),||true),NativeDefaultsPublication::Applied{..}));
+  assert_eq!(fs::read(&path)?,raw);Ok(())
  }
 
 }

@@ -5,6 +5,30 @@ use crate::protocol::{SettingsCapabilities,SettingsProfile,SettingsProjection,MA
 use serde_json::Value;
 use std::collections::{BTreeMap,BTreeSet};
 fn fields(v:&Value,names:&[&str])->bool{v.as_object().is_some_and(|m|m.keys().all(|k|names.contains(&k.as_str())))}
+fn public_model_label(value:&str)->bool{
+    if value.len()>64||!value.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'-'|b'.')){return false}
+    let mut tokens=value.split('-');
+    let Some(family)=tokens.next() else{return false};
+    if !matches!(family,"gpt"|"claude"|"gemini"|"deepseek"|"grok"|"qwen"|"mistral"|"llama"|"o1"|"o3"|"o4"){return false}
+    let mut suffix=false;
+    for token in tokens{
+        suffix=true;
+        let version=token.strip_prefix('v').or_else(||token.strip_prefix('r')).unwrap_or(token);
+        let number=!version.is_empty()&&version.len()<=10&&version.split('.').all(|p|!p.is_empty()&&p.len()<=4&&p.bytes().all(|b|b.is_ascii_digit()));
+        let dated=token.len()==8&&token.bytes().all(|b|b.is_ascii_digit())&&
+            token[..4].parse::<u16>().is_ok_and(|y|(2020..=2099).contains(&y))&&
+            token[4..6].parse::<u8>().is_ok_and(|m|(1..=12).contains(&m))&&
+            token[6..].parse::<u8>().is_ok_and(|d|(1..=31).contains(&d));
+        if !number&&!dated&&!matches!(token,"mini"|"nano"|"codex"|"pro"|"astra"|"preview"|"turbo"|"chat"|"latest"|"max"|"medium"|"low"|"high"|"sonnet"|"haiku"|"opus"|"flash"|"lite"|"thinking"|"reasoner"|"large"|"small"|"instruct"|"sol"|"carbon"|"neon"|"helium"|"fable"|"transcribe"|"realtime"|"tts"){return false}
+    }
+    suffix||matches!(family,"o1"|"o3"|"o4")
+}
+fn public_thinking_label(value:&str)->bool{
+    matches!(value,"none"|"off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"auto"|"default"|"extra-high")
+}
+fn safe_probe_label(kind:&str,value:&str)->bool{
+ match kind{"model"=>public_model_label(value),"thinking"=>public_thinking_label(value),_=>false}
+}
 pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
  if bytes.is_empty()||bytes.len()>MAX_SETTINGS_SNAPSHOT-2048{return None}
  let v:Value=serde_json::from_slice(bytes).ok()?;
@@ -16,14 +40,30 @@ pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
  let rows=v.get("profiles")?.as_array()?;if rows.len()>64{return None}
  let mut profiles=BTreeMap::new();
  for p in rows{
-  if !fields(p,&["id","revision","name","enabled","roles","provider","contextBudget","transport","toolCount","policies","model","thinking","modelConfigured","thinkingConfigured","modelOverview","connection","prompt","network"]){return None}
+  if !fields(p,&["id","revision","name","enabled","roles","provider","contextBudget","transport","toolCount","policies","model","thinking","modelConfigured","thinkingConfigured","modelOverview","connection","prompt","network","probeChoices","probeStatus"]){return None}
   let id=p.get("id")?.as_str()?.to_owned();let revision=p.get("revision")?.as_u64()?;
   let name=p.get("name")?.as_str()?.to_owned();let enabled=p.get("enabled")?.as_bool()?;
   let timeout_seconds=match p.get("connection"){Some(c)=>{let value=u32::try_from(c.get("timeoutSeconds")?.as_u64()?).ok()?;if !(1..=3600).contains(&value){return None}Some(value)},None=>None};
   let context_budget=match p.get("contextBudget"){Some(n)=>{let value=u32::try_from(n.as_u64()?).ok()?;if value==0{return None}Some(value)},None=>None};
   let roles=p.get("roles")?.as_array()?;let mut seen=BTreeSet::new();
   for role in roles{let r=role.as_str()?;if !settings_role(r)||!seen.insert(r.to_owned()){return None}}
-  if profiles.insert(id,SettingsProfile{revision,name,enabled,timeout_seconds,context_budget,roles:seen}).is_some(){return None}
+  if let Some(status)=p.get("probeStatus"){if !capabilities.edit||!matches!(status.as_str(),Some("ready"|"failed"|"closed")){return None}}
+  let mut probe_choices=BTreeMap::new();
+  if let Some(probe)=p.get("probeChoices"){
+   if p.get("probeStatus").and_then(Value::as_str)!=Some("ready")||!capabilities.edit||!fields(probe,&["model","thinking"])||probe.as_object()?.is_empty(){return None}
+   for (kind,choice) in probe.as_object()?{
+    if !fields(choice,&["values","selected","current"])||choice.as_object()?.len()!=3{return None}
+    let values=choice.get("values")?.as_array()?;if values.is_empty()||values.len()>64{return None}
+    let mut labels=BTreeSet::new();for label in values{let label=label.as_str()?;
+     if !safe_probe_label(kind,label)||!labels.insert(label){return None}
+    }
+    if !labels.contains(choice.get("current")?.as_str()?){return None}
+    let selected=u8::try_from(choice.get("selected")?.as_u64()?).ok()?;let max=values.len() as u8+1;
+    if !(1..=max).contains(&selected){return None}
+    probe_choices.insert(kind.clone(),(selected,max));
+   }
+  }
+  if profiles.insert(id,SettingsProfile{revision,name,enabled,timeout_seconds,context_budget,roles:seen,probe_choices}).is_some(){return None}
  }
  if let Some(r)=v.get("resources"){let rows=r.as_array()?;if rows.len()>16||rows.iter().any(|x|!fields(x,&["id","revision","name","level","module","selected","effective","editable"])||x.get("level").and_then(Value::as_str)!=Some("global")||!matches!(x.get("module").and_then(Value::as_str),Some("skills"|"workflows"))||x.get("editable").and_then(Value::as_bool)!=Some(false)){return None}}
  if let Some(r)=v.get("ownerRules"){let rows=r.as_array()?;if rows.len()>1||rows.iter().any(|x|!fields(x,&["level","savedRevision","rules"])||x.get("level").and_then(Value::as_str)!=Some("global")){return None}}
@@ -47,4 +87,18 @@ pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
   let mut good=v.clone();good["profiles"][0]["contextBudget"]=json!(8192);let (_,p)=parse(&good).unwrap();assert_eq!(p.profiles["profile-1"].context_budget,Some(8192));
 
  }
+ #[test]fn probe_display_is_exact_ready_public_labels_without_private_option_ids(){
+  let base=json!({"version":1,"viewId":"view-1","revision":1,"locale":"zh-CN","profiles":[{"id":"profile-1","revision":2,"name":"Model","enabled":true,"roles":["researcher"],
+   "probeStatus":"ready","probeChoices":{"model":{"values":["gpt-5","gpt-5-mini"],"selected":2,"current":"gpt-5"}}}],
+   "capabilities":{"addProfile":true,"editProfile":true,"deleteProfile":true,"editRoles":true,"editResource":false,"editWorkspacePolicy":false,"reviewPending":false}});
+  let parse=|v:&Value|checked_snapshot(&serde_json::to_vec(v).unwrap());
+  assert_eq!(parse(&base).unwrap().1.profiles["profile-1"].probe_choices["model"],(2,3));
+  for bad in [json!({"values":["gpt-5"],"selected":1,"current":"gpt-5","providerId":"private"}),json!({"values":["sk-secret"],"selected":1,"current":"sk-secret"}),
+   json!({"values":["gpt-5","gpt-5"],"selected":1,"current":"gpt-5"}),json!({"values":["gpt-5"],"selected":3,"current":"gpt-5"}),json!({"values":["gpt-5"],"selected":1,"current":"gpt-6"})]{
+   let mut v=base.clone();v["profiles"][0]["probeChoices"]["model"]=bad;assert!(parse(&v).is_none());
+  }
+  let mut stale=base.clone();stale["profiles"][0]["probeStatus"]=json!("failed");assert!(parse(&stale).is_none());
+  let mut readonly=base.clone();readonly["capabilities"]["editProfile"]=json!(false);assert!(parse(&readonly).is_none());
+ }
+
 }

@@ -28,12 +28,12 @@ pub fn parse_artifact_intent(bytes:&[u8])->Option<ArtifactIntent>{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub(crate) struct ArtifactChoice{pub(crate) id:String,pub(crate) preview:bool,pub(crate) diff:bool}
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub(crate) struct ArtifactProjection{pub(crate) serial:u64,pub(crate) selection:NativeTaskSelection,pub(crate) owner:String,pub(crate) revision:u64,pub(crate) choices:Vec<ArtifactChoice>}
+pub(crate) struct ArtifactProjection{pub(crate) serial:u64,pub(crate) selection:NativeTaskSelection,pub(crate) owner:String,pub(crate) lineage:String,pub(crate) revision:u64,pub(crate) choices:Vec<ArtifactChoice>}
 impl ArtifactProjection{
- pub(crate) fn checked(serial:u64,selection:NativeTaskSelection,owner:String,revision:u64,choices:Vec<ArtifactChoice>)->Option<Self>{
-  if serial==0||!matches!(selection,NativeTaskSelection::Task{..})||!canonical_uuid(&owner,true)||!(1..=MAX_ID).contains(&revision)||choices.is_empty()||choices.len()>64
-    ||choices.iter().enumerate().any(|(i,c)|!canonical_uuid(&c.id,true)||c.id==owner||choices[..i].iter().any(|prior|prior.id==c.id)){return None}
-  Some(Self{serial,selection,owner,revision,choices})
+ pub(crate) fn checked(serial:u64,selection:NativeTaskSelection,owner:String,lineage:String,revision:u64,choices:Vec<ArtifactChoice>)->Option<Self>{
+  if serial==0||!matches!(selection,NativeTaskSelection::Task{..})||!canonical_uuid(&owner,true)||!canonical_uuid(&lineage,true)||owner==lineage||!(1..=MAX_ID).contains(&revision)||choices.is_empty()||choices.len()>64
+    ||choices.iter().enumerate().any(|(i,c)|!canonical_uuid(&c.id,true)||c.id==owner||c.id==lineage||choices[..i].iter().any(|prior|prior.id==c.id)){return None}
+  Some(Self{serial,selection,owner,lineage,revision,choices})
  }
  fn matches(&self,i:&ArtifactIntent,serial:u64,selection:&NativeTaskSelection)->bool{
   self.serial==serial&&&self.selection==selection&&self.owner==i.owner&&self.revision==i.view_revision&&self.choices.iter().any(|c|c.id==i.choice&&match i.operation{ArtifactOperation::Open=>true,ArtifactOperation::Preview=>c.preview,ArtifactOperation::Diff=>c.diff})
@@ -61,15 +61,22 @@ impl ArtifactGate{
 #[cfg(test)]
 mod tests{
  use super::*;
- const OWNER:&str="12345678-aaaa-4bbb-8ccc-123456789abc";const CHOICE:&str="12345678-aaaa-4bbb-9ccc-123456789abc";
+ const OWNER:&str="12345678-aaaa-4bbb-8ccc-123456789abc";const CHOICE:&str="12345678-aaaa-4bbb-9ccc-123456789abc";const LINEAGE:&str="12345678-aaaa-4bbb-accc-123456789abc";
  fn selection(rev:&str)->NativeTaskSelection{NativeTaskSelection::Task{project_id:OWNER.into(),task_id:CHOICE.into(),generation:"1".into(),task_revision:rev.into(),view_revision:3}}
  fn intent(id:u64,operation:&str)->String{format!(r#"{{"version":1,"type":"workbench.artifact.intent","requestId":{id},"owner":"{OWNER}","viewRevision":2,"choice":"{CHOICE}","operation":"{operation}"}}"#)}
  #[test]fn rejects_paths_duplicates_unknown_and_unsafe_ints(){
   let good=intent(1,"open");assert!(parse_artifact_intent(good.as_bytes()).is_some());
   for bad in [good.replace(CHOICE,"../../raw"),good.replace(CHOICE,OWNER),good.replace("open","execute"),good.replace("\"version\":1","\"version\":1,\"version\":1"),good.replace("\"choice\"","\"\\u0063hoice\""),good.replace("\"version\":1","\"version\":1,\"path\":\"x\""),good.replace("\"requestId\":1","\"requestId\":9007199254740992")]{assert!(parse_artifact_intent(bad.as_bytes()).is_none(),"{bad}")}
  }
+ #[test]fn lineage_is_an_opaque_distinct_display_stamp_only(){
+  let choice=||vec![ArtifactChoice{id:CHOICE.into(),preview:true,diff:false}];
+  assert!(ArtifactProjection::checked(1,selection("1"),OWNER.into(),OWNER.into(),1,choice()).is_none());
+  assert!(ArtifactProjection::checked(1,selection("1"),OWNER.into(),CHOICE.into(),1,choice()).is_none());
+  assert!(ArtifactProjection::checked(1,selection("1"),OWNER.into(),"actual-attempt".into(),1,choice()).is_none());
+  assert!(ArtifactProjection::checked(1,selection("1"),OWNER.into(),LINEAGE.into(),1,choice()).is_some());
+ }
  #[test]fn exact_selection_distinct_single_requests_preserve_current_view(){
-  let mut gate=ArtifactGate::default();let sel=selection("1");let p=ArtifactProjection::checked(4,sel.clone(),OWNER.into(),2,vec![ArtifactChoice{id:CHOICE.into(),preview:true,diff:false}]).unwrap();
+  let mut gate=ArtifactGate::default();let sel=selection("1");let p=ArtifactProjection::checked(4,sel.clone(),OWNER.into(),LINEAGE.into(),2,vec![ArtifactChoice{id:CHOICE.into(),preview:true,diff:false}]).unwrap();
   let a=parse_artifact_intent(intent(1,"open").as_bytes()).unwrap();let b=parse_artifact_intent(intent(2,"preview").as_bytes()).unwrap();
   assert!(!gate.offer(&a,4,&sel));assert!(gate.publish(p.clone(),4,&sel));assert!(!gate.offer(&a,5,&sel));assert!(!gate.offer(&a,4,&selection("2")));
   assert!(gate.offer(&a,4,&sel));assert!(gate.admit(&a,4,&sel));assert!(!gate.admit(&a,4,&sel));assert!(!gate.offer(&a,4,&sel));assert!(gate.offer(&b,4,&sel));assert!(gate.admit(&b,4,&sel));

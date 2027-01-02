@@ -1,7 +1,7 @@
 import {TestBed} from '@angular/core/testing';
 import {afterEach,describe,it,expect,vi} from 'vitest';
-import {agentRoles} from '../../../../src/agent-settings-contract.js';
-import {matchNativeDefaults,type NativeDefaultsIntent} from './native-profile-defaults';
+import {agentRoles,decodeNativeAgentSettingsOwnerSnapshot} from '../../../../src/agent-settings-contract.js';
+import {matchNativeDefaults,matchNativeProbe,type NativeDefaultsIntent,type NativeProbeIntent} from './native-profile-defaults';
 import type {SettingsSnapshot,SettingsIntent} from '../../../../src/agent-settings-contract.js';
 import {NATIVE_SETTINGS_WINDOW_OWNER,NativeSettingsWindowOwner,prepareNativeSettingsWindowOwner,NATIVE_SETTINGS_WINDOW_URL} from './native-settings-window-owner';
 import {NativeSettingsWindow} from './native-settings-window';
@@ -274,6 +274,55 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
   const actual:SettingsSnapshot={...state,viewId:id(3),revision:2,profiles:[{...profile,name:'实验模型 "A"',enabled:false,revision:4,connection:{...profile.connection,timeoutSeconds:240}}]};
   f.emit(snapshot(actual));await settle();expect(f.owner.snapshot()).toEqual(actual);expect(f.sent).toHaveLength(2);
   expect(root.querySelector('.agent-profile-name')?.textContent).toBe('实验模型 "A"');instance.destroy();
+ });
+
+ it('matches exact Ready probe choices and refuses raw private IDs or unoffered ordinals',()=>{
+  const profile={...initial.profiles![0]!,contextBudget:4096,connection:{kind:'custom' as const,timeoutSeconds:180,workingDirectory:'configured' as const,environmentRefCount:0,persistentAuth:false,requireOsIsolation:false,osIsolationAvailable:true},
+   probeStatus:'ready' as const,probeChoices:{model:{values:['gpt-5','gpt-5-mini'],selected:2,current:'gpt-5'},thinking:{values:['low','high'],selected:1,current:'low'}}};
+  const state:SettingsSnapshot={...initial,profiles:[profile]};
+  expect(decodeNativeAgentSettingsOwnerSnapshot(state)).toEqual(state);
+  const roles=Object.fromEntries(agentRoles.map(r=>[r,r==='researcher'])) as NativeDefaultsIntent['command']['roles'];
+  const command={kind:'apply_profile_configuration' as const,profileId:profile.id,profileRevision:profile.revision,enabled:true,timeoutSeconds:180,contextBudget:'4096',roles,choices:{model:3}};
+  const draft:NativeDefaultsIntent={version:1,type:'agent.settings.review',viewId:state.viewId,expectedRevision:state.revision,requestId:id(2),command};
+  expect(matchNativeDefaults(state,draft)).toEqual(command);
+  for(const choices of [{model:0},{model:2},{model:4},{model:'gpt-5-mini'},{providerId:3},{},{thinking:1}])
+    expect(matchNativeDefaults(state,{...draft,command:{...command,choices}})).toBeUndefined();
+  for(const probeChoices of [{model:{values:['sk-secret'],selected:1,current:'sk-secret'}},{model:{values:['gpt-5'],selected:2,current:'gpt-5',id:'private'}}]){
+    expect(decodeNativeAgentSettingsOwnerSnapshot({...state,profiles:[{...profile,probeChoices}]})).toBeUndefined();
+  }
+  expect(decodeNativeAgentSettingsOwnerSnapshot({...state,profiles:[{...profile,probeStatus:'failed'}]})).toBeUndefined();
+  const probe:NativeProbeIntent={...draft,command:{kind:'review_profile_probe',profileId:profile.id,profileRevision:profile.revision}};
+  expect(matchNativeProbe(state,probe)).toEqual(probe.command);
+  expect(matchNativeProbe(state,{...probe,command:{...probe.command,approved:true}})).toBeUndefined();
+  expect(matchNativeProbe({...state,profiles:[{...profile,enabled:false}]},probe)).toBeUndefined();
+ });
+ it('actual modal uses real named dropdowns, one Apply sends only opaque changed selections, then waits for result',async()=>{
+  supplyDialogPlatform();const f=fixture();f.emit(ready());unitActualActivation(f.owner);
+  TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});
+  const instance=TestBed.createComponent(NativeSettingsWindow);const settle=async()=>{instance.detectChanges();await instance.whenStable();instance.detectChanges()};await settle();
+  const profile={...initial.profiles![0]!,contextBudget:4096,connection:{kind:'custom' as const,timeoutSeconds:180,workingDirectory:'configured' as const,environmentRefCount:0,persistentAuth:false,requireOsIsolation:false,osIsolationAvailable:true},
+   probeStatus:'ready' as const,probeChoices:{model:{values:['gpt-5','gpt-5-mini'],selected:2,current:'gpt-5'},thinking:{values:['low','high'],selected:1,current:'low'}}};
+  const state:SettingsSnapshot={...initial,profiles:[profile]};f.emit(snapshot(state));await settle();
+  const component=instance.componentInstance as unknown as {nativeIntent(e:{intent:SettingsIntent;activation:Event},epoch:number):void};
+  component.nativeIntent({intent:intent(state,id(2),{kind:'edit_profile',profileId:profile.id,profileRevision:profile.revision}),activation:click()},f.owner.epoch());await settle();
+  const root=instance.nativeElement as HTMLElement;const dialog=root.querySelector<HTMLDialogElement>('dialog')!;expect(dialog.open).toBe(true);
+  const selects=dialog.querySelectorAll<HTMLSelectElement>('select');expect(selects).toHaveLength(2);expect(selects[0]!.value).toBe('2');expect(selects[1]!.value).toBe('1');
+  expect(Array.from(selects[0]!.options).map(x=>x.textContent)).toEqual(['Default','gpt-5','gpt-5-mini']);
+  const probe=dialog.querySelector<HTMLButtonElement>('.defaults-probe')!;expect(probe.disabled).toBe(false);
+  selects[0]!.value='3';selects[0]!.dispatchEvent(new Event('change',{bubbles:true}));await settle();expect(probe.disabled).toBe(true);
+  const apply=Array.from(root.querySelectorAll<HTMLButtonElement>('.defaults-actions button')).find(b=>b.textContent?.trim()==='Apply')!;
+  expect(apply.disabled).toBe(false);apply.click();await settle();
+  expect(f.owner.phase()).toBe('applying');expect(profile.probeChoices.model.selected).toBe(2);expect(f.sent).toHaveLength(2);
+  expect(f.sent.at(-1)).toMatchObject({intent:{command:{kind:'apply_profile_configuration',profileId:profile.id,profileRevision:3,choices:{model:3}}}});
+  expect(JSON.stringify(f.sent.at(-1))).not.toContain('gpt-5');f.emit(defaultsResult('applied'));await settle();
+  expect(f.owner.result()).toBe('applied');instance.destroy();
+ });
+ it('test connection is a native reviewed handoff, not an automatic launch or save',()=>{
+  const f=fixture();f.emit(ready());f.owner.start();f.emit(snapshot());unitActualActivation(f.owner);
+  const probe:NativeProbeIntent={version:1,type:'agent.settings.review',viewId:initial.viewId,expectedRevision:initial.revision,requestId:id(2),command:{kind:'review_profile_probe',profileId:'saved-profile',profileRevision:3}};
+  expect(f.owner.request(probe,click(),f.owner.epoch())).toBe(true);expect(f.owner.phase()).toBe('handoff');
+  expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:probe});
+  expect(f.owner.snapshot()).toBeNull();f.emit(defaultsResult('applied'));expect(f.owner.phase()).toBe('handoff');f.owner.dispose();
  });
 
 });
