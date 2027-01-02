@@ -101,7 +101,7 @@ fn existing_directory(path:&Path,bases:&[PathBuf])->Option<PathBuf>{
     // Restrict before canonicalization where possible to avoid inspecting
     // unrelated inherited PATH entries. Known folder paths use verbatim
     // prefixes after canonicalize; normalize absolute drive aliases only.
-    fn plain(p:&Path)->String{let s=p.to_string_lossy().replace('/','\\');s.strip_prefix("\\\\?\\").unwrap_or(&s).to_ascii_lowercase()}
+    fn plain(p:&Path)->String{let s=p.to_string_lossy().replace('/',"\\");s.strip_prefix("\\\\?\\").unwrap_or(&s).to_ascii_lowercase()}
     let spelling=plain(path);
     if !bases.iter().any(|b|{
         let b=plain(b);spelling==b||spelling.strip_prefix(&b).is_some_and(|tail|tail.starts_with('\\'))

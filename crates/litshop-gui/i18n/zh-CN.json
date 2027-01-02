@@ -1,4 +1,6 @@
 {
+  "library.initial-loading": {"compact": "正在加载文献…", "full": "正在加载文献…"},
+  "library.initial-failed": {"compact": "文献加载失败", "full": "文献加载失败"},
   "quick-assistant.material-filter": {"compact":"搜索当前列表","full":"搜索当前列表"},
   "quick-assistant.material-picker": {"compact":"选择文献","full":"选择文献"},
   "quick-assistant.material-picker-scope": {"compact":"只列当前已加载文献或搜索结果。更多文献请在文献库搜索。","full":"只列当前已加载文献或搜索结果。更多文献请在文献库搜索。"},
@@ -1988,6 +1990,10 @@
   "desktop-library": {
     "compact": "文献",
     "full": "我的文献库"
+  },
+  "library.unclassified": {
+    "compact": "未分类",
+    "full": "未分类"
   },
   "library-reference-load": {
     "compact": "加载",
@@ -11521,12 +11527,44 @@
     "full": "选区摘要",
     "compact": "选区摘要"
   },
+  "reader.assistant.choose-translator-settings": {
+    "full": "配置了多个翻译模型，请在 Agent 配置中指定默认模型。",
+    "compact": "指定默认翻译模型"
+  },
+  "reader.assistant.translation-sending": {
+    "full": "发送中…",
+    "compact": "发送中"
+  },
+  "reader.assistant.translating": {
+    "full": "翻译中…",
+    "compact": "翻译中"
+  },
+  "reader.settings.default-model": {
+    "full": "默认模型",
+    "compact": "默认模型"
+  },
+  "reader.settings.unconfigured": {
+    "full": "未配置",
+    "compact": "未配置"
+  },
+  "reader.settings.no-models": {
+    "full": "没有可用模型配置。请先添加并启用对应角色的模型。",
+    "compact": "没有可用模型"
+  },
+  "reader.settings.saved": {
+    "full": "默认模型已保存",
+    "compact": "已保存"
+  },
+  "reader.settings.open": {
+    "full": "打开设置",
+    "compact": "打开设置"
+  },
   "reader.assistant.no-translator-model": {
-    "full": "未配置翻译模型。请在「工具 → Agent 配置」中添加。",
+    "full": "未配置翻译模型。请在「设置 → 翻译」选择默认模型。",
     "compact": "未配置翻译模型"
   },
   "reader.assistant.no-assistant-model": {
-    "full": "未配置助手模型。请在「工具 → Agent 配置」中添加。",
+    "full": "未配置助手模型。请在「设置 → AI 助手」选择默认模型。",
     "compact": "未配置助手模型"
   },
   "reader.assistant.unavailable": {
@@ -11826,8 +11864,8 @@
   "quick-assistant.unconfirmed": {"compact":"请求结果未确认，不会自动重试。","full":"请求结果未确认，不会自动重试。"},
   "quick-assistant.awaiting-receipt": {"compact":"等待真实会话状态…","full":"等待真实会话状态…"},
   "quick-assistant.close-unconfirmed": {"compact":"关闭请求未确认，请检查会话。","full":"关闭请求未确认，请检查会话。"},
-  "quick-assistant.choose-profile": {"compact":"先新建对话，再选择已配置的助手模型。","full":"先新建对话，再选择已配置的助手模型。"},
-  "quick-assistant.no-profiles": {"compact":"没有符合条件的助手配置，请先在 Agent 设置中配置。","full":"没有符合条件的助手配置，请先在 Agent 设置中配置。"},
+  "quick-assistant.choose-profile": {"compact":"正在准备助手模型…","full":"正在准备助手模型…"},
+  "quick-assistant.no-profiles": {"compact":"没有默认助手模型，请在设置 → AI 助手中选择。","full":"没有默认助手模型，请在设置 → AI 助手中选择。"},
   "quick-assistant.profile-changed": {"compact":"模型配置已变化，请重新选择。","full":"模型配置已变化，请重新选择。"},
   "quick-assistant.review-failed": {"compact":"启动审核未完成或已过期。","full":"启动审核未完成或已过期。"},
   "quick-assistant.opening": {"compact":"正在连接已审核的助手…","full":"正在连接已审核的助手…"},

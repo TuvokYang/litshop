@@ -27,11 +27,13 @@ enum Cursor{
 fn id(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 fn hash(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 impl Memory{
-    fn details()->Self{Self{schema:1,view:View::Details}}
+    // The metadata editor is a management view, not a reading destination.
+    // Retain legacy details for decoding only; no details record can hide a PDF.
+    #[cfg(test)] fn details()->Self{Self{schema:2,view:View::Details}}
     fn attachment(a:&litshop_core::Attachment,cursor:Cursor)->Self{Self{schema:1,view:View::Attachment{attachment:a.id.clone(),version:a.version,sha256:a.sha256.clone(),cursor}}}
-    fn valid(&self)->bool{self.schema==1&&match &self.view{
-        View::Details=>true,
-        View::Attachment{attachment,version,sha256,cursor}=>id(attachment)&&*version>0&&hash(sha256)&&match cursor{
+    fn valid(&self)->bool{match &self.view{
+        View::Details=>matches!(self.schema,1|2),
+        View::Attachment{attachment,version,sha256,cursor}=>self.schema==1&&id(attachment)&&*version>0&&hash(sha256)&&match cursor{
             Cursor::Pdf{delta,delta_sha,page,zoom,offset_milli,..}=>*page>0&&(35..=250).contains(zoom)&&*offset_milli<=1000
                 &&match (delta,delta_sha){(None,None)=>true,(Some(d),Some(h))=>id(d)&&hash(h),_=>false},
             Cursor::Publication{epub,streamed,chapter,block,source_offset,encoding,scroll}=>*chapter>0&&*block<=100_000_000
@@ -86,8 +88,16 @@ impl Memory{
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] enum Kind{Pdf,Document,Epub,Media}
+/// Importers may omit a MIME type or report a generic binary attachment.
+/// The name only selects the internal reader; its normal immutable-byte and PDFium checks still apply.
+pub(super) fn pdf_candidate(a:&litshop_core::Attachment)->bool{
+    let mime=a.media_type.split(';').next().unwrap_or("").trim();
+    mime.eq_ignore_ascii_case("application/pdf")||mime.eq_ignore_ascii_case("application/x-pdf")
+        ||((mime.is_empty()||mime.eq_ignore_ascii_case("application/octet-stream")||mime.eq_ignore_ascii_case("binary/octet-stream"))
+           &&Path::new(&a.file_name).extension().and_then(|x|x.to_str()).is_some_and(|x|x.eq_ignore_ascii_case("pdf")))
+}
 fn readable(a:&litshop_core::Attachment)->Option<Kind>{
-    if a.media_type=="application/pdf"{Some(Kind::Pdf)}
+    if pdf_candidate(a){Some(Kind::Pdf)}
     else if html_attachment::is_html(&a.media_type,&a.file_name)||publication_ui::is_markdown(&a.media_type,&a.file_name){Some(Kind::Document)}
     else if a.media_type=="application/epub+zip"||a.file_name.to_ascii_lowercase().ends_with(".epub"){Some(Kind::Epub)}
     else if a.media_type.starts_with("audio/")||a.media_type.starts_with("video/"){Some(Kind::Media)}
@@ -189,18 +199,22 @@ impl Workbench{
     pub(super) fn remember_literature_view(&mut self){
         if let Some((unit,view))=self.capture_literature_view(){self.reader_view_memory.remember(&self.root,&unit,view);}
     }
-    pub(super) fn remember_literature_details(&mut self){
-        if let Some(m)=self.item.as_ref().filter(|m|!m.deleted&&self.selected.as_deref()==Some(m.id.as_str())){
-            self.reader_view_memory.remember(&self.root,&m.id,Memory::details());
-        }
-    }
     pub(super) fn open_literature_last_view(&mut self,m:UnitManifest,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(!m.deleted&&self.guard_switch(cx),"Finish current reader draft or job");
+        // Selecting a different reference to the same visible unit isn't a request
+        // to tear down or reopen a verified tab. A changed original is not a match.
+        if self.selected.as_deref()==Some(m.id.as_str())&&self.reader_in_center()
+            &&(self.capture_literature_view().is_some_and(|(unit,view)|unit==m.id&&view.location(&m).is_some())
+                ||self.reader.as_ref().is_some_and(|r|r.loading&&r.error.is_none()&&r.source.unit_id==m.id
+                    &&m.attachments.iter().any(|a|a.id==r.source.attachment_id&&a.version==r.source.attachment_version
+                        &&r.source.delta_id.as_ref().map_or(a.sha256==r.source.sha256,|id|m.deltas.iter().any(|d|&d.id==id&&d.attachment_id==a.id&&d.attachment_version==a.version&&d.sha256==r.source.sha256))))){
+
+            return Ok(());
+        }
         self.cancel_literature_default();
         self.remember_literature_view();
         let memory=Store::open(&self.root).and_then(|s|s.read(&m.id)).ok().flatten();
         if let Some(memory)=memory{
-            if matches!(&memory.view,View::Details){return self.open_literature_details(m);}
             if let Some(location)=memory.location(&m){
                 self.desktop.inspector=desktop_ui::Inspector::Info;self.desktop.inspector_visible=true;
                 self.tabs.pending_memory=Some(memory);
@@ -216,12 +230,12 @@ impl Workbench{
     }
     fn begin_fresh_literature_default(&mut self,m:UnitManifest,cx:&mut Context<Self>)->Result<()>{
         let candidates=default_candidates(&m);
-        if candidates.is_empty(){return self.open_literature_details(m);}
+        if candidates.is_empty(){self.select_loaded(m)?;self.show_literature_metadata_fallback();return Ok(());}
         let previous=if self.reader_in_center()&&!self.comparison.is_open()&&!self.editable_text.active() {self.current_location()}else{None};
         let unit=m.id.clone();self.select_loaded(m)?;
         self.reader_view_memory.default_open=Some(DefaultOpen{root:self.root.clone(),unit,remaining:candidates,previous});
         if self.try_next_literature_default(cx)?{Ok(())}else{
-            self.desktop.details=true;self.remember_literature_details();Ok(())
+            self.show_literature_metadata_fallback();Ok(())
         }
     }
     fn try_next_literature_default(&mut self,cx:&mut Context<Self>)->Result<bool>{
@@ -268,16 +282,30 @@ impl Workbench{
         if self.reader_view_memory.default_open.is_none(){return Ok(false);}
         if self.try_next_literature_default(cx)?{return Ok(true);}
         if self.reader.is_none()&&self.publication.is_none()&&self.media.is_none(){
-            self.desktop.details=true;self.remember_literature_details();
+            self.show_literature_metadata_fallback();
         }
         Ok(false)
     }
-    fn open_literature_details(&mut self,m:UnitManifest)->Result<()>{
-        self.select_loaded(m)?;self.desktop.details=true;self.desktop.inspector_visible=true;self.remember_literature_details();Ok(())
+    fn show_literature_metadata_fallback(&mut self){
+        // The inspector is the unit's normal metadata surface. A unit with no
+        // readable original (or a transient render error) isn't an edit request.
+        self.desktop.details=false;self.desktop.inspector=desktop_ui::Inspector::Info;self.desktop.inspector_visible=true;
     }
 }
 #[cfg(test)] mod tests{
     use super::*;
+    #[test]fn old_automatic_details_does_not_override_a_readable_attachment()->Result<()>{
+        let tmp=tempfile::tempdir()?;let mut lib=Library::open(tmp.path().join("library"))?;
+        let id=lib.create("Reading target")?;
+        let pdf=tmp.path().join("paper.pdf");fs::write(&pdf,b"%PDF-1.4 test fixture")?;
+        lib.add_attachment(&id,&pdf)?;
+        let m=lib.load(&id)?;
+        let old=Memory{schema:1,view:View::Details};let explicit=Memory::details();
+        for stored in [old,explicit]{assert!(stored.valid());assert!(stored.location(&m).is_none());}
+        assert_eq!(default_candidates(&m).front().map(|a|a.id.as_str()),Some(m.attachments[0].id.as_str()));
+        let unknown=Memory{schema:99,view:View::Details};assert!(!unknown.valid());
+        Ok(())
+    }
     #[test]fn device_view_roundtrip_does_not_store_path_or_content() -> Result<()>{
         let tmp=tempfile::tempdir()?;let root=tmp.path().join("library");fs::create_dir(&root)?;
         let outside=tmp.path().join("device").join("views");
@@ -311,6 +339,11 @@ impl Workbench{
         let mut changed=manifest.clone();changed.attachments.retain(|a|a.id!=loc.attachment);assert!(v.location(&changed).is_none());
         let mut preferred=manifest.clone();preferred.attachments.last_mut().unwrap().media_type="application/pdf".into();
         assert_eq!(default_attachment(&preferred).unwrap().media_type,"application/pdf");
+        let mut generic=preferred.clone();
+        let a=generic.attachments.last_mut().unwrap();a.media_type="application/octet-stream".into();a.file_name="paper.PDF".into();
+        let expected=a.id.clone();assert_eq!(default_attachment(&generic).unwrap().id,expected);
+        let a=generic.attachments.last_mut().unwrap();a.media_type="Application/PDF; version=1.7".into();assert!(pdf_candidate(a));
+        a.media_type="text/html".into();assert!(!pdf_candidate(a));
         let candidates=default_candidates(&preferred);assert_eq!(candidates.len(),2);assert_eq!(candidates[0].media_type,"application/pdf");assert_ne!(candidates[1].media_type,"application/pdf");
         let mut pdf=manifest.clone();pdf.attachments[0].media_type="application/pdf".into();
         let a=&pdf.attachments[0];let stale=Memory::attachment(a,Cursor::Pdf{delta:Some("removed-delta".into()),

@@ -134,96 +134,17 @@ fn validate_requests(
     ensure!(text <= 1, "at most one active text page per viewport batch");
     Ok(())
 }
-impl PdfEngine {
-    /// Establish exact source identity and actual page count for a new reader
-    /// tab. Does not rely on a caller's path-only cached page count.
-    pub fn inspect_viewport_source(
-        &self,
-        path: &Path,
-        expected_sha256: &str,
-        expected_bytes: u64,
-        cancel: Option<&ViewportCancellation>,
-    ) -> Result<ViewportSource> {
-        let stamp = verify(path, expected_sha256, expected_bytes, cancel)?;
-        let page_count = self.with_document(&stamp.path, |doc| {
-            check_cancel(cancel)?;
-            let n = u32::try_from(doc.pages().len())?;
-            ensure!(
-                (1..=MAX_PAGES).contains(&n),
-                "unsupported PDF viewport page count"
-            );
-            Ok(n)
-        })?;
-        let source = ViewportSource {
-            sha256: expected_sha256.into(),
-            bytes: expected_bytes,
-            page_count,
-        };
-        finish(path, &stamp, &source, cancel)?;
-        Ok(source)
-    }
-    /// Read a bounded sequential geometry range from one freshly verified
-    /// PDFium document. Suitable for variable-height virtualized scroll;
-    /// repeated calls continue at next_page with identical source identity.
-    pub fn viewport_geometry_range(
-        &self,
-        path: &Path,
-        source: &ViewportSource,
-        start_page: u32,
-        max_pages: u32,
-        cancel: Option<&ViewportCancellation>,
-    ) -> Result<ViewportGeometryRange> {
-        ensure_source(source)?;
-        ensure!(
-            (1..=source.page_count).contains(&start_page)
-                && (1..=GEOMETRY_MAX_PAGES).contains(&max_pages),
-            "invalid PDF geometry range"
-        );
-        let stamp = verify(path, &source.sha256, source.bytes, cancel)?;
-        let stop = start_page
-            .saturating_add(max_pages - 1)
-            .min(source.page_count);
-        let pages = self.with_document(&stamp.path, |doc| {
-            ensure!(
-                u32::try_from(doc.pages().len())? == source.page_count,
-                "exact viewport page count changed"
-            );
-            let mut pages = Vec::with_capacity((stop - start_page + 1) as usize);
-            for n in start_page..=stop {
-                check_cancel(cancel)?;
-                pages.push(bounded_page_info(n, &get_page(doc, n)?)?);
-            }
-            Ok(pages)
-        })?;
-        finish(path, &stamp, source, cancel)?;
-        Ok(ViewportGeometryRange {
-            source: source.clone(),
-            pages,
-            next_page: (stop < source.page_count).then_some(stop + 1),
-        })
-    }
-    /// Fresh one-document viewport batch, all-or-error. The byte budget
-    /// accounts for retained RGBA/text plus simultaneous native BGRA, copied BGRA and
-    /// converted RGBA of the current page; the PDFium engine's own internal
-    /// allocations are not a process RSS guarantee. No shared raster cache
-    /// is used, even if size/mtime matches a previous file. Per-page native
-    /// dimensions and total request budget are preflighted before rasterizing.
-    pub fn render_viewport_batch(
-        &self,
-        path: &Path,
-        source: &ViewportSource,
-        requests: &[ViewportPageRequest],
-        max_bytes: usize,
-        cancel: Option<&ViewportCancellation>,
-        mut progress: impl FnMut(usize, usize) -> Result<()>,
-    ) -> Result<ViewportBatch> {
-        validate_requests(source, requests, max_bytes)?;
-        let stamp = verify(path, &source.sha256, source.bytes, cancel)?;
-        let batch = self.with_document(&stamp.path, |doc| {
-            ensure!(
-                u32::try_from(doc.pages().len())? == source.page_count,
-                "exact viewport page count changed"
-            );
+// Helper executes only inside an operation's already verified document and
+// returns no data until the caller completes its post-read SHA/stamp check.
+fn render_document_batch(
+    doc:&PdfDocument<'_>,
+    source:&ViewportSource,
+    requests:&[ViewportPageRequest],
+    max_bytes:usize,
+    cancel:Option<&ViewportCancellation>,
+    progress:&mut impl FnMut(usize,usize)->Result<()>,
+)->Result<ViewportBatch>{
+    validate_requests(source,requests,max_bytes)?;
             let mut prepared = Vec::with_capacity(requests.len());
             let reserve_text = if requests.iter().any(|r| r.include_text) {
                 MAX_PAGE_TEXT * 3 + MAX_TEXT_WARN_BYTES
@@ -319,8 +240,170 @@ impl PdfEngine {
                 rgba_bytes,
                 text_bytes,
             })
+}
+
+impl PdfEngine {
+    /// Establish exact source identity and actual page count for a new reader
+    /// tab. Does not rely on a caller's path-only cached page count.
+    pub fn inspect_viewport_source(
+        &self,
+        path: &Path,
+        expected_sha256: &str,
+        expected_bytes: u64,
+        cancel: Option<&ViewportCancellation>,
+    ) -> Result<ViewportSource> {
+        let stamp = verify(path, expected_sha256, expected_bytes, cancel)?;
+        let page_count = self.with_document(&stamp.path, |doc| {
+            check_cancel(cancel)?;
+            let n = u32::try_from(doc.pages().len())?;
+            ensure!(
+                (1..=MAX_PAGES).contains(&n),
+                "unsupported PDF viewport page count"
+            );
+            Ok(n)
+        })?;
+        let source = ViewportSource {
+            sha256: expected_sha256.into(),
+            bytes: expected_bytes,
+            page_count,
+        };
+        finish(path, &stamp, &source, cancel)?;
+        Ok(source)
+    }
+    /// Read a bounded sequential geometry range from one freshly verified
+    /// PDFium document. Suitable for variable-height virtualized scroll;
+    /// repeated calls continue at next_page with identical source identity.
+    pub fn viewport_geometry_range(
+        &self,
+        path: &Path,
+        source: &ViewportSource,
+        start_page: u32,
+        max_pages: u32,
+        cancel: Option<&ViewportCancellation>,
+    ) -> Result<ViewportGeometryRange> {
+        ensure_source(source)?;
+        ensure!(
+            (1..=source.page_count).contains(&start_page)
+                && (1..=GEOMETRY_MAX_PAGES).contains(&max_pages),
+            "invalid PDF geometry range"
+        );
+        let stamp = verify(path, &source.sha256, source.bytes, cancel)?;
+        let stop = start_page
+            .saturating_add(max_pages - 1)
+            .min(source.page_count);
+        let pages = self.with_document(&stamp.path, |doc| {
+            ensure!(
+                u32::try_from(doc.pages().len())? == source.page_count,
+                "exact viewport page count changed"
+            );
+            let mut pages = Vec::with_capacity((stop - start_page + 1) as usize);
+            for n in start_page..=stop {
+                check_cancel(cancel)?;
+                pages.push(bounded_page_info(n, &get_page(doc, n)?)?);
+            }
+            Ok(pages)
+        })?;
+        finish(path, &stamp, source, cancel)?;
+        Ok(ViewportGeometryRange {
+            source: source.clone(),
+            pages,
+            next_page: (stop < source.page_count).then_some(stop + 1),
+        })
+    }
+    /// Fresh one-document viewport batch, all-or-error. The byte budget
+    /// accounts for retained RGBA/text plus simultaneous native BGRA, copied BGRA and
+    /// converted RGBA of the current page; the PDFium engine's own internal
+    /// allocations are not a process RSS guarantee. No shared raster cache
+    /// is used, even if size/mtime matches a previous file. Per-page native
+    /// dimensions and total request budget are preflighted before rasterizing.
+    pub fn render_viewport_batch(
+        &self,
+        path: &Path,
+        source: &ViewportSource,
+        requests: &[ViewportPageRequest],
+        max_bytes: usize,
+        cancel: Option<&ViewportCancellation>,
+        mut progress: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<ViewportBatch> {
+        validate_requests(source, requests, max_bytes)?;
+        let stamp = verify(path, &source.sha256, source.bytes, cancel)?;
+        let batch = self.with_document(&stamp.path, |doc| {
+            ensure!(
+                u32::try_from(doc.pages().len())? == source.page_count,
+                "exact viewport page count changed"
+            );
+            render_document_batch(doc,source,requests,max_bytes,cancel,&mut progress)
         })?;
         finish(path, &stamp, source, cancel)?;
         Ok(batch)
     }
+
+    /// Native reading operation: derive actual page count, check the previous
+    /// exact identity (if supplied), and render the focused pages before any
+    /// off-screen geometry scan. The complete file is verified before AND
+    /// after this single PDFium document session; no cached digest or stat-only
+    /// shortcut. Unseen page dimensions are resolved as they enter viewport.
+    pub fn render_reader_viewport(
+        &self,
+        path:&Path,
+        expected_sha256:&str,
+        expected_bytes:u64,
+        prior:Option<&ViewportSource>,
+        page:u32,
+        width:u32,
+        thumbnails:bool,
+        probe:bool,
+        cancel:Option<&ViewportCancellation>,
+    )->Result<(u32,ViewportBatch)>{
+        let stamp=verify(path,expected_sha256,expected_bytes,cancel)?;
+        let (focus,batch)=self.with_document(&stamp.path,|doc|{
+            let source=ViewportSource{sha256:expected_sha256.into(),bytes:expected_bytes,page_count:u32::try_from(doc.pages().len())?};
+            ensure_source(&source)?;
+            ensure!(prior.is_none_or(|p|p==&source),"PDF viewport identity changed");
+            let focus=page.clamp(1,source.page_count);
+            let mut requests=Vec::new();
+            if thumbnails{
+                for p in focus..=focus.saturating_add(5).min(source.page_count){
+                    requests.push(ViewportPageRequest{page:p,width:150,embedded_annotations:true,include_text:false});
+                }
+            }else if probe{
+                requests.push(ViewportPageRequest{page:focus,width:64,embedded_annotations:true,include_text:false});
+            }else{
+                let geometry=bounded_page_info(focus,&get_page(doc,focus)?)?;
+                let ratio=(geometry.height_points/geometry.width_points).max(0.01);
+                let cap=((38.*1024.*1024./(12.*ratio)).sqrt().floor() as u32).max(64);
+                let width=width.min(cap).clamp(64,4096);
+                requests.push(ViewportPageRequest{page:focus,width,embedded_annotations:true,include_text:true});
+                // One adjacent page may be prefetched on the same proof.
+                if prior.is_some()&&focus<source.page_count{
+                    // The first screen is independent of the rest of the
+                    // document. On later scrolls an unreadable neighbor must
+                    // not prevent the valid focused page from being rendered.
+                    if let Ok(next)=get_page(doc,focus+1).and_then(|p|bounded_page_info(focus+1,&p)){
+                        let a=width as f64*width as f64*ratio as f64*4.;
+                        let b=width as f64*width as f64*(next.height_points/next.width_points) as f64*4.;
+                        if a+3.*b<36.*1024.*1024.{
+                            requests.push(ViewportPageRequest{page:focus+1,width,embedded_annotations:true,include_text:false});
+                        }
+                    }
+                }
+            }
+            let mut attempts=0;
+            let batch=loop{
+                match render_document_batch(doc,&source,&requests,VIEWPORT_MAX_BYTES,cancel,&mut |_,_|Ok(())){
+                    Ok(batch)=>break batch,
+                    Err(e) if !thumbnails&&!probe&&attempts<4&&format!("{e:#}").contains("viewport aggregate exceeds byte budget")=>{
+                        attempts+=1;
+                        requests.truncate(1);
+                        requests[0].width=(requests[0].width*3/4).max(64);
+                    }
+                    Err(e)=>return Err(e),
+                }
+            };
+            Ok((focus,batch))
+        })?;
+        finish(path,&stamp,&batch.source,cancel)?;
+        Ok((focus,batch))
+    }
+
 }

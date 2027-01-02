@@ -298,6 +298,13 @@ impl AgentProfile {
         self.agy_launch()&&self.research_access!=ResearchAccess::Off
     }
     pub fn allows_role(&self,kind:AgentRoleKind)->bool{self.enabled&&self.roles.allows(kind)}
+    /// Reader defaults are bound to existing role-eligible, temporary-workspace
+    /// profiles only. They do not confer tools, network access or new grants.
+    pub fn reader_role_eligible(&self,role:AgentRoleKind)->bool{
+        matches!(role,AgentRoleKind::Translator|AgentRoleKind::Assistant)&&self.allows_role(role)
+            &&self.cwd.is_none()&&!self.require_os_isolation
+            &&self.environment_refs.iter().all(|name|name.eq_ignore_ascii_case("CODEX_PATH"))
+    }
     /// Copy only executable/model configuration into a new UUID. Never
     /// inherit authentication references, working directory, default role or
     /// research permission ceilings from another profile.
@@ -584,6 +591,10 @@ struct StoredRegistry {
     profiles:Vec<AgentProfile>,
     #[serde(default)]
     default_id:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    translator_id:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    reader_assistant_id:Option<String>,
 }
 /// Device-local registry with stale-writer detection for cooperating processes.
 /// Use load/mutate/save; never store inside a transferable .lit or WebDAV directory.
@@ -591,6 +602,8 @@ struct StoredRegistry {
 pub struct AgentRegistry {
     pub profiles:Vec<AgentProfile>,
     pub default_id:Option<String>,
+    translator_id:Option<String>,
+    reader_assistant_id:Option<String>,
     loaded_digest:Option<[u8;32]>,
 }
 pub fn default_registry_path()->Result<PathBuf>{
@@ -647,7 +660,7 @@ impl AgentRegistry {
                 }else{BTreeSet::new()});
             }
         }
-        let result=Self{profiles:stored.profiles,default_id:stored.default_id,loaded_digest:Some(digest(&bytes))};
+        let result=Self{profiles:stored.profiles,default_id:stored.default_id,translator_id:stored.translator_id,reader_assistant_id:stored.reader_assistant_id,loaded_digest:Some(digest(&bytes))};
         result.validate()?;Ok(result)
     }
     pub fn validate(&self)->Result<()>{
@@ -655,6 +668,9 @@ impl AgentRegistry {
         let mut ids=BTreeSet::new();
         for p in &self.profiles{p.validate()?;ensure!(ids.insert(p.id.as_str()),"Duplicate agent profile ID");}
         ensure!(self.default_id.as_ref().is_none_or(|id|self.profiles.iter().any(|p|&p.id==id&&p.enabled)),"Invalid or disabled default agent");
+        for (role,id) in [(AgentRoleKind::Translator,&self.translator_id),(AgentRoleKind::Assistant,&self.reader_assistant_id)]{
+            ensure!(id.as_ref().is_none_or(|id|self.profiles.iter().any(|p|&p.id==id&&p.reader_role_eligible(role))),"Invalid reader role default");
+        }
         Ok(())
     }
     /// Dline-style independent generated names: base, base:2, base:3.
@@ -678,16 +694,31 @@ impl AgentRegistry {
         let current=self.profiles.iter_mut().find(|v|v.id==p.id).context("Agent profile not found")?;
         ensure!(current.revision==expected_revision&&expected_revision.checked_add(1)==Some(p.revision),"Stale agent profile revision");
         if !p.enabled&&self.default_id.as_deref()==Some(p.id.as_str()){self.default_id=None;}
+        if self.translator_id.as_deref()==Some(p.id.as_str())&&!p.reader_role_eligible(AgentRoleKind::Translator){self.translator_id=None;}
+        if self.reader_assistant_id.as_deref()==Some(p.id.as_str())&&!p.reader_role_eligible(AgentRoleKind::Assistant){self.reader_assistant_id=None;}
         *current=p;Ok(())
     }
     pub fn remove(&mut self,id:&str,expected_revision:u64)->Result<()>{
         let index=self.profiles.iter().position(|v|v.id==id).context("Agent profile not found")?;
         ensure!(self.profiles[index].revision==expected_revision,"Stale agent profile revision");
-        self.profiles.remove(index);if self.default_id.as_deref()==Some(id){self.default_id=None;}Ok(())
+        self.profiles.remove(index);if self.default_id.as_deref()==Some(id){self.default_id=None;}
+        if self.translator_id.as_deref()==Some(id){self.translator_id=None;}
+        if self.reader_assistant_id.as_deref()==Some(id){self.reader_assistant_id=None;}
+        Ok(())
     }
     pub fn set_default(&mut self,id:Option<&str>)->Result<()>{
         if let Some(id)=id{ensure!(self.profiles.iter().any(|p|p.id==id&&p.enabled),"Default agent unavailable or disabled");}
         self.default_id=id.map(str::to_owned);Ok(())
+    }
+    pub fn reader_default(&self,role:AgentRoleKind)->Option<&AgentProfile>{
+        let id=match role{AgentRoleKind::Translator=>self.translator_id.as_ref(),AgentRoleKind::Assistant=>self.reader_assistant_id.as_ref(),_=>None}?;
+        self.profiles.iter().find(|p|&p.id==id&&p.reader_role_eligible(role))
+    }
+    pub fn set_reader_default(&mut self,role:AgentRoleKind,id:Option<&str>)->Result<()>{
+        ensure!(matches!(role,AgentRoleKind::Translator|AgentRoleKind::Assistant),"Not a reader role");
+        if let Some(id)=id{ensure!(self.profiles.iter().any(|p|p.id==id&&p.reader_role_eligible(role)),"Reader model unavailable or not eligible");}
+        let target=match role{AgentRoleKind::Translator=>&mut self.translator_id,AgentRoleKind::Assistant=>&mut self.reader_assistant_id,_=>unreachable!()};
+        *target=id.map(str::to_owned);Ok(())
     }
     /// Pin exact saved profiles under the registry publication lock while a
     /// short trusted host effect commits. No owner dialog or provider request
@@ -709,7 +740,7 @@ impl AgentRegistry {
         self.validate()?;
         let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).context("Missing agent registry parent directory")?;
         fs::create_dir_all(parent)?;
-        let stored=StoredRegistry{format_version:FORMAT,profiles:self.profiles.clone(),default_id:self.default_id.clone()};
+        let stored=StoredRegistry{format_version:FORMAT,profiles:self.profiles.clone(),default_id:self.default_id.clone(),translator_id:self.translator_id.clone(),reader_assistant_id:self.reader_assistant_id.clone()};
         let bytes=serde_json::to_vec_pretty(&stored)?;
         ensure!(bytes.len() as u64<=MAX_FILE,"Agent registry exceeds size limit");
         let mut lock_name=path.file_name().context("Missing agent registry filename")?.to_os_string();lock_name.push(".lock");
@@ -778,6 +809,33 @@ mod tests {
         registry.insert(b.clone())?;registry.save(&path)?;
         let loaded=AgentRegistry::load(&path)?;assert_eq!(loaded.profiles,vec![a,b]);assert!(loaded.default_id.is_none());
         assert_eq!(loaded.next_profile_name("Codex"),"Codex:3");
+        Ok(())
+    }
+    #[test]
+    fn reader_defaults_are_independent_explicit_bindings_and_clear_on_ineligibility()->Result<()>{
+        let td=tempfile::tempdir()?;let path=td.path().join("agents.json");
+        let program=td.path().join("agent.exe");fs::write(&program,b"synthetic agent")?;
+        let mut a=AgentProfile::new("Translator".into(),program.clone())?;
+        let b=AgentProfile::new("Assistant".into(),program)?;
+        let mut registry=AgentRegistry::load(&path)?;
+        registry.insert(a.clone())?;registry.insert(b.clone())?;
+        registry.set_default(Some(&a.id))?;
+        assert!(registry.reader_default(AgentRoleKind::Translator).is_none());
+        registry.set_reader_default(AgentRoleKind::Translator,Some(&a.id))?;
+        registry.set_reader_default(AgentRoleKind::Assistant,Some(&b.id))?;
+        registry.save(&path)?;
+        let mut registry=AgentRegistry::load(&path)?;
+        assert_eq!(registry.reader_default(AgentRoleKind::Translator),Some(&a));
+        assert_eq!(registry.reader_default(AgentRoleKind::Assistant),Some(&b));
+        a.roles.translator=false;a.revision+=1;registry.update(a.clone(),1)?;
+        assert!(registry.reader_default(AgentRoleKind::Translator).is_none());
+        assert!(registry.set_reader_default(AgentRoleKind::Translator,Some(&a.id)).is_err());
+        registry.remove(&b.id,1)?;
+        assert!(registry.reader_default(AgentRoleKind::Assistant).is_none());
+        registry.save(&path)?;
+        let reopened=AgentRegistry::load(&path)?;
+        assert_eq!(reopened.default_id.as_deref(),Some(a.id.as_str()));
+        assert!(reopened.reader_default(AgentRoleKind::Assistant).is_none()&&reopened.reader_default(AgentRoleKind::Translator).is_none());
         Ok(())
     }
     #[test]

@@ -1,4 +1,6 @@
 {
+  "library.initial-loading": {"compact": "Loading literature…", "full": "Loading literature…"},
+  "library.initial-failed": {"compact": "Unable to load literature", "full": "Unable to load literature"},
   "quick-assistant.material-filter": {"compact":"Filter current list","full":"Filter current list"},
   "quick-assistant.material-picker": {"compact":"Select literature","full":"Select literature"},
   "quick-assistant.material-picker-scope": {"compact":"Only loaded literature or search results. Use the library to find more.","full":"Only loaded literature or search results. Use the library to find more."},
@@ -1988,6 +1990,10 @@
   "desktop-library": {
     "compact": "Library",
     "full": "Open my literature library"
+  },
+  "library.unclassified": {
+    "compact": "Unclassified",
+    "full": "Unclassified"
   },
   "library-reference-load": {
     "compact": "Load",
@@ -11521,12 +11527,44 @@
     "full": "Selection summary",
     "compact": "Selection summary"
   },
+  "reader.assistant.choose-translator-settings": {
+    "full": "Multiple translator models are configured. Set a default in Agent settings.",
+    "compact": "Choose default translator"
+  },
+  "reader.assistant.translation-sending": {
+    "full": "Sending…",
+    "compact": "Sending"
+  },
+  "reader.assistant.translating": {
+    "full": "Translating…",
+    "compact": "Translating"
+  },
+  "reader.settings.default-model": {
+    "full": "Default model",
+    "compact": "Default model"
+  },
+  "reader.settings.unconfigured": {
+    "full": "Not configured",
+    "compact": "Not configured"
+  },
+  "reader.settings.no-models": {
+    "full": "No eligible model configurations. Add a model and enable the corresponding role first.",
+    "compact": "No eligible models"
+  },
+  "reader.settings.saved": {
+    "full": "Default model saved",
+    "compact": "Saved"
+  },
+  "reader.settings.open": {
+    "full": "Open settings",
+    "compact": "Open settings"
+  },
   "reader.assistant.no-translator-model": {
-    "full": "No translation model configured. Add one under Tools → Agent configuration.",
+    "full": "No translation model is configured. Choose a default in Settings → Translation.",
     "compact": "No translation model"
   },
   "reader.assistant.no-assistant-model": {
-    "full": "No assistant model configured. Add one under Tools → Agent configuration.",
+    "full": "No assistant model is configured. Choose a default in Settings → AI Assistant.",
     "compact": "No assistant model"
   },
   "reader.assistant.unavailable": {
@@ -11826,8 +11864,8 @@
   "quick-assistant.unconfirmed": {"compact":"Request outcome is uncertain. No automatic retry.","full":"Request outcome is uncertain. No automatic retry."},
   "quick-assistant.awaiting-receipt": {"compact":"Waiting for the actual session status…","full":"Waiting for the actual session status…"},
   "quick-assistant.close-unconfirmed": {"compact":"Close request is not confirmed. Please check the session.","full":"Close request is not confirmed. Please check the session."},
-  "quick-assistant.choose-profile": {"compact":"Create a conversation, then choose a configured Assistant model.","full":"Create a conversation, then choose a configured Assistant model."},
-  "quick-assistant.no-profiles": {"compact":"No eligible Assistant configuration. Add one in Agent settings.","full":"No eligible Assistant configuration. Add one in Agent settings."},
+  "quick-assistant.choose-profile": {"compact":"Preparing assistant model…","full":"Preparing assistant model…"},
+  "quick-assistant.no-profiles": {"compact":"No default assistant model. Choose one in Settings → AI Assistant.","full":"No default assistant model. Choose one in Settings → AI Assistant."},
   "quick-assistant.profile-changed": {"compact":"The configured profile changed. Select it again.","full":"The configured profile changed. Select it again."},
   "quick-assistant.review-failed": {"compact":"Launch review could not be prepared or expired.","full":"Launch review could not be prepared or expired."},
   "quick-assistant.opening": {"compact":"Connecting to the reviewed assistant…","full":"Connecting to the reviewed assistant…"},
