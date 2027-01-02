@@ -9,7 +9,7 @@ const delay=(ms)=>new Promise(r=>setTimeout(r,ms));
 const temporary=await mkdtemp(path.join(tmpdir(),'litshop-webview-chrome-'));
 const evidence=process.env.EVIDENCE_DIR??temporary;await mkdir(evidence,{recursive:true});
 const port=Number(process.env.TEST_PORT??4176),debug=Number(process.env.CDP_PORT??9241),base='http://127.0.0.1:'+port;
-const server=spawn(process.execPath,['serve.mjs'],{env:{...process.env,PORT:String(port),HOST:'127.0.0.1'},stdio:['ignore','pipe','pipe']});
+const server=spawn(process.execPath,['serve.mjs'],{env:{...process.env,PORT:String(port),HOST:'127.0.0.1',LITSHOP_LEGACY_COMPONENT_TEST:'1'},stdio:['ignore','pipe','pipe']});
 let browser,ws,cmd=0,errors=[],network=[];
 try{
   for(let i=0;i<50;i++){try{if((await fetch(base+'/preview.html')).ok)break}catch{}await delay(100)}

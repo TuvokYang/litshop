@@ -11,6 +11,17 @@ than accepted as a fallback.
 ## Build the exact candidate
 
 Use an existing reviewed Windows x64 build environment and reviewed lockfile.
+For the complete workbench/settings/reader-assistant candidate, the
+[private native Angular candidate script](NATIVE_WEBVIEW_CANDIDATE_BUILD.md)
+builds all three exact owners, isolates the target directory, records their
+manifests and invokes the reviewed feature plus the existing PE verifier:
+
+    node scripts/build-native-webview-candidate.mjs --build
+
+It requires preprepared offline dependencies and an actual x64 MSVC developer
+prompt. Use its printed binary directory in the operator command below. The
+manual workbench-only procedure remains documented for older targeted checks.
+
 The GUI requires the Windows SDK shader compiler `fxc.exe`; MSVC C/C++
 dependency builds (e.g. ring) separately require `cl.exe`, `link.exe` and
 `lib.exe`. A standalone POC or a cross-target Cargo metadata/type check is

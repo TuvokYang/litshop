@@ -361,6 +361,45 @@ fn configured_reader_profile(profiles:&[ProfileChoice],default_id:Option<&str>,p
     profiles.iter().position(|p|p.allows(purpose)&&p.id==id)
 }
 struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
+// Exact native review text, never an abbreviated model/permission label.
+// Guard the raw text AND reversible presentation to avoid escaped secrets
+// crossing the renderer. Unshowable or oversized review falls back to the
+// original local GPUI review; it must never approve a truncated substitute.
+fn reviewed_text(guard:&ResultGuard,raw:&str,raw_limit:usize,shown_limit:usize,escape:bool)->Result<String>{
+    anyhow::ensure!(raw.len()<=raw_limit&&!raw.contains('\0'),"Reader review exceeds publication bound");
+    guard.check_bytes(raw.as_bytes())?;
+    let shown=if escape{approval_visible(raw)}else{raw.to_owned()};
+    anyhow::ensure!(shown.len()<=shown_limit,"Reader review exceeds display bound");
+    guard.check_bytes(shown.as_bytes())?;Ok(shown)
+}
+fn launch_review_projection(review:&LaunchSummary,guard:&ResultGuard)->Result<serde_json::Value>{
+    let checked=|raw:&str,escape:bool|reviewed_text(guard,raw,256*1024,2*1024*1024,escape);
+    anyhow::ensure!(review.digest.len()==64&&review.digest.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"Reader review digest unavailable");
+    anyhow::ensure!(review.args.len()<=256&&review.auxiliaries.len()<=256
+        &&review.args.iter().map(String::len).sum::<usize>()<=256*1024
+        &&review.auxiliaries.iter().map(String::len).sum::<usize>()<=256*1024,"Reader launch review exceeds bound");
+    for arg in &review.args{guard.check_bytes(arg.as_bytes())?;}
+    let args=serde_json::to_string(&review.args)?;
+    let auxiliaries=review.auxiliaries.iter().map(|value|checked(value,false)).collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({"kind":"launch","notice":i18n::text("reader.assistant.launch-review").to_string(),"name":checked(&review.name,true)?,
+        "program":checked(&review.program,false)?,"arguments":checked(&args,true)?,
+        "digest":checked(&review.digest,false)?,"route":checked(&review.route,true)?,
+        "auxiliaries":auxiliaries,"model":review.model.as_deref().map(|v|checked(v,true)).transpose()?,
+        "persistentAuth":review.persistent_auth,"authNotice":review.persistent_auth.then(||i18n::text("reader.assistant.auth-review").to_string())}))
+}
+fn prompt_review_projection(review:&(String,Option<String>,Option<String>),guard:&ResultGuard)->Result<serde_json::Value>{
+    let (question,history,configuration)=review;
+    if let Some(config)=configuration{
+        let parsed:serde_json::Value=serde_json::from_str(config)?;
+        guard.check_json(&parsed)?;
+    }
+    Ok(serde_json::json!({"kind":"prompt","notice":i18n::text("reader.assistant.prompt-review").to_string(),"question":reviewed_text(guard,question,16*1024,128*1024,true)?,
+        "history":history.as_deref().map(|v|reviewed_text(guard,v,256*1024,2*1024*1024,true)).transpose()?,
+        "historyNotice":history.as_ref().map(|_|i18n::text("reader.assistant.history-egress-review").to_string()),
+        "configuration":configuration.as_deref().map(|v|reviewed_text(guard,v,32*1024,256*1024,true)).transpose()?,
+        "configurationNotice":configuration.as_ref().map(|_|i18n::text("reader.assistant.history-current-config").to_string())}))
+}
+
 enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction,Option<ReaderAssistantRecord>),Submit(bool),Stop(ReaderRequestId),Shutdown}
 enum Event {Profiles(Vec<ProfileChoice>,Option<String>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Request(ReaderRequestId),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Budget(ReaderBudgetStatus),AdmissionDenied(AdmissionDenial),Error}
 #[derive(Clone,Copy)]
@@ -498,6 +537,17 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
     });(sender,receiver)
 }
 
+pub(super) enum ReaderOwnerOutcome{Dispatched,Settings(ReaderSettingsHandoff)}
+pub(super) struct ReaderSettingsHandoff{scope:uuid::Uuid,generation:u64,purpose:ReaderAssistantKind}
+impl ReaderSettingsHandoff{
+    /// Only after successful teardown of the exact private child. A newer
+    /// dialog generation or role/source change cannot open Settings.
+    pub(super) fn dispatch(self,owner:&mut Dialog,window:&mut Window,cx:&mut Context<Dialog>)->bool{
+        if !window.is_window_active()||!owner.owner_current(window,cx)||self.scope!=owner.owner_gate.scope()
+            ||self.generation!=owner.owner_generation||self.purpose!=owner.purpose||!owner.needs_reader_settings(){return false;}
+        owner.open_reader_settings(window,cx);true
+    }
+}
 pub(super) struct Dialog {
     owner:owned_dialog::DialogOwner<Workbench>,
     root:PathBuf,selection:Selection,
@@ -665,16 +715,35 @@ impl Dialog {
                 &&owner.reader_assistant_current_source().as_ref()==Some(&self.selection.source)
         }).unwrap_or(false)
     }
+    fn needs_reader_settings(&self)->bool{self.profiles_loaded&&self.selected.is_none()}
+    fn can_retry_reader_save(&self)->bool{
+        self.purpose!=ReaderAssistantKind::Translation&&!self.saved&&!self.saving
+            &&self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())
+    }
     fn owner_offer(&self)->OwnerOffer{
-        if self.purpose!=ReaderAssistantKind::Conversation{return OwnerOffer::None;}
+        // Translation's existing explicit selection action automatically
+        // starts its one-shot request. Don't add a manual approval/composer.
+        if self.needs_reader_settings(){return OwnerOffer::Settings;}
+        if self.purpose==ReaderAssistantKind::Translation{return OwnerOffer::None;}
+        if self.launch.is_some(){return OwnerOffer::LaunchReview;}
+        if self.prompt.is_some(){return OwnerOffer::PromptReview;}
+        if self.can_retry_reader_save(){return OwnerOffer::RetrySave;}
         if self.phase==Some(ReaderPhase::Running)&&!self.stop_pending{
             if let Some(id)=self.active_request{return OwnerOffer::Stop(id);}
         }
-        if self.can_action(self.purpose){OwnerOffer::Send}else{OwnerOffer::None}
+        if self.can_action(self.purpose){
+            match self.purpose{ReaderAssistantKind::Conversation=>OwnerOffer::Send,ReaderAssistantKind::Summary=>OwnerOffer::Summarize,_=>OwnerOffer::None}
+        }else{OwnerOffer::None}
     }
-    /// Future physical Angular dialog may only read this bounded review-free
-    /// projection once attached to the actual native child; no launch/prompt
-    /// details, IDs, paths, model configuration, or approval capability.
+    fn owner_review_projection(&self)->Result<Option<serde_json::Value>>{
+        if self.purpose==ReaderAssistantKind::Translation{return Ok(None);}
+        anyhow::ensure!(!(self.launch.is_some()&&self.prompt.is_some()),"Ambiguous reader review");
+        if let Some(review)=self.launch.as_ref(){return launch_review_projection(review,&self.result_guard).map(Some);}
+        if let Some(review)=self.prompt.as_ref(){return prompt_review_projection(review,&self.result_guard).map(Some);}
+        Ok(None)
+    }
+    /// Private owned child's real local review projection. Ordinary browser
+    /// APIs cannot call this; no approval wire or launch data is accepted back.
     pub(super) fn owner_projection(&mut self,window:&Window,cx:&mut Context<Self>)->Result<serde_json::Value>{
         if !self.owner_current(window,cx){self.owner_gate.retire();anyhow::bail!("Reading dialog owner changed");}
         let source=match &self.selection.anchor{
@@ -703,8 +772,9 @@ impl Dialog {
             question=self.active_question.as_deref().map(|text|checked(text,16*1024)).transpose()?;
             if !self.stream.is_empty(){answer=Some(checked(&self.stream,256*1024)?);}
         }
-        let phase=if self.profiles_loaded&&self.selected.is_none(){"missing-model"}
-            else if self.error{"failed"}else if self.launch.is_some()||self.prompt.is_some(){"review-required"}
+        let review=self.owner_review_projection()?;
+        let phase=if self.needs_reader_settings(){"missing-model"}
+            else if review.is_some(){"review-required"}else if self.error{"failed"}
             else if let Some(denial)=self.admission_denial{match denial{AdmissionDenial::Context=>"context-limited",AdmissionDenial::Archive=>"archive-limited"}}
             else if self.saving{"saving"}
             else if self.cached.is_some(){"completed"}
@@ -720,9 +790,11 @@ impl Dialog {
             .map(|(used,size)|serde_json::json!({"used":used.to_string(),"size":size.to_string()}));
         let offer=self.owner_offer();
         let(scope,revision,commands)=self.owner_gate.snapshot(offer)?;
+        let continuation_notice=(self.purpose==ReaderAssistantKind::Conversation&&self.continuing&&!self.one_shot_finished
+            &&matches!(self.phase,None|Some(ReaderPhase::Closed))).then(||i18n::text("reader.assistant.continue-policy").to_string());
         let value=serde_json::json!({"version":1,"scope":scope,"revision":revision,"purpose":self.purpose,
             "source":source,"selectedText":selected,"messages":messages,"question":question,"answer":answer,
-            "phase":phase,"commands":commands,"context":context,"cached":self.cached.is_some(),"saved":self.saved});
+            "phase":phase,"commands":commands,"review":review,"continuationNotice":continuation_notice,"context":context,"cached":self.cached.is_some(),"saved":self.saved});
         anyhow::ensure!(serde_json::to_vec(&value)?.len()<=16*1024*1024,"Reading dialog projection exceeds limit");
         Ok(value)
     }
@@ -730,23 +802,49 @@ impl Dialog {
     /// (the eventual owning transport must verify that gesture as well).
     /// Sending enters the existing native launch/prompt reviews; no approval
     /// is implied by a WebView command. Stop carries the actual request ID.
-    pub(super) fn owner_command(&mut self,window:&Window,cx:&mut Context<Self>,raw:&[u8])->Result<()>{
+    pub(super) fn owner_command(&mut self,window:&Window,cx:&mut Context<Self>,raw:&[u8])->Result<ReaderOwnerOutcome>{
         if !self.owner_current(window,cx){self.owner_gate.retire();anyhow::bail!("Reading dialog owner changed");}
         anyhow::ensure!(window.is_window_active(),"Reading dialog is not active");
-        let offer=self.owner_offer();let command=self.owner_gate.consume(offer,raw)?;
+        let offer=self.owner_offer();
+        // Review details must still be fully projectable under the current
+        // guard, even if the matching approval was displayed earlier.
+        if matches!(offer,OwnerOffer::LaunchReview|OwnerOffer::PromptReview){
+            anyhow::ensure!(self.owner_review_projection()?.is_some(),"Reader review unavailable");
+        }
+        let command=self.owner_gate.consume(offer,raw)?;
         let sent=match command{
             OwnerCommand::Send(question)=>self.action_with_question(ReaderAssistantKind::Conversation,Some(&question),cx),
             OwnerCommand::Stop(id)=>self.stop_exact(id,cx),
+            OwnerCommand::Summarize=>self.action_with_question(ReaderAssistantKind::Summary,None,cx),
+            OwnerCommand::ConfirmLaunch(approved)=>self.confirm_launch_exact(approved,cx),
+            OwnerCommand::ConfirmPrompt(approved)=>self.confirm_prompt_exact(approved,cx),
+            OwnerCommand::RetrySave=>{if !self.can_retry_reader_save(){false}else{self.save(cx);true}},
+            OwnerCommand::Settings=>{
+                anyhow::ensure!(self.needs_reader_settings(),"Reading role settings changed");
+                self.invalidate_owner_offer();
+                return Ok(ReaderOwnerOutcome::Settings(ReaderSettingsHandoff{scope:self.owner_gate.scope(),
+                    generation:self.owner_generation,purpose:self.purpose}));
+            }
         };
-        anyhow::ensure!(sent,"Reading dialog action unavailable");Ok(())
+        anyhow::ensure!(sent,"Reading dialog action unavailable");Ok(ReaderOwnerOutcome::Dispatched)
     }
-    fn confirm_launch(&mut self,approved:bool,cx:&mut Context<Self>){
-        if self.launch.take().is_none(){return;}self.invalidate_owner_offer();if !approved{self.awaiting_prompt=false;}if approved&&self.continuing{self.continuation_started=true;}self.preparing=approved;let _=self.sender.send(Command::Launch(approved));cx.notify();
+    fn confirm_launch(&mut self,approved:bool,cx:&mut Context<Self>){let _=self.confirm_launch_exact(approved,cx);}
+    fn confirm_launch_exact(&mut self,approved:bool,cx:&mut Context<Self>)->bool{
+        if self.launch.take().is_none(){return false;}
+        self.invalidate_owner_offer();if !approved{self.awaiting_prompt=false;}
+        if approved&&self.continuing{self.continuation_started=true;}self.preparing=approved;
+        let sent=self.sender.send(Command::Launch(approved)).is_ok();
+        if !sent{self.preparing=false;self.awaiting_prompt=false;self.error=true;}
+        cx.notify();sent
     }
-    fn confirm_prompt(&mut self,approved:bool,cx:&mut Context<Self>){
-        let Some((question,_,_))=self.prompt.take()else{return;};self.invalidate_owner_offer();
+    fn confirm_prompt(&mut self,approved:bool,cx:&mut Context<Self>){let _=self.confirm_prompt_exact(approved,cx);}
+    fn confirm_prompt_exact(&mut self,approved:bool,cx:&mut Context<Self>)->bool{
+        let Some((question,_,_))=self.prompt.take()else{return false;};self.invalidate_owner_offer();
         self.active_question=(approved&&self.purpose==ReaderAssistantKind::Conversation).then_some(question);
-        self.preparing=approved;let _=self.sender.send(Command::Submit(approved));cx.notify();
+        self.preparing=approved;
+        let sent=self.sender.send(Command::Submit(approved)).is_ok();
+        if !sent{self.preparing=false;self.active_question=None;self.error=true;}
+        cx.notify();sent
     }
     fn save(&mut self,cx:&mut Context<Self>){
         if self.saved||self.saving{return;}
@@ -828,10 +926,10 @@ fn terminal_already_displayed(record:Option<&ReaderAssistantRecord>,terminal:&Re
 }
 impl Dialog{
     fn open_reader_settings(&mut self,window:&mut Window,cx:&mut Context<Self>){
-        let root=self.root.clone();
+        let root=self.root.clone();let epoch=self.library_epoch.clone();
         let tab=if self.purpose==ReaderAssistantKind::Translation{desktop_ui::ServiceTab::Translation}else{desktop_ui::ServiceTab::Agent};
         if self.owner.on_closed(cx,move|owner,parent,cx|{
-            if owner.root!=root{return;}
+            if owner.root!=root||epoch.upgrade().is_none_or(|v|!Arc::ptr_eq(&v,&owner.library_open_epoch)){return;}
             if let Err(error)=owner.open_service_dialog(tab,parent,cx){owner.report(Err(error),"");cx.notify();}
         }).is_err(){self.error=true;cx.notify();return;}
         #[cfg(any(target_os="linux",target_os="freebsd"))]
@@ -1045,6 +1143,36 @@ impl Render for Dialog{
 #[cfg(test)]
 mod compact_reader_dialog_tests{
     use super::*;
+    #[test]
+    fn angular_review_projection_is_complete_and_uses_existing_visible_escaping()->Result<()>{
+        let guard=ResultGuard::default();
+        let review=LaunchSummary{name:"Local reader".into(),program:"reader.exe".into(),route:"Direct network".into(),
+            digest:"a".repeat(64),args:vec!["--test".into(),"complete argument".into()],persistent_auth:true,
+            auxiliaries:vec![format!("helper.exe · {}","b".repeat(64))],model:Some("model".into())};
+        let value=launch_review_projection(&review,&guard)?;
+        assert_eq!(value["program"],serde_json::json!("reader.exe"));
+        assert_eq!(value["arguments"],serde_json::json!(approval_visible(&serde_json::to_string(&review.args)?)));
+        assert_eq!(value["digest"],serde_json::json!(review.digest));
+        let config=serde_json::json!({"reported_model":"model"}).to_string();
+        let prompt=("question\nnext".into(),Some("complete previous conversation <quoted>".into()),Some(config.clone()));
+        let projected=prompt_review_projection(&prompt,&guard)?;
+        assert_eq!(projected["question"],serde_json::json!(approval_visible(&prompt.0)));
+        assert_eq!(projected["history"],serde_json::json!(approval_visible(prompt.1.as_ref().unwrap())));
+        assert_eq!(projected["configuration"],serde_json::json!(approval_visible(&config)));
+        Ok(())
+    }
+    #[test]
+    fn angular_review_projection_refuses_hidden_credentials_and_truncation(){
+        let guard=ResultGuard::default();
+        let forbidden=b"secret-value".to_vec();
+        guard.replace_matcher(Arc::new(move|bytes|bytes.windows(forbidden.len()).any(|part|part==forbidden.as_slice())));
+        assert!(reviewed_text(&guard,"prefix secret-value suffix",1024,1024,true).is_err());
+        assert!(reviewed_text(&guard,"long\ncontrol",4,1024,true).is_err());
+        assert!(reviewed_text(&guard,"\n",16,1,true).is_err());
+        let review=("question".into(),None,Some(r#"{"reported_model":"secret-value"}"#.into()));
+        assert!(prompt_review_projection(&review,&guard).is_err());
+    }
+
     #[test]
     fn reader_role_requires_explicit_default_and_never_selects_another_role(){
         let profile=|id:&str,translate:bool|ProfileChoice{id:id.into(),revision:1,name:id.into(),model:Some("model".into()),translate,assist:true};

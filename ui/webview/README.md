@@ -1,34 +1,55 @@
-# Litshop shared research Webview components
+# Litshop WebView: Angular and shared presentation modules
 
-Actual reusable DOM/TypeScript components, not a second Agent runtime or a new design mock. The bundled rich renderer uses pinned local Marked, parse5 and KaTeX dependencies; it has no runtime network or CDN dependency. The base CSS and selected vector assets are carried from the approved design gallery snapshot 5e482cc / its then-current asset state; research.css applies only host sizing, message alignment and task overlay changes. Role icons and controls use the same SVGs. This is a frontend slice, **not** a completed WebView product or file/RPC bridge. Alpha32 currently does not advertise an Agent/workspace bridge.
+## Real backend-connected inspection (default)
 
-## Build and preview
+The ordinary local preview is Angular. It connects to the real reviewed
+Litshop daemon; it never falls back to the retired static component gallery.
+Port 4174 is the default when invoked from this directory.
 
-**For actual backend-connected inspection:** use [the local browser preview](../../app/browser-preview/README.md), which runs real `litshopd` and reloads these shared source assets. The isolated component sample below is only for component tests and is not the application preview.
+Install the pinned Angular and VS Code bridge dependencies as described in
+[the actual browser preview](../../app/browser-preview/README.md). Prepare a
+separate initialized development library and explicit marker
+`.litshop-preview.json` with `{"version":1,"purpose":"litshop-dev-preview"}`.
+Never use a regular personal library.
 
-For isolated component tests, from this directory:
+```sh
+LITSHOP_PREVIEW_DAEMON=/absolute/build/litshopd \
+LITSHOP_PREVIEW_ROOT=/absolute/isolated/development-fixture \
+npm --prefix ui/webview run preview
+```
 
-    npm ci --ignore-scripts
-    npm test
-    npm run preview
+Open the printed loopback URL (normally `http://127.0.0.1:4174/`). The real
+bridge builds Angular, loads the complete assets, and redirects to `/angular/`.
+Missing or unreviewed fixture/daemon configuration fails clearly; old
+`browser.html`, `index.html` and gallery scripts are not ordinary preview
+routes. No public listener. For another explicitly local port use `PORT=4180`,
+or pass `-- --host 127.0.0.1 --port 4180 --strictPort`.
+Use `LITSHOP_PREVIEW_ANGULAR_WATCH=1` for the actual AOT hot-reload bridge.
+The actual browser bridge is read-only by default; dedicated synthetic ACP
+tests and native live Agent owners remain separate.
 
-A locked local install is required for rich rendering and esbuild 0.24.2. When an approved existing TypeScript 5.7.3 installation is available, it may be reused after the locked install:
+## Historical imperative component tests (retained during migration)
 
-    TSC_JS=/absolute/local/typescript/lib/tsc.js npm run build
-    node --test test/*.test.mjs
-    PORT=4174 HOST=127.0.0.1 node serve.mjs
+The old JavaScript/DOM components, static pages, and tests are retained only
+for regression comparison until Angular parity is accepted. They are not a
+product renderer, nor an actual backend preview. To run their locked tests:
 
-Open **/preview.html** (or /): it deliberately uses an explicitly labeled synthetic fixture through the SAME ResearchView class and host contract. It never connects to a real Agent. **/index.html** is production, renders no dummy project/conversation/permission/statistics, and waits for a real host snapshot. A host without a usable task bridge sends research.clear or does not supply a snapshot. Do not deploy preview.js or preview.html as production. To run real headless integration tests if Chromium is installed:
+```sh
+npm --prefix ui/webview ci --ignore-scripts
+npm --prefix ui/webview test
+CHROMIUM=/absolute/path/to/chromium EVIDENCE_DIR=/tmp/litshop-webview-proof npm --prefix ui/webview run test:browser
+```
 
-    EVIDENCE_DIR=/tmp/litshop-webview-proof node test/browser.mjs
+The historical test server requires the explicit test-only environment and
+a separate loopback port; it refuses port 4174. Only synthetic historical
+fixtures are permitted. Never present these pages for ordinary inspection.
+Their tests do not establish current Angular browser or physical native
+runtime acceptance.
 
-For the **complete browser interaction regression**, use the separate command:
-
-    CHROMIUM=/absolute/path/to/chromium EVIDENCE_DIR=/tmp/litshop-webview-proof npm run test:browser
-
-This runs every current interactive browser suite sequentially (settings, statistics, board, composer, handoff, independent and research native host entries, and sidebar), and fails if a suite fails or the browser cannot start. Each uses its own temporary fixture; this is separate from real litshopd RPC acceptance and physical GPUI testing. Never count Node-only tests as browser passes.
-
-The browser test starts its own independent loopback server and exercises progress overlay, input, authorization, responsive width, and the empty production entry. In the original build environment the Chromium wrapper had no executable (/usr/lib/chromium/chromium missing); Node tests were run, but the actual browser test must run on a machine with Chromium. No mock result is a claim of browser validation.
+The contract descriptions below are retained as historical references until
+the related regression cases are migrated. Canonical application behavior is
+implemented by Angular owners, the actual shared contract modules and the
+native/VS Code host adapters.
 
 ## Host boundary
 

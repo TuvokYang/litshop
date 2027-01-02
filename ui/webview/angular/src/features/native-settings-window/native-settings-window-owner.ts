@@ -18,7 +18,7 @@ const bindingToken=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{64}$
 const uuid4=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const revision=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
 const actualActivation=(event:Event):boolean=>event instanceof Event&&event.type==='click'&&event.isTrusted===true;
-const nativeCommands=new Set(['add_profile','edit_profile','delete_profile','set_role','apply_profile_defaults']);
+const nativeCommands=new Set(['add_profile','edit_profile','delete_profile','set_role','apply_profile_defaults','apply_profile_configuration']);
 type Pending=Readonly<{viewId:string;requestId:string;revision:number}> & (
  {kind:'form'}|{kind:'defaults';profileRevision:number}
 );
@@ -127,13 +127,14 @@ export class NativeSettingsWindowOwner{
   this.seenRequests.add(intent.requestId);
   this.defaultsResult.set(null);
   const base={viewId:intent.viewId,revision:intent.expectedRevision,requestId:intent.requestId};
-  this.pending=command.kind==='apply_profile_defaults'?{...base,kind:'defaults',profileRevision:command.profileRevision}:{...base,kind:'form'};
-  this.state.set(null);this.generation.update(n=>n+1);this.phaseState.set(command.kind==='apply_profile_defaults'?'applying':'handoff');
+  const direct=command.kind==='apply_profile_defaults'||command.kind==='apply_profile_configuration';
+  this.pending=direct?{...base,kind:'defaults',profileRevision:command.profileRevision}:{...base,kind:'form'};
+  this.state.set(null);this.generation.update(n=>n+1);this.phaseState.set(direct?'applying':'handoff');
   try{this.port.postMessage({version:1,type:'agent.settings.owner.request',binding,intent});return true;}
   catch{
    // Delivery is ambiguous: permanently retire the visible request, never
    // retry or offer a different view after the same native handoff.
-   if(command.kind==='apply_profile_defaults')this.defaultsResult.set('uncertain');
+   if(direct)this.defaultsResult.set('uncertain');
    this.retire('unavailable');return false;
   }
  }

@@ -96,7 +96,7 @@ pub fn parse_reader_assistant_request(bytes:&[u8])->Option<(ReaderAssistantReque
    let c=fields(object(&intent,"command")?)?;
    match simple(&c,"kind")?{
     "send" if c.len()==2&&matches!(get(&c,"question"),Some(Token::String(_)))=>{},
-    "stop" if c.len()==1=>{},_=>return None
+    "stop"|"allow-launch"|"deny-launch"|"allow-prompt"|"deny-prompt"|"summarize"|"retry-save"|"open-settings" if c.len()==1=>{},_=>return None
    }
    Some((ReaderAssistantRequest::Command{binding,request_id,scope,revision},Some(raw)))
   },_=>None
@@ -113,7 +113,11 @@ mod tests{
   let parsed=parse_reader_assistant_request(raw.as_bytes()).unwrap();
   assert!(matches!(parsed.0,ReaderAssistantRequest::Command{revision:7,..}));
   assert!(std::str::from_utf8(parsed.1.unwrap()).unwrap().contains(r#"中文\n question"#));
-  assert!(parse_reader_assistant_request(command(r#"{"kind":"stop"}"#).as_bytes()).is_some());
+  for kind in ["stop","allow-launch","deny-launch","allow-prompt","deny-prompt","summarize","retry-save","open-settings"]{
+   let c=format!(r#"{{"kind":"{kind}"}}"#);
+   assert!(parse_reader_assistant_request(command(&c).as_bytes()).is_some());
+  }
+  assert!(parse_reader_assistant_request(command(r#"{"kind":"allow-launch","approved":true}"#).as_bytes()).is_none());
   for c in [r#"{"kind":"send","question":"x","question":"y"}"#,r#"{"kind":"send","question":"x","source":"x"}"#,r#"{"kind":"approve"}"#,r#"{"kind":"stop","question":"x"}"#,r#"{"kind":"send","question":"\uD800"}"#]{
    assert!(parse_reader_assistant_request(command(c).as_bytes()).is_none());
   }

@@ -12,7 +12,7 @@ use serde_json::{json,Value};
 use std::{collections::BTreeSet,path::Path};
 #[path="native_profile_defaults.rs"]
 mod defaults_apply;
-pub use defaults_apply::NativeDefaultsPublication;
+pub use defaults_apply::{NativeDefaultsPublication,NativeProfileConfiguration,safe_configuration_name};
 
 pub struct NativeAgentSettingsRead {
     owner:AgentSettingsOwner,
@@ -182,6 +182,20 @@ impl NativeAgentSettingsRead{
         // Owner path, never a caller/renderer-supplied file. The test helper
         // can verify an isolated expected registry; production uses default.
         defaults_apply::publish_defaults(&self.owner.registry_path(),&snapshot.registry,profile_id,expected_revision,budget,roles,verify)
+    }
+    /// Dedicated saved-metadata Apply, not an ACP provider configuration writer.
+    /// Optional changed display name is validated/guarded as clear text;
+    /// omitted name preserves the exact private registry value.
+    pub fn apply_profile_configuration(&self,snapshot:&NativeAgentSettingsSnapshot,profile_id:&str,expected_revision:u64,config:NativeProfileConfiguration,guard:&ResultGuard,current:impl Fn()->bool)->NativeDefaultsPublication{
+        let Ok(expected)=default_registry_path()else{return NativeDefaultsPublication::Rejected};
+        if !safe_id(profile_id)||!snapshot.matches_selection(profile_id,expected_revision,None)||
+            config.name.as_deref().is_some_and(|name|!safe_configuration_name(name)||guard.check_bytes(name.as_bytes()).is_err()||guard.check_json(&json!(name)).is_err()){
+            return NativeDefaultsPublication::Rejected
+        }
+        let verify=||current()&&self.verify_expected_registry(&expected).is_ok()&&
+            self.verify_snapshot(snapshot,guard).is_ok()&&self.owner.verify_controls(Some(profile_id)).is_ok()&&current();
+        if !verify(){return NativeDefaultsPublication::Rejected}
+        defaults_apply::publish_configuration(&self.owner.registry_path(),&snapshot.registry,profile_id,expected_revision,config,verify)
     }
     fn verify_snapshot(&self,snapshot:&NativeAgentSettingsSnapshot,guard:&ResultGuard)->Result<()>{
         let actual=self.owner.read_registry()?;

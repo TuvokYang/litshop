@@ -144,6 +144,18 @@ The task owner foreground now holds only the actual existing embedded AgentWindo
 
 The independent host feature is default-off; existing ordinary Cargo commands and main CI workflow do not enable it. For a reviewed actual Windows x64 candidate checkout (not dev/main CI change), use the actual **x64 Native Tools** developer prompt and check `where cl.exe`, `where link.exe`, `where lib.exe`, `where fxc.exe`, actual Rust/Cargo versions and installed `x86_64-pc-windows-msvc` target, plus actual installed WebView2 runtime. Separately distinguish the earlier physical GPUI SDK shader-compiler missing `fxc.exe` from the cloud cross-check stopping at ring's missing MSVC `lib.exe`. Never bypass C build scripts or substitute unchecked libraries. Resolve missing prerequisites in the approved real environment only; no automatic install or broad Cargo update.
 
+For a complete isolated test candidate with all three Angular native owner
+manifests, prefer the repository's
+[explicit candidate build script](../../docs/NATIVE_WEBVIEW_CANDIDATE_BUILD.md):
+
+    node scripts/build-native-webview-candidate.mjs --prepare-only
+    node scripts/build-native-webview-candidate.mjs --build
+
+The first command is cross-platform preparation; the second additionally
+requires the reviewed offline Windows x64 MSVC environment and performs
+the pinned feature build. Neither launches Litshop for acceptance or
+changes the ordinary build. The manual single-owner setup follows.
+
 Build the exact same checkout's Angular owner with its reviewed locked dependencies using `npm --prefix ui/webview/angular run build -- --configuration production,native-workbench-owner` (no preview server). Generate the manifest with `node ui/webview/angular/package-native-owner.mjs <absolute-canonical-Angular-browser-output>` as above. **PowerShell 5.1 `>` on native stdout writes UTF-16LE, which is not the expected UTF-8 manifest.** Use an x64 Native Tools CMD session's native byte redirection (or PowerShell 7.4+ native stdout byte-preserving redirection); stderr goes separately to a log. Example in the actual checkout's CMD prompt, replacing the three paths with the actual canonical directories/file:
 
 ```bat

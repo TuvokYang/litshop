@@ -1,6 +1,6 @@
 //! One physical WebView attached to the existing owned Dialog. No second
-//! ReaderAssistantRuntime or generic route. Exact native reviews are still
-//! the original GPUI controls: physically retire before they become visible.
+//! ReaderAssistantRuntime or generic route. Native review receipts remain
+//! authoritative; only unshowable/failed projections use the GPUI fallback.
 use super::*;
 use litshop_native_webview_host_poc::{protocol::ReaderAssistantRequest,windows_host::{CapturedOwnerWindow,OwnerBinding,ReaderAssistantSurface,WebContext}};
 use std::{cell::Cell,rc::{Rc,Weak},collections::BTreeMap};
@@ -22,19 +22,13 @@ pub(super) fn before_close(window:&Window,cx:&App)->bool{
  if !c.live.get()&&(c.binding.ordinary_close_ready()||c.binding.cleanup_uncertain()){return true}
  c.retire.set(true);let _=c.binding.defer_forwarded_close();let _=c.binding.conceal_surface();false
 }
-struct Input{pin:CapturedOwnerWindow,rect:[f64;4],scale:f64,scope:String,available:bool,active:bool,generation:u64}
+struct Input{pin:CapturedOwnerWindow,rect:[f64;4],scale:f64,scope:String,active:bool}
 fn input(owner:&mut Dialog,window:&Window,cx:&mut Context<Dialog>,control:&Control)->Option<Input>{
  if !owner.owner_current(window,cx){return None}
  let vp=window.viewport_size();let header=f64::from(f32::from(crate::window_chrome::header_height()));
  let pin=control.binding.capture(window).ok()?;
- // Existing prompt/launch review, missing model Settings guidance and actual
- // retryable save failure stay in the native child. Summary has no migrated
- // input/command surface. Never render a disabled fake review in Angular.
- let available=owner.purpose!=ReaderAssistantKind::Summary&&owner.launch.is_none()&&owner.prompt.is_none()
-  &&!(owner.profiles_loaded&&owner.selected.is_none())
-  &&!(owner.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!owner.saved&&!owner.saving);
  Some(Input{pin,rect:[0.,header,f64::from(f32::from(vp.width)),f64::from(f32::from(vp.height))-header],
-  scale:f64::from(window.scale_factor()),scope:owner.owner_gate.scope().to_string(),available,active:window.is_window_active(),generation:owner.owner_generation})
+  scale:f64::from(window.scale_factor()),scope:owner.owner_gate.scope().to_string(),active:window.is_window_active()})
 }
 struct Runtime{host:ReaderAssistantSurface,context:Option<WebContext>,profile:Option<tempfile::TempDir>,geometry:Option<([f64;4],f64)>,boot:Instant,last:Option<u64>}
 impl Runtime{
@@ -73,7 +67,6 @@ impl Drop for Runtime{
 }
 impl Dialog{
  pub(super) fn start_reader_assistant_surface(&self,window:&Window,cx:&mut Context<Self>){
-  if self.purpose==ReaderAssistantKind::Summary{return}
   let control=self.native_surface.0.clone();
   if !cx.has_global::<Owners>(){cx.set_global(Owners::default())}
   let id=window.window_handle().window_id().as_u64();let owners=cx.global_mut::<Owners>();
@@ -104,14 +97,6 @@ impl Dialog{
      control.retire.set(true);continue
     };
     if pinned.is_none(){pinned=cx.update(|w,_|control.binding.capture(w).ok()).ok().flatten();}
-    if !input.available{
-     if let Some(r)=runtime.take(){
-      let closed=r.retire(&control);control.live.set(false);
-      let _=cx.update(|_,app|weak.update(app,|owner,_|owner.invalidate_owner_offer()));
-      if !closed{control.retire.set(true)}
-     }
-     continue
-    }
     if runtime.is_none(){
      if !input.active{continue}
      control.live.set(true);
@@ -137,13 +122,24 @@ impl Dialog{
        r.last=Some(generation);
       },
       ReaderAssistantRequest::Command{..}=>{
-       let accepted=job.intent_body().is_some_and(|raw|cx.update(|w,app|weak.update(app,|owner,cx|{
-        job.current()&&owner.owner_command(w,cx,raw).is_ok()
-       })).ok().and_then(|v|v.ok()).unwrap_or(false));
-       if !r.host.complete_command(job,accepted).unwrap_or(false){control.retire.set(true);continue}
+       let outcome=job.intent_body().and_then(|raw|cx.update(|w,app|weak.update(app,|owner,cx|{
+        if job.current(){owner.owner_command(w,cx,raw).ok()}else{None}
+       })).ok().and_then(|v|v.ok()).flatten());
+       if !r.host.complete_command(job,outcome.is_some()).unwrap_or(false){control.retire.set(true);continue}
        // Recompute exact authority, never replay a request or trust an old
        // projection after accepted/declined action.
        r.last=None;
+       if let Some(ReaderOwnerOutcome::Settings(receipt))=outcome{
+        // No Settings modal or parent release while a child HWND overlays
+        // the owned dialog. Complete actual teardown before the move-only
+        // original settings delegation. A concurrent user close takes priority.
+        control.retire.set(true);
+        let closed=runtime.take().is_some_and(|r|r.retire(&control));control.live.set(false);
+        if closed&&!control.binding.deferred_close_pending()&&!control.binding.close_dispatch_pending(){
+         let _=cx.update(|w,app|weak.update(app,|owner,cx|receipt.dispatch(owner,w,cx)));
+        }
+        continue;
+       }
       },
      }
     }else if r.boot.elapsed()>Duration::from_secs(20)&&!r.host.has_snapshot(){control.retire.set(true)}

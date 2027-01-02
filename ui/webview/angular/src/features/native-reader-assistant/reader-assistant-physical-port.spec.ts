@@ -1,7 +1,7 @@
 import {describe,expect,it,vi} from 'vitest';
 import {NATIVE_READER_ASSISTANT_URL,NATIVE_READER_ASSISTANT_UNCHANGED,prepareNativeReaderAssistantPort} from './reader-assistant-physical-port';
 const scope='1a244cd0-c3a8-4a79-a6ca-72d69b9169de',binding='a'.repeat(64);
-const snapshot={version:1,scope,revision:'1',purpose:'conversation',source:{kind:'pdf',page:3},selectedText:'real owner text',messages:[],question:null,answer:null,phase:'ready',commands:{send:true,stop:false},context:null,cached:false,saved:false};
+const snapshot={version:1,scope,revision:'1',purpose:'conversation',source:{kind:'pdf',page:3},selectedText:'real owner text',messages:[],question:null,answer:null,phase:'ready',commands:{send:true,stop:false,summarize:false,retrySave:false,settings:false,review:null},review:null,continuationNotice:null,context:null,cached:false,saved:false};
 function fixture(url=NATIVE_READER_ASSISTANT_URL,embedded=false){
  let listener:((event:{data:unknown})=>void)|undefined;
  const wire={postMessage:vi.fn(),addEventListener:vi.fn((_type:string,l:typeof listener)=>{listener=l;}),removeEventListener:vi.fn(()=>{listener=undefined;})};

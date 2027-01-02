@@ -1,5 +1,5 @@
 //! Private owned-dialog projection and exact command offer. Not a browser
-//! route, and never a source of approval or model configuration.
+//! route; only a current exact native review may expose its own decision.
 use anyhow::{ensure,Result};
 use litshop_research::reader_assistant_runtime::ReaderRequestId;
 use serde::{Deserialize,Serialize};
@@ -8,19 +8,19 @@ use uuid::Uuid;
 const MAX_WIRE:usize=128*1024;
 pub(super) const MAX_QUESTION:usize=16*1024;
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) enum Offer{None,Send,Stop(ReaderRequestId)}
+pub(super) enum Offer{None,Send,Stop(ReaderRequestId),LaunchReview,PromptReview,Summarize,RetrySave,Settings}
 #[derive(Clone,Copy,Serialize)]
 #[serde(rename_all="camelCase")]
 pub(super) struct CommandOffer{
-    pub send:bool,pub stop:bool,
+    pub send:bool,pub stop:bool,pub summarize:bool,pub retry_save:bool,pub settings:bool,pub review:Option<&'static str>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope{version:u32,scope:Uuid,revision:String,command:WireCommand}
 #[derive(Deserialize)]
 #[serde(tag="kind",rename_all="kebab-case",deny_unknown_fields)]
-enum WireCommand{Send{question:String},Stop}
-pub(super) enum Command{Send(String),Stop(ReaderRequestId)}
+enum WireCommand{Send{question:String},Stop,AllowLaunch,DenyLaunch,AllowPrompt,DenyPrompt,Summarize,RetrySave,OpenSettings}
+pub(super) enum Command{Send(String),Stop(ReaderRequestId),ConfirmLaunch(bool),ConfirmPrompt(bool),Summarize,RetrySave,Settings}
 pub(super) struct Gate{scope:Uuid,revision:u64,offer:Offer,retired:bool}
 impl Gate{
     pub fn scope(&self)->Uuid{self.scope}
@@ -34,7 +34,9 @@ impl Gate{
         ensure!(!self.retired,"Reading dialog owner retired");
         if self.offer!=offer{self.invalidate();self.offer=offer;}
         ensure!(!self.retired,"Reading dialog owner retired");
-        Ok((self.scope,self.revision.to_string(),CommandOffer{send:offer==Offer::Send,stop:matches!(offer,Offer::Stop(_))}))
+        Ok((self.scope,self.revision.to_string(),CommandOffer{send:offer==Offer::Send,stop:matches!(offer,Offer::Stop(_)),summarize:offer==Offer::Summarize,
+            retry_save:offer==Offer::RetrySave,settings:offer==Offer::Settings,
+            review:match offer{Offer::LaunchReview=>Some("launch"),Offer::PromptReview=>Some("prompt"),_=>None}}))
     }
     pub fn consume(&mut self,actual:Offer,raw:&[u8])->Result<Command>{
         ensure!(!self.retired&&raw.len()<=MAX_WIRE,"Reading dialog intent unavailable");
@@ -47,6 +49,13 @@ impl Gate{
                 Command::Send(q)
             },
             (Offer::Stop(id),WireCommand::Stop)=>Command::Stop(id),
+            (Offer::LaunchReview,WireCommand::AllowLaunch)=>Command::ConfirmLaunch(true),
+            (Offer::LaunchReview,WireCommand::DenyLaunch)=>Command::ConfirmLaunch(false),
+            (Offer::PromptReview,WireCommand::AllowPrompt)=>Command::ConfirmPrompt(true),
+            (Offer::PromptReview,WireCommand::DenyPrompt)=>Command::ConfirmPrompt(false),
+            (Offer::Summarize,WireCommand::Summarize)=>Command::Summarize,
+            (Offer::RetrySave,WireCommand::RetrySave)=>Command::RetrySave,
+            (Offer::Settings,WireCommand::OpenSettings)=>Command::Settings,
             _=>anyhow::bail!("Reading dialog action unavailable"),
         };
         // One use before any side effect. A failed send requires a fresh
@@ -90,4 +99,32 @@ mod tests{
         }
         assert!(matches!(g.consume(Offer::Send,&wire(s,&r,json!({"kind":"send","question":"x"})))?,Command::Send(_)));Ok(())
     }
+    #[test]
+    fn exact_review_kind_and_revision_are_single_use()->Result<()>{
+        let mut g=Gate::new();let(s,r,o)=g.snapshot(Offer::LaunchReview)?;
+        assert_eq!(o.review,Some("launch"));assert!(!o.send&&!o.stop&&!o.settings);
+        let wrong=wire(s,&r,json!({"kind":"allow-prompt"}));
+        assert!(g.consume(Offer::LaunchReview,&wrong).is_err());
+        let allow=wire(s,&r,json!({"kind":"allow-launch"}));
+        assert!(g.consume(Offer::PromptReview,&allow).is_err());
+        assert!(matches!(g.consume(Offer::LaunchReview,&allow)?,Command::ConfirmLaunch(true)));
+        assert!(g.consume(Offer::LaunchReview,&allow).is_err());
+        let(_,next,o)=g.snapshot(Offer::PromptReview)?;assert_ne!(r,next);assert_eq!(o.review,Some("prompt"));
+        assert!(g.consume(Offer::PromptReview,&allow).is_err());
+        let deny=wire(s,&next,json!({"kind":"deny-prompt"}));
+        assert!(matches!(g.consume(Offer::PromptReview,&deny)?,Command::ConfirmPrompt(false)));Ok(())
+    }
+    #[test]
+    fn exact_settings_summary_save_offers_are_disjoint()->Result<()>{
+        let mut g=Gate::new();
+        for (offer,kind) in [(Offer::Settings,"open-settings"),(Offer::Summarize,"summarize"),(Offer::RetrySave,"retry-save")]{
+            let(s,r,_)=g.snapshot(offer)?;
+            assert!(g.consume(Offer::None,&wire(s,&r,json!({"kind":kind}))).is_err());
+            assert!(g.consume(offer,&wire(s,&r,json!({"kind":kind,"path":"/outside"}))).is_err());
+            let bytes=wire(s,&r,json!({"kind":kind}));assert!(g.consume(offer,&bytes).is_ok());
+            assert!(g.consume(offer,&bytes).is_err());
+        }
+        Ok(())
+    }
+
 }

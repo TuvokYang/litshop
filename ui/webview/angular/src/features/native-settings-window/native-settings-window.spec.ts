@@ -225,4 +225,55 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
   }
  });
 
+ it('typed complete metadata Apply allows only changed public name/enabled/actual timeout plus local limit/roles',()=>{
+  const current:SettingsSnapshot={...initial,profiles:[{...initial.profiles![0]!,contextBudget:4096,connection:{kind:'custom',timeoutSeconds:180,workingDirectory:'configured',environmentRefCount:2,persistentAuth:true,requireOsIsolation:false,osIsolationAvailable:true}}]};
+  const roles=Object.fromEntries(agentRoles.map(r=>[r,r==='researcher'])) as NativeDefaultsIntent['command']['roles'];
+  const command={kind:'apply_profile_configuration' as const,profileId:'saved-profile',profileRevision:3,name:'实验模型 "A"',enabled:false,timeoutSeconds:240,contextBudget:'4096',roles};
+  const draft:NativeDefaultsIntent={version:1,type:'agent.settings.review',viewId:initial.viewId,expectedRevision:1,requestId:id(2),command};
+  expect(matchNativeDefaults(current,draft)).toEqual(command);
+  for(const name of ['','C:/secret','\\private','Bearer actual','sk-secret','secret=value','name\u202e'])
+   expect(matchNativeDefaults(current,{...draft,command:{...command,name}})).toBeUndefined();
+  for(const timeoutSeconds of [0,3601,1.5,'240'])expect(matchNativeDefaults(current,{...draft,command:{...command,timeoutSeconds}})).toBeUndefined();
+  for(const key of ['program','args','cwd','provider','model','thinking','apiKey','environmentRefs','configChoices','customPrompt','approved']){
+   expect(matchNativeDefaults(current,{...draft,command:{...command,[key]:'private'}})).toBeUndefined();
+  }
+  expect(matchNativeDefaults(initial,draft)).toBeUndefined(); // missing real timeout metadata
+  expect(matchNativeDefaults(current,{...draft,expectedRevision:2})).toBeUndefined();
+  const {name,...withoutName}=command;
+  expect(matchNativeDefaults(current,{...draft,command:withoutName})).toEqual(withoutName);
+  expect(matchNativeDefaults(current,{...draft,command:{...withoutName,enabled:true,timeoutSeconds:180}})).toBeUndefined(); // no-op
+ });
+ it('complete safe metadata modal uses actual connection fields, explicit advanced separation and typed Apply',async()=>{
+  supplyDialogPlatform();
+  const f=fixture();f.emit(ready());unitActualActivation(f.owner);
+  TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});
+  const instance=TestBed.createComponent(NativeSettingsWindow);const settle=async()=>{instance.detectChanges();await instance.whenStable();instance.detectChanges()};await settle();
+  const profile={...initial.profiles![0]!,contextBudget:4096,thinking:'high',
+   connection:{kind:'custom' as const,timeoutSeconds:180,workingDirectory:'configured' as const,environmentRefCount:2,persistentAuth:true,requireOsIsolation:false,osIsolationAvailable:true}};
+  const state:SettingsSnapshot={...initial,profiles:[profile]};f.emit(snapshot(state));await settle();
+  const component=instance.componentInstance as unknown as {nativeIntent(e:{intent:SettingsIntent;activation:Event},epoch:number):void};
+  component.nativeIntent({intent:intent(state,id(2),{kind:'edit_profile',profileId:profile.id,profileRevision:profile.revision}),activation:click()},f.owner.epoch());await settle();
+  const root=instance.nativeElement as HTMLElement,dialog=root.querySelector<HTMLDialogElement>('dialog')!;
+  expect(dialog.open).toBe(true);expect(dialog.querySelector('.defaults-connection')?.textContent).toContain('Configured');
+  expect(dialog.querySelector('.defaults-connection')?.textContent).toContain('Environment references');expect(dialog.textContent).toContain('gpt-5');
+  expect(dialog.textContent).toContain('Thinking');expect(dialog.textContent).not.toContain('API key');
+  const name=dialog.querySelector<HTMLInputElement>('.defaults-profile-name')!,timeout=dialog.querySelector<HTMLInputElement>('.defaults-timeout input')!,enabled=dialog.querySelector<HTMLInputElement>('.defaults-enable input')!;
+  expect(name.value).toBe(profile.name);expect(timeout.value).toBe('180');expect(enabled.checked).toBe(true);
+  const apply=()=>Array.from(root.querySelectorAll<HTMLButtonElement>('.defaults-actions button')).find(b=>b.textContent?.trim()==='Apply')!;
+  const advanced=dialog.querySelector<HTMLButtonElement>('.defaults-full-editor')!;
+  expect(advanced.disabled).toBe(false);expect(advanced.textContent).toContain('advanced settings');expect(apply().disabled).toBe(true);
+  name.value='sk-secret';name.dispatchEvent(new Event('input',{bubbles:true}));await settle();
+  expect(apply().disabled).toBe(true);expect(f.sent).toHaveLength(1);
+  name.value='实验模型 "A"';name.dispatchEvent(new Event('input',{bubbles:true}));
+  timeout.value='3601';timeout.dispatchEvent(new Event('input',{bubbles:true}));await settle();expect(apply().disabled).toBe(true);
+  timeout.value='240';timeout.dispatchEvent(new Event('input',{bubbles:true}));enabled.click();await settle();expect(apply().disabled).toBe(false);expect(advanced.disabled).toBe(true);
+  apply().click();await settle();expect(root.querySelector('dialog')).toBeNull();expect(f.owner.phase()).toBe('applying');
+  expect(f.sent).toHaveLength(2);expect(f.sent.at(-1)).toMatchObject({intent:{command:{kind:'apply_profile_configuration',profileId:profile.id,profileRevision:3,name:'实验模型 "A"',enabled:false,timeoutSeconds:240,contextBudget:'4096',roles:{researcher:true,reviewer:false}}}});
+  expect(profile.name).toBe('Experiment profile');expect(profile.enabled).toBe(true);expect(profile.connection.timeoutSeconds).toBe(180);
+  f.emit(defaultsResult('applied'));await settle();expect(f.owner.result()).toBe('applied');expect(f.owner.snapshot()).toBeNull();
+  const actual:SettingsSnapshot={...state,viewId:id(3),revision:2,profiles:[{...profile,name:'实验模型 "A"',enabled:false,revision:4,connection:{...profile.connection,timeoutSeconds:240}}]};
+  f.emit(snapshot(actual));await settle();expect(f.owner.snapshot()).toEqual(actual);expect(f.sent).toHaveLength(2);
+  expect(root.querySelector('.agent-profile-name')?.textContent).toBe('实验模型 "A"');instance.destroy();
+ });
+
 });

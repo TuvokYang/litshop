@@ -1,22 +1,64 @@
 @if(store.snapshot();as view){
   <div class="reader-assistant-scroll" aria-live="polite">
+    @if(view.purpose!=='translation'){<div class="reader-quote">{{view.selectedText}}</div>}
     @if(view.purpose==='conversation'){
-      <div class="reader-quote">{{view.selectedText}}</div>
-      @for(entry of view.messages;track $index){
-        <div class="reader-message" [class.reader-question]="entry.role==='user'">{{entry.text}}</div>
+      @if(view.continuationNotice;as notice){<div class="reader-assistant-status">{{notice}}</div>}
+      @for(entry of store.renderedMessages();track $index){
+        <div class="reader-message" [class.reader-question]="entry.role==='user'">
+          <lit-message-body [blocks]="entry.blocks"></lit-message-body>
+        </div>
       }
       @if(view.question;as question){<div class="reader-message reader-question">{{question}}</div>}
     }
-    @if(view.answer;as answer){<div class="reader-message">{{answer}}</div>}
+    @if(view.review;as review){
+      @if(review.kind==='launch'){
+        <section class="reader-review" aria-label="启动确认">
+          <div class="reader-review-title">{{review.notice}}</div>
+          <div>{{review.name}}</div>
+          <div class="reader-review-caption">程序</div><div class="reader-review-code">{{review.program}}</div>
+          <div class="reader-review-caption">参数</div><div class="reader-review-code">{{review.arguments}}</div>
+          <div class="reader-review-caption">校验值</div><div class="reader-review-code">{{review.digest}}</div>
+          <div class="reader-review-caption">网络连接</div><div>{{review.route}}</div>
+          @for(aux of review.auxiliaries;track $index){<div class="reader-review-code">{{aux}}</div>}
+          @if(review.model;as model){<div class="reader-review-caption">模型</div><div class="reader-review-code">{{model}}</div>}
+          @if(review.authNotice;as notice){<div>{{notice}}</div>}
+        </section>
+      }@else{
+        <section class="reader-review" aria-label="发送确认">
+          <div class="reader-review-title">{{review.notice}}</div>
+          <div>{{review.question}}</div>
+          @if(review.configuration;as configuration){<div class="reader-review-caption">{{review.configurationNotice}}</div><div class="reader-review-code">{{configuration}}</div>}
+          @if(review.history;as history){<div class="reader-review-caption">{{review.historyNotice}}</div><div class="reader-review-code">{{history}}</div>}
+        </section>
+      }
+    }@else{
+      @if(view.answer;as answer){
+        <div class="reader-message">@if(view.purpose==='translation'){<span>{{answer}}</span>}@else{<lit-message-body [blocks]="store.renderedAnswer()"></lit-message-body>}</div>
+      }
+    }
     @if(store.status();as status){<div class="reader-assistant-status">{{status}}</div>}
   </div>
-  @if(view.purpose==='conversation'){
+  @if(view.review;as review){
+    <div class="reader-review-footer">
+      <button class="reader-action-text" type="button" [disabled]="store.canReview()!==review.kind" (click)="store.decideReview($event,view.revision,review.kind,false)">取消</button>
+      <button class="reader-action-text" type="button" [disabled]="store.canReview()!==review.kind" (click)="store.decideReview($event,view.revision,review.kind,true)">确认</button>
+    </div>
+  }@else if(view.commands.settings){
+    <div class="reader-review-footer"><button class="reader-action-text" type="button" [disabled]="!store.canSettings()" (click)="store.settings($event,view.revision)">打开设置</button></div>
+  }@else if(view.commands.retrySave){
+    <div class="reader-review-footer"><button class="reader-action-text" type="button" [disabled]="!store.canRetrySave()" (click)="store.retrySave($event,view.revision)">重试保存</button></div>
+  }@else if(view.purpose==='conversation'){
     <div class="reader-assistant-composer">
-      <textarea aria-label="问题" placeholder="输入问题" [(ngModel)]="store.draft"></textarea>
-      @if(view.commands.stop){<button litIconButton label="停止" iconSrc="icons/stop.svg" [disabled]="!store.canStop()" (click)="store.stop($event)"></button>}
-      @else{<button litIconButton label="发送" iconSrc="icons/send.svg" [disabled]="!store.canSend()" (click)="store.send($event)"></button>}
+      <textarea rows="2" aria-label="问题" placeholder="输入问题" [(ngModel)]="store.draft"></textarea>
+      @if(view.commands.stop){<button litIconButton label="停止" iconSrc="icons/stop.svg" [disabled]="!store.canStop()" (click)="store.stop($event,view.revision)"></button>}
+      @else{<button litIconButton label="发送" iconSrc="icons/send.svg" [disabled]="!store.canSend()" (click)="store.send($event,view.revision)"></button>}
       @let percent=store.contextPercent();
       @if(percent!==null){<span class="reader-context" [style.--context-value]="percent+'%'" [attr.aria-label]="'上下文 '+percent+'%'"></span>}
+    </div>
+  }@else if(view.purpose==='summary'&&(view.commands.summarize||view.commands.stop)){
+    <div class="reader-review-footer">
+      @if(view.commands.stop){<button litIconButton label="停止" iconSrc="icons/stop.svg" [disabled]="!store.canStop()" (click)="store.stop($event,view.revision)"></button>}
+      @else{<button class="reader-action-text" type="button" [disabled]="!store.canSummarize()" (click)="store.summarize($event,view.revision)">总结</button>}
     </div>
   }
 }@else{<div class="reader-assistant-status">{{store.status()}}</div>}

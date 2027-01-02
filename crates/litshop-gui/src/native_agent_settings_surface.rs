@@ -156,7 +156,7 @@ impl AgentWindow{
          r.pending=Some((job,rx));
         },
         SettingsRequest::Review{review,..}=>{
-         let direct=matches!(&review.command,SettingsCommand::ApplyProfileDefaults{..});
+         let direct=matches!(&review.command,SettingsCommand::ApplyProfileDefaults{..}|SettingsCommand::ApplyProfileConfiguration{..});
          let intent=job.intent_body().and_then(|raw|serde_json::from_slice::<NativeSettingsIntent>(raw).ok());
          let admission=intent.and_then(|intent|cx.update(|window,app|weak.update(app,|owner,cx|{
           job.current().then(||r.bridge.prepare(owner,window,cx,intent)).flatten()

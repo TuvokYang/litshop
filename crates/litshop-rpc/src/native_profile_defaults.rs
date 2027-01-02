@@ -1,8 +1,8 @@
-//! Internal device-owner publication of ONLY local context limit and role
-//! eligibility. A trusted native caller supplies the held private registry
+//! Internal device-owner publication of ONLY explicitly allowlisted saved
+//! metadata, local context limit and role eligibility. A trusted native caller supplies the held private registry
 //! snapshot and exact device-path/owner verification; no RPC/renderer path,
 //! provider launch, secret, arbitrary profile field or generic writer.
-use litshop_plugins::{agent_profiles::{AgentRegistry,AgentRoles,ProfileUseLease},agent_runtime_options::ContextBudget};
+use litshop_plugins::{agent_profiles::{AgentProfile,AgentRegistry,AgentRoles,ProfileUseLease},agent_runtime_options::ContextBudget};
 use std::path::Path;
 const MAX_SAFE_PROFILE_REVISION:u64=9_007_199_254_740_991;
 /// A returned commit receipt is never a permission or refreshed projection.
@@ -13,16 +13,43 @@ pub enum NativeDefaultsPublication{
  Rejected,
  Uncertain,
 }
+/// The complete SAFE saved-metadata form. No executable, arguments,
+/// workspace, environment, provider overrides, prompt, auth or tool policy.
+#[derive(Debug,Clone)]
+pub struct NativeProfileConfiguration{pub name:Option<String>,pub enabled:bool,pub timeout_seconds:u64,pub context_budget:ContextBudget,pub roles:AgentRoles}
+/// Same independent conservative public-display label bounds as the physical
+/// protocol; the native ResultGuard additionally checks actual live secrets.
+pub fn safe_configuration_name(name:&str)->bool{
+ let lower=name.to_ascii_lowercase();
+ !name.trim().is_empty()&&name==name.trim()&&name.len()<=256&&
+ !name.chars().any(|c|c.is_control()||matches!(c,'/'|'\\'|'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))&&
+ !["sk-","sk_","aiza","ghp_","gho_","github_pat_","bearer ","authorization:","password=","password:","secret=","secret:","api_key=","apikey=","api key:","access_token=","refresh_token=","token=","-----begin","eyj","x-amz-signature"].iter().any(|p|lower.contains(p))
+}
 pub(super) fn publish_defaults(path:&Path,before:&AgentRegistry,id:&str,revision:u64,budget:ContextBudget,roles:AgentRoles,verify:impl Fn()->bool)->NativeDefaultsPublication{
+ use NativeDefaultsPublication::*;
+ let Some(old)=before.profiles.iter().find(|p|p.id==id&&p.revision==revision)else{return Rejected};
+ if old.context_budget==budget&&old.roles==roles{return Rejected}
+ let mut profile=old.clone();profile.context_budget=budget;profile.roles=roles;
+ publish_exact(path,before,id,revision,profile,verify)
+}
+pub(super) fn publish_configuration(path:&Path,before:&AgentRegistry,id:&str,revision:u64,config:NativeProfileConfiguration,verify:impl Fn()->bool)->NativeDefaultsPublication{
+ use NativeDefaultsPublication::*;
+ let Some(old)=before.profiles.iter().find(|p|p.id==id&&p.revision==revision)else{return Rejected};
+ if !((1..=3600).contains(&config.timeout_seconds))||config.name.as_deref().is_some_and(|name|!safe_configuration_name(name)){return Rejected}
+ let mut profile=old.clone();
+ if let Some(name)=config.name{profile.name=name;}
+ profile.enabled=config.enabled;profile.timeout_seconds=config.timeout_seconds;profile.context_budget=config.context_budget;profile.roles=config.roles;
+ if &profile==old{return Rejected}
+ publish_exact(path,before,id,revision,profile,verify)
+}
+fn publish_exact(path:&Path,before:&AgentRegistry,id:&str,revision:u64,mut profile:AgentProfile,verify:impl Fn()->bool)->NativeDefaultsPublication{
  use NativeDefaultsPublication::*;
  // Work only on the original registry clone. Its private loaded_digest is
  // retained, so AgentRegistry::save's full-byte CAS cannot silently adopt
  // a changed reader-default binding, altered neighboring profile or even
- // semantically equal externally rewritten bytes.
- let Some(old)=before.profiles.iter().find(|p|p.id==id&&p.revision==revision)else{return Rejected};
- if old.context_budget==budget&&old.roles==roles{return Rejected}
- let Some(next)=revision.checked_add(1).filter(|v|*v<=MAX_SAFE_PROFILE_REVISION)else{return Rejected};
- let mut profile=old.clone();profile.context_budget=budget;profile.roles=roles;profile.revision=next;
+ // semantically equal externally rewritten bytes. Both named callers above
+ // construct the desired profile by cloning the exact existing one.
+ let Some(next)=revision.checked_add(1).filter(|v|*v<=MAX_SAFE_PROFILE_REVISION)else{return Rejected};profile.revision=next;
  let mut registry=before.clone();
  // Reuse actual validation and default-reader fallback semantics; no
  // project/session/active prompt or provider configuration changes.
@@ -80,4 +107,24 @@ pub(super) fn publish_defaults(path:&Path,before:&AgentRegistry,id:&str,revision
   assert_eq!(fs::read(&path)?,replaced);assert_eq!(calls.get(),2);
   assert_eq!(AgentRegistry::load(&path)?.profiles,before.profiles);Ok(())
  }
+ #[test]fn actual_saved_metadata_apply_preserves_private_configuration_and_default_rules()->anyhow::Result<()>{
+  let (_dir,path,before,id,other_id)=fixture()?;let old=before.profiles.iter().find(|p|p.id==id).unwrap();let mut roles=old.roles;roles.set(AgentRoleKind::Writer,false);
+  let config=NativeProfileConfiguration{name:Some("实验模型 \"A\"".into()),enabled:false,timeout_seconds:240,context_budget:ContextBudget::parse("12k")?,roles};
+  let mut expected=old.clone();expected.name=config.name.clone().unwrap();expected.enabled=false;expected.timeout_seconds=240;expected.context_budget=config.context_budget;expected.roles=roles;expected.revision=2;
+  let NativeDefaultsPublication::Applied{profile_revision:2,..}=publish_configuration(&path,&before,&id,1,config,||true)else{panic!("actual metadata save failed")};
+  let loaded=AgentRegistry::load(&path)?;assert_eq!(loaded.profiles.iter().find(|p|p.id==id),Some(&expected));
+  assert_eq!(loaded.profiles.iter().find(|p|p.id==other_id),before.profiles.iter().find(|p|p.id==other_id));assert!(loaded.default_id.is_none());
+  assert!(loaded.reader_default(AgentRoleKind::Translator).is_none()&&loaded.reader_default(AgentRoleKind::Assistant).is_none());Ok(())
+ }
+ #[test]fn invalid_name_timeout_and_metadata_noop_leave_original_bytes()->anyhow::Result<()>{
+  let (_dir,path,before,id,_)=fixture()?;let original=fs::read(&path)?;let old=&before.profiles[0];
+  let default=NativeProfileConfiguration{name:None,enabled:old.enabled,timeout_seconds:old.timeout_seconds,context_budget:old.context_budget,roles:old.roles};
+  assert!(matches!(publish_configuration(&path,&before,&id,1,default.clone(),||true),NativeDefaultsPublication::Rejected));
+  for bad in [""," Secret","C:/secret","\\private","sk-real-credential","Bearer abc","token=secret","hidden\u{202e}name"]{
+   let mut config=default.clone();config.name=Some(bad.into());assert!(matches!(publish_configuration(&path,&before,&id,1,config,||true),NativeDefaultsPublication::Rejected),"{bad}");
+  }
+  for timeout in [0,3601]{let mut config=default.clone();config.timeout_seconds=timeout;assert!(matches!(publish_configuration(&path,&before,&id,1,config,||true),NativeDefaultsPublication::Rejected));}
+  assert_eq!(fs::read(&path)?,original);Ok(())
+ }
+
 }

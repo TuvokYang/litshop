@@ -32,6 +32,7 @@ pub enum SettingsCommand{
  ReviewProfileDefaults{profile_id:String,profile_revision:u64,context_budget:Option<u32>,roles:BTreeSet<String>},
  /// Distinct explicit user Apply; an old REVIEW cannot acquire save semantics.
  ApplyProfileDefaults{profile_id:String,profile_revision:u64,context_budget:Option<u32>,roles:BTreeSet<String>},
+ ApplyProfileConfiguration{profile_id:String,profile_revision:u64,name:Option<String>,enabled:bool,timeout_seconds:u32,context_budget:Option<u32>,roles:BTreeSet<String>},
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct SettingsReview{pub view_id:String,pub revision:u64,pub request_id:String,pub command:SettingsCommand}
@@ -46,13 +47,20 @@ struct Parser<'a>{b:&'a[u8],p:usize}
 impl<'a>Parser<'a>{
  fn ws(&mut self){while self.b.get(self.p).is_some_and(|c|matches!(c,b' '|b'\t'|b'\n'|b'\r')){self.p+=1}}
  fn take(&mut self,c:u8)->Option<()>{self.ws();if self.b.get(self.p)!=Some(&c){return None}self.p+=1;Some(())}
- // All permitted values are exact bounded ASCII identifiers, keywords or
- // booleans. Escaped names/strings, duplicate keys and arbitrary JSON never
- // cross this lane, including in the nested native handoff payload.
+ // Keep the original bounded JSON string span; only the optional display
+ // name decoder may interpret escapes/Unicode. Keywords, IDs, role names
+ // and all keys reject escaped spellings, duplicate/unknown fields.
  fn text(&mut self)->Option<&'a str>{
   self.take(b'"')?;let start=self.p;
   while let Some(&c)=self.b.get(self.p){
-   self.p+=1;match c{b'"'=>return std::str::from_utf8(&self.b[start..self.p-1]).ok(),b'\\'|0..=31|128..=255=>return None,_=>{}}
+   self.p+=1;match c{
+    b'"'=>return std::str::from_utf8(&self.b[start..self.p-1]).ok(),
+    b'\\'=>{let escape=*self.b.get(self.p)?;self.p+=1;match escape{
+      b'"'|b'\\'|b'/'|b'b'|b'f'|b'n'|b'r'|b't'=>{},
+      b'u'=>{let end=self.p.checked_add(4)?;if !self.b.get(self.p..end)?.iter().all(u8::is_ascii_hexdigit){return None}self.p=end;},
+      _=>return None,
+    }},0..=31=>return None,_=>{}
+   }
   }None
  }
  fn token(&mut self,depth:usize)->Option<Token<'a>>{
@@ -76,7 +84,33 @@ impl<'a>Parser<'a>{
 }
 fn fields(bytes:&[u8])->Option<Fields<'_>>{if bytes.len()>MAX_SETTINGS_REQUEST{return None}let mut p=Parser{b:bytes,p:0};let f=p.object(1)?;p.ws();(p.p==bytes.len()).then_some(f)}
 fn get<'a>(f:&Fields<'a>,k:&str)->Option<Token<'a>>{f.iter().find(|(key,_)|*key==k).map(|(_,v)|*v)}
-fn text<'a>(f:&Fields<'a>,k:&str)->Option<&'a str>{if let Token::Text(x)=get(f,k)?{Some(x)}else{None}}
+fn text<'a>(f:&Fields<'a>,k:&str)->Option<&'a str>{if let Token::Text(x)=get(f,k)?{(!x.contains('\\')).then_some(x)}else{None}}
+fn safe_configuration_name(name:&str)->bool{
+ let lower=name.to_ascii_lowercase();
+ !name.trim().is_empty()&&name==name.trim()&&name.len()<=256&&
+ !name.chars().any(|c|c.is_control()||matches!(c,'/'|'\\'|'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))&&
+ !["sk-","sk_","aiza","ghp_","gho_","github_pat_","bearer ","authorization:","password=","password:","secret=","secret:","api_key=","apikey=","api key:","access_token=","refresh_token=","token=","-----begin","eyj","x-amz-signature"].iter().any(|p|lower.contains(p))
+}
+fn four_hex(chars:&mut std::str::Chars<'_>)->Option<u32>{let mut n=0;for _ in 0..4{n=n*16+chars.next()?.to_digit(16)?;}Some(n)}
+fn profile_name(raw:&str)->Option<String>{
+ let mut out=String::new();let mut chars=raw.chars();
+ while let Some(c)=chars.next(){
+  if c!='\\'{out.push(c);continue}
+  match chars.next()?{
+   '"'=>out.push('"'),
+   'u'=>{
+    let first=four_hex(&mut chars)?;
+    let code=if (0xd800..=0xdbff).contains(&first){
+     if chars.next()!=Some('\\')||chars.next()!=Some('u'){return None}
+     let second=four_hex(&mut chars)?;if !(0xdc00..=0xdfff).contains(&second){return None}
+     0x10000+(first-0xd800)*0x400+(second-0xdc00)
+    }else{first};
+    out.push(char::from_u32(code)?);
+   },_=>return None, // controls, slashes and other escape forms never names
+  }
+ }
+ safe_configuration_name(&out).then_some(out)
+}
 fn number(f:&Fields<'_>,k:&str)->Option<u64>{if let Token::Int(x)=get(f,k)?{Some(x)}else{None}}
 fn boolean(f:&Fields<'_>,k:&str)->Option<bool>{if let Token::Bool(x)=get(f,k)?{Some(x)}else{None}}
 fn object<'a>(f:&Fields<'a>,k:&str)->Option<&'a[u8]>{if let Token::Object(x)=get(f,k)?{Some(x)}else{None}}
@@ -107,6 +141,14 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
      let profile_id=id(&c,"profileId")?;let profile_revision=number(&c,"profileRevision")?;
      if kind=="apply_profile_defaults"{SettingsCommand::ApplyProfileDefaults{profile_id,profile_revision,context_budget:budget,roles}}
      else{SettingsCommand::ReviewProfileDefaults{profile_id,profile_revision,context_budget:budget,roles}}
+    },
+    "apply_profile_configuration" if (7..=8).contains(&c.len())=>{
+     let name=match get(&c,"name"){Some(Token::Text(s)) if c.len()==8=>Some(profile_name(s)?),None if c.len()==7=>None,_=>return None};
+     let timeout=u32::try_from(number(&c,"timeoutSeconds")?).ok()?;if !(1..=3600).contains(&timeout){return None}
+     let budget=context_budget(text(&c,"contextBudget")?)?;
+     let f=fields(object(&c,"roles")?)?;if f.len()!=ALL_ROLES.len(){return None}
+     let mut roles=BTreeSet::new();for name in ALL_ROLES{if boolean(&f,name)?{roles.insert(name.to_owned());}}
+     SettingsCommand::ApplyProfileConfiguration{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?,name,enabled:boolean(&c,"enabled")?,timeout_seconds:timeout,context_budget:budget,roles}
     },_=>return None,
    };
    Some((SettingsRequest::Review{binding,review:SettingsReview{view_id,revision,request_id:request_id.into(),command}},Some(raw)))
@@ -114,7 +156,7 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
  }
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) context_budget:Option<u32>,pub(crate) roles:BTreeSet<String>}
+pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) name:String,pub(crate) enabled:bool,pub(crate) timeout_seconds:Option<u32>,pub(crate) context_budget:Option<u32>,pub(crate) roles:BTreeSet<String>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct SettingsCapabilities{pub(crate) add:bool,pub(crate) edit:bool,pub(crate) delete:bool,pub(crate) roles:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -122,7 +164,7 @@ pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revisi
 impl SettingsProjection{
  fn valid(&self)->bool{
   safe_id(&self.view_id)&&safe_revision(self.revision)&&self.profiles.len()<=64&&
-   (!self.capabilities.add||self.profiles.len()<64)&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&p.context_budget.is_none_or(|n|n>0)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v)))
+   (!self.capabilities.add||self.profiles.len()<64)&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&!p.name.trim().is_empty()&&p.name.len()<=256&&p.timeout_seconds.is_none_or(|n|(1..=3600).contains(&n))&&p.context_budget.is_none_or(|n|n>0)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v)))
  }
  fn matches(&self,r:&SettingsReview)->bool{
   if self.view_id!=r.view_id||self.revision!=r.revision{return false}
@@ -135,6 +177,12 @@ impl SettingsProjection{
     let budget_changed=p.context_budget!=*context_budget;let roles_changed=p.roles!=*roles;
     p.revision==*profile_revision&&(budget_changed||roles_changed)&&(!roles_changed||self.capabilities.roles)&&context_budget.is_none_or(|n|n>0)&&roles.iter().all(|r|role(r))
    }),
+   SettingsCommand::ApplyProfileConfiguration{profile_id,profile_revision,name,enabled,timeout_seconds,context_budget,roles}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|{
+    let roles_changed=p.roles!=*roles;
+    let changed=name.as_ref().is_some_and(|name|&p.name!=name)||p.enabled!=*enabled||p.timeout_seconds!=Some(*timeout_seconds)||p.context_budget!=*context_budget||roles_changed;
+    p.revision==*profile_revision&&p.timeout_seconds.is_some()&&changed&&(!roles_changed||self.capabilities.roles)&&
+     name.as_ref().is_none_or(|name|safe_configuration_name(name))&&(1..=3600).contains(timeout_seconds)&&context_budget.is_none_or(|n|n>0)&&roles.iter().all(|r|role(r))
+   }),
   }
  }
 }
@@ -144,7 +192,7 @@ impl SettingsProjection{
 pub enum SettingsDefaultsResult{Applied{profile_revision:u64},Rejected,Uncertain}
 impl SettingsDefaultsResult{
  pub(crate) fn matches(self,r:&SettingsReview)->bool{
-  let SettingsCommand::ApplyProfileDefaults{profile_revision,..}=&r.command else{return false};
+  let profile_revision=match &r.command{SettingsCommand::ApplyProfileDefaults{profile_revision,..}|SettingsCommand::ApplyProfileConfiguration{profile_revision,..}=>profile_revision,_=>return false};
   match self{Self::Applied{profile_revision:next}=>safe_revision(next)&&profile_revision.checked_add(1)==Some(next),Self::Rejected|Self::Uncertain=>true}
  }
 }
@@ -179,7 +227,7 @@ impl SettingsGate{
   if !self.review_current(r){return false}self.review=None;self.reading=true;true
  }
  pub(crate) fn review_ended(&mut self,r:&SettingsReview)->bool{
-  !matches!(&r.command,SettingsCommand::ApplyProfileDefaults{..})&&self.settle_review(r)
+  !matches!(&r.command,SettingsCommand::ApplyProfileDefaults{..}|SettingsCommand::ApplyProfileConfiguration{..})&&self.settle_review(r)
  }
  pub(crate) fn defaults_result(&mut self,r:&SettingsReview,result:SettingsDefaultsResult)->bool{
   result.matches(r)&&self.settle_review(r)
@@ -194,7 +242,7 @@ impl SettingsGate{
  use super::*;
  fn bind()->String{"a".repeat(64)}
  fn request(kind:&str)->String{format!(r#"{{"version":1,"type":"agent.settings.owner.request","binding":"{}","intent":{{"version":1,"type":"agent.settings.review","viewId":"view-a","expectedRevision":3,"requestId":"11111111-1111-4111-8111-111111111111","command":{kind}}}}}"#,bind())}
- fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()])})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true}}}
+ fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,name:"Saved".into(),enabled:true,timeout_seconds:Some(180),context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()])})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true}}}
  fn read()->SettingsRequest{SettingsRequest::Read{binding:bind()}}
  #[test]fn asset_namespace_is_exclusive(){
   assert_eq!(classify_settings_asset("GET",SETTINGS_ENTRY,None,0),Some("settings/settings.html"));
@@ -274,6 +322,22 @@ impl SettingsGate{
   // host read, not replay or a made-up revision.
   let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());g.publish(projection(3));assert!(g.offer(&apply_request));
   assert!(g.defaults_result(&review,SettingsDefaultsResult::Uncertain));assert!(!g.offer(&apply_request));assert!(g.publish(projection(4)));
+ }
+
+ #[test]fn metadata_apply_unicode_name_bounded_timeout_and_no_private_fields(){
+  let roles=r#"{"coordinator":false,"executor":false,"verifier":false,"writer":false,"reviewer":false,"translator":false,"assistant":false,"researcher":true}"#;
+  let command=format!(r#"{{"kind":"apply_profile_configuration","profileId":"profile-1","profileRevision":7,"name":"实验 \"A\"","enabled":false,"timeoutSeconds":240,"contextBudget":"4096","roles":{roles}}}"#);
+  let w=request(&command);let (r,_)=parse_settings_request(w.as_bytes()).unwrap();
+  let SettingsRequest::Review{review,..}=r.clone()else{unreachable!()};
+  assert!(matches!(&review.command,SettingsCommand::ApplyProfileConfiguration{name:Some(n),enabled:false,timeout_seconds:240,..} if n=="实验 \"A\""));
+  for bad in [w.replace("实验","sk-secret"),w.replace("实验","../path"),w.replace("实验",r"\u202e"),w.replace("timeoutSeconds\":240","timeoutSeconds\":3601"),w.replace("timeoutSeconds\":240","timeoutSeconds\":0"),
+   w.replace("\"name\":","\"apiKey\":"),w.replace("\"name\":","\"name\":\"duplicate\",\"name\":"),w.replace("\"name\":","\"program\":\"private\",\"name\":")]{
+   assert!(parse_settings_request(bad.as_bytes()).is_none(),"{bad}");
+  }
+  let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());assert!(g.publish(projection(3)));assert!(g.offer(&r));
+  assert!(!g.review_ended(&review));assert!(g.defaults_result(&review,SettingsDefaultsResult::Applied{profile_revision:8}));
+  let mut missing=projection(3);missing.profiles.get_mut("profile-1").unwrap().timeout_seconds=None;
+  let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());assert!(g.publish(missing));assert!(!g.offer(&r));
  }
 
 }

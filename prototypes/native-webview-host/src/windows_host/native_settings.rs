@@ -191,7 +191,7 @@ impl SettingsSurface{
  /// form, and never let a renderer-supplied token authorize persistence.
  pub fn conceal_for_review(&mut self,window:&impl HasWindowHandle,owner:&OwnerBinding,job:SettingsJob)->Result<bool>{
   let SettingsRequest::Review{review,..}=job.request()else{return Ok(false)};
-  if matches!(&review.command,protocol::SettingsCommand::ApplyProfileDefaults{..}){return Ok(false)}
+  if matches!(&review.command,protocol::SettingsCommand::ApplyProfileDefaults{..}|protocol::SettingsCommand::ApplyProfileConfiguration{..}){return Ok(false)}
   self.check(window,owner)?;
   if !self.lane.borrow().exact(&job)||!self.lane.borrow().gate.review_current(review){return Ok(false)}
   let review=review.clone();

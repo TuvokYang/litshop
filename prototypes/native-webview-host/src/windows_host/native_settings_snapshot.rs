@@ -18,10 +18,12 @@ pub(super) fn checked_snapshot(bytes:&[u8])->Option<(Value,SettingsProjection)>{
  for p in rows{
   if !fields(p,&["id","revision","name","enabled","roles","provider","contextBudget","transport","toolCount","policies","model","thinking","modelConfigured","thinkingConfigured","modelOverview","connection","prompt","network"]){return None}
   let id=p.get("id")?.as_str()?.to_owned();let revision=p.get("revision")?.as_u64()?;
+  let name=p.get("name")?.as_str()?.to_owned();let enabled=p.get("enabled")?.as_bool()?;
+  let timeout_seconds=match p.get("connection"){Some(c)=>{let value=u32::try_from(c.get("timeoutSeconds")?.as_u64()?).ok()?;if !(1..=3600).contains(&value){return None}Some(value)},None=>None};
   let context_budget=match p.get("contextBudget"){Some(n)=>{let value=u32::try_from(n.as_u64()?).ok()?;if value==0{return None}Some(value)},None=>None};
   let roles=p.get("roles")?.as_array()?;let mut seen=BTreeSet::new();
   for role in roles{let r=role.as_str()?;if !settings_role(r)||!seen.insert(r.to_owned()){return None}}
-  if profiles.insert(id,SettingsProfile{revision,context_budget,roles:seen}).is_some(){return None}
+  if profiles.insert(id,SettingsProfile{revision,name,enabled,timeout_seconds,context_budget,roles:seen}).is_some(){return None}
  }
  if let Some(r)=v.get("resources"){let rows=r.as_array()?;if rows.len()>16||rows.iter().any(|x|!fields(x,&["id","revision","name","level","module","selected","effective","editable"])||x.get("level").and_then(Value::as_str)!=Some("global")||!matches!(x.get("module").and_then(Value::as_str),Some("skills"|"workflows"))||x.get("editable").and_then(Value::as_bool)!=Some(false)){return None}}
  if let Some(r)=v.get("ownerRules"){let rows=r.as_array()?;if rows.len()>1||rows.iter().any(|x|!fields(x,&["level","savedRevision","rules"])||x.get("level").and_then(Value::as_str)!=Some("global")){return None}}

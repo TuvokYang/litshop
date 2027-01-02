@@ -11,6 +11,8 @@ path = "src/main.rs"
 [features]
 default = []
 native-webview-host = ["dep:litshop-native-webview-host-poc"]
+# Local joined acceptance only; no default feature or release activation.
+native-artifact-owner-test = ["native-webview-host"]
 
 [dependencies]
 anyhow = "1"

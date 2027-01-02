@@ -28,21 +28,44 @@ A private read returns only a current result-guarded projection. The
 worker is never relaunched by mounting/remounting Angular, and
 unchanged generations do not repeatedly serialize the long transcript.
 
-A real launch or prompt review, missing configured role (Settings),
-or retryable result-save failure physically conceals and tears down
-the WebView before showing the existing native UI. Those operations
-are not remotely approved or replaced by a weaker form. When they
-settle, a wholly new physical binding can mount against the same
-Dialog/worker. The old command offer is invalidated. The normal
-caption/modal ownership and close veto are retained; actual WM_CLOSE
-replay uses the pinned exact child cookie. If attach/transport fails,
-the GPUI fallback remains, and a temporarily created browser profile
-is not deleted on uncertain teardown.
+The same private Angular document now renders actual launch/prompt reviews,
+missing role Settings guidance, save retry, and summary. The full existing
+native review notices, exact complete visible arguments/paths/hash/network
+route, reported configuration and retained history are obtained only from the
+actual pending Dialog review. The existing result guard checks raw and
+reversibly escaped text; if that full review cannot safely fit the projection,
+the physical child retires and the original local GPUI review is shown.
+Neither a partial review nor a renderer-supplied approval object is accepted.
+
+The only new user gestures are exact one-use allow/deny of the *current*
+launch or prompt, explicit one-shot summary, retry of the existing
+unpersisted result, and opening the original role-specific Settings.
+They reuse the native prepared launch, prompt, runtime, writer and
+configuration paths. A translator still auto-starts its approved one-shot
+selected-text envelope, with no manual review, conversation input, model
+picker or extra confirmation. Settings is an exact move-only handoff:
+only successful teardown of the real WebView, followed by current
+source/epoch/dialog/role revalidation, permits the original
+`Dialog::open_reader_settings` close callback. A concurrent close wins.
+No generic profile write, tool grant or new network permission exists.
+Conversation and summary output reuse the existing bounded safe Markdown
+message-body projection; approval text stays literal and exact. Translation
+renders only the returned text. The physical owned child remains a compact
+draggable window with its normal native caption, not an in-page draggable
+overlay. Existing Dialog has no in-place @/attachment/new-conversation
+command, so these are deliberately not rendered as fake interactive controls.
+A fresh selection still opens a new reading conversation through the existing
+native selection handoff; the document history remains associated with its
+source.
+
+The normal caption/modal ownership and close veto remain; actual WM_CLOSE
+replay uses the pinned exact child cookie. If attach/transport or a full
+guarded projection fails, the GPUI fallback remains, and a temporarily
+created browser profile is not deleted on uncertain teardown.
 
 Remaining validation: compile Windows feature and exact owner manifest,
-real WebView2 attach and native modal review-hide/restore, actual
+real WebView2 attach and native exact review decisions and Settings teardown/handoff, actual
 configured provider translation and conversation, close during a
 streaming response, native fallback with unavailable WebView2 or
-missing settings, and physical focus/IME/resize. Summary still uses its
-original native surface. These candidate sources are not by themselves
+missing settings, and physical focus/IME/resize. These candidate sources are not by themselves
 proof of a compiled or physically exercised Windows GUI.

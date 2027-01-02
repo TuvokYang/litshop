@@ -14,7 +14,7 @@ root = Path(__file__).resolve().parent.parent
 port = int(os.environ.get("PLAYWRIGHT_TEST_PORT", "4191"))
 base = f"http://127.0.0.1:{port}"
 server = subprocess.Popen(["node", "serve.mjs"], cwd=root,
-                          env={**os.environ, "PORT": str(port), "HOST": "127.0.0.1"},
+                          env={**os.environ, "PORT": str(port), "HOST": "127.0.0.1", "LITSHOP_LEGACY_COMPONENT_TEST": "1"},
                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 try:
     for _ in range(100):

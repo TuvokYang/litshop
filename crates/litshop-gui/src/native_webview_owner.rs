@@ -20,9 +20,10 @@ mod task;
 use task::{NativeTaskLane,TaskPresentation};
 mod artifact;
 use artifact::{NativePresentedArtifactLane,Staged,ReadDone};
-// Enable only after the complete physical + Angular owner feature passes its
-// joined acceptance gate. Linking the private protocol is not activation.
-const NATIVE_ARTIFACT_OWNER_ENABLED:bool=false;
+// Explicit local debug acceptance only. Neither the ordinary feature,
+// release builds, nor renderer messages can activate this experimental lane.
+// Every actual task/physical/receipt/lease owner check still runs.
+const NATIVE_ARTIFACT_OWNER_ENABLED:bool=cfg!(all(feature="native-artifact-owner-test",debug_assertions));
 use litshop_rpc::native_webview_read::NativeWebviewTaskSelectionReceipt;
 use litshop_rpc::native_webview_library::NativeLibrarySelectionReceipt;
 use litshop_rpc::native_webview_read::NativeWebviewRootWitness;

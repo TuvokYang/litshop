@@ -107,6 +107,17 @@ fn defaults_changed(snapshot:&NativeAgentSettingsSnapshot,id:&str,revision:u64,b
     if previous_roles.len()>AgentRoles::ALL.len(){return false}
     previous!=budget.0||AgentRoles::ALL.into_iter().any(|kind|previous_roles.contains(&json!(kind))!=roles.allows(kind))
 }
+fn native_configuration_changed(snapshot:&NativeAgentSettingsSnapshot,id:&str,revision:u64,config:&litshop_rpc::native_agent_settings_view::NativeProfileConfiguration)->bool{
+    if !(1..=3600).contains(&config.timeout_seconds)||config.name.as_deref().is_some_and(|name|!litshop_rpc::native_agent_settings_view::safe_configuration_name(name))||
+        !snapshot.matches_selection(id,revision,None){return false}
+    let Some(row)=snapshot.value().get("profiles").and_then(Value::as_array).and_then(|rows|rows.iter().find(|r|
+        r.get("id").and_then(Value::as_str)==Some(id)&&r.get("revision").and_then(Value::as_u64)==Some(revision)))else{return false};
+    let (Some(name),Some(enabled),Some(timeout))=(row.get("name").and_then(Value::as_str),row.get("enabled").and_then(Value::as_bool),
+        row.get("connection").and_then(|c|c.get("timeoutSeconds")).and_then(Value::as_u64))else{return false};
+    config.name.as_deref().is_some_and(|n|n!=name)||config.enabled!=enabled||config.timeout_seconds!=timeout||
+        defaults_changed(snapshot,id,revision,config.context_budget,config.roles)
+}
+fn optional_profile_name<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<String>,D::Error>{String::deserialize(d).map(Some)}
 #[derive(Debug,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum NativeSettingsCommand{
@@ -116,6 +127,9 @@ enum NativeSettingsCommand{
     SetRole{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,role:AgentRoleKind,enabled:bool},
     ReviewProfileDefaults{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,#[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles},
     ApplyProfileDefaults{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,#[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles},
+    ApplyProfileConfiguration{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64,
+        #[serde(default,deserialize_with="optional_profile_name")] name:Option<String>,enabled:bool,#[serde(rename="timeoutSeconds")] timeout_seconds:u64,
+        #[serde(rename="contextBudget")] context_budget:String,roles:NativeDefaultsRoles},
 }
 impl NativeSettingsCommand{
     fn matches(&self,snapshot:&NativeAgentSettingsSnapshot)->bool{
@@ -127,6 +141,10 @@ impl NativeSettingsCommand{
                 snapshot.matches_selection(profile_id,*profile_revision,Some((*role,*enabled))),
             Self::ReviewProfileDefaults{profile_id,profile_revision,context_budget,roles}|Self::ApplyProfileDefaults{profile_id,profile_revision,context_budget,roles}=>
                 native_defaults_budget(context_budget).is_some_and(|budget|defaults_changed(snapshot,profile_id,*profile_revision,budget,roles.value())),
+            Self::ApplyProfileConfiguration{profile_id,profile_revision,name,enabled,timeout_seconds,context_budget,roles}=>
+                native_defaults_budget(context_budget).is_some_and(|budget|native_configuration_changed(snapshot,profile_id,*profile_revision,&litshop_rpc::native_agent_settings_view::NativeProfileConfiguration{
+                    name:name.clone(),enabled:*enabled,timeout_seconds:*timeout_seconds,context_budget:budget,roles:roles.value()
+                })),
         }
     }
 }
@@ -244,15 +262,28 @@ impl NativeSettingsFormHandoff{
     /// confirmation is required for this exact user operation.
     pub(crate) fn apply_defaults(self,owner:&mut AgentWindow,window:&mut Window,cx:&mut Context<AgentWindow>)->NativeSettingsDefaultsOutcome{
         use NativeSettingsDefaultsOutcome::*;
-        use litshop_rpc::native_agent_settings_view::NativeDefaultsPublication;
-        let NativeSettingsCommand::ApplyProfileDefaults{profile_id,profile_revision,context_budget,roles}=self.command else{return Rejected};
-        let Some(budget)=native_defaults_budget(&context_budget)else{return Rejected};let role_values=roles.value();
-        if !self.token.swap(false,Ordering::AcqRel)||!defaults_changed(&self.snapshot,&profile_id,profile_revision,budget,role_values){return Rejected}
+        use litshop_rpc::native_agent_settings_view::{NativeDefaultsPublication,NativeProfileConfiguration};
+        if !self.token.swap(false,Ordering::AcqRel){return Rejected}
         // Here the exact GPUI owner is actually borrowed on its UI lane, not
         // a background arbitrary writer or a renderer callback. This bounded
         // nonblocking-lease local save cannot pump a native modal or provider.
         let current=||OwnerScope::capture(owner,window,cx).is_some_and(|s|self.scope.same(&s))&&can_handoff(owner,window,cx);
-        let result=self.reader.apply_profile_defaults(&self.snapshot,&profile_id,profile_revision,budget,role_values,&self.guard,current);
+        let (profile_id,result)=match self.command{
+            NativeSettingsCommand::ApplyProfileDefaults{profile_id,profile_revision,context_budget,roles}=>{
+                let Some(budget)=native_defaults_budget(&context_budget)else{return Rejected};let role_values=roles.value();
+                if !defaults_changed(&self.snapshot,&profile_id,profile_revision,budget,role_values){return Rejected}
+                let result=self.reader.apply_profile_defaults(&self.snapshot,&profile_id,profile_revision,budget,role_values,&self.guard,current);
+                (profile_id,result)
+            },
+            NativeSettingsCommand::ApplyProfileConfiguration{profile_id,profile_revision,name,enabled,timeout_seconds,context_budget,roles}=>{
+                let Some(budget)=native_defaults_budget(&context_budget)else{return Rejected};
+                let config=NativeProfileConfiguration{name,enabled,timeout_seconds,context_budget:budget,roles:roles.value()};
+                if !native_configuration_changed(&self.snapshot,&profile_id,profile_revision,&config){return Rejected}
+                let result=self.reader.apply_profile_configuration(&self.snapshot,&profile_id,profile_revision,config,&self.guard,current);
+                (profile_id,result)
+            },
+            _=>return Rejected,
+        };
         match result{
             NativeDefaultsPublication::Applied{registry,profile_revision}=>{
                 owner.registry=registry;owner.registry_error=None;
@@ -308,7 +339,7 @@ impl NativeSettingsFormHandoff{
                     owner.settings_notice=None;
                 }
                 // A commit command cannot be reinterpreted as a form review.
-                ApplyProfileDefaults{..}=>return Ok(false),
+                ApplyProfileDefaults{..}|ApplyProfileConfiguration{..}=>return Ok(false),
             }
             cx.notify();Ok(true)
         })();
@@ -374,6 +405,19 @@ mod tests{
         assert!(matches!(serde_json::from_value::<NativeSettingsCommand>(apply.clone()).unwrap(),NativeSettingsCommand::ApplyProfileDefaults{..}));
         apply["save"]=json!(true);assert!(serde_json::from_value::<NativeSettingsCommand>(apply).is_err());
 
+    }
+
+    #[test]
+    fn typed_safe_metadata_apply_is_not_raw_profile_configuration(){
+        let roles=json!({"coordinator":false,"executor":false,"verifier":false,"writer":true,"reviewer":false,"translator":false,"assistant":false,"researcher":true});
+        let command=json!({"kind":"apply_profile_configuration","profileId":"p-1","profileRevision":2,"name":"实验模型","enabled":true,"timeoutSeconds":240,"contextBudget":"8192","roles":roles});
+        assert!(matches!(serde_json::from_value::<NativeSettingsCommand>(command.clone()).unwrap(),NativeSettingsCommand::ApplyProfileConfiguration{name:Some(_),timeout_seconds:240,..}));
+        for field in ["program","args","cwd","env","apiKey","configChoices","customPrompt","maxOutput","approved"]{
+            let mut invalid=command.clone();invalid[field]=json!("private");assert!(serde_json::from_value::<NativeSettingsCommand>(invalid).is_err());
+        }
+        let mut bad=command.clone();bad["name"]=Value::Null;assert!(serde_json::from_value::<NativeSettingsCommand>(bad).is_err());
+        let mut omitted=command;omitted.as_object_mut().unwrap().remove("name");
+        assert!(matches!(serde_json::from_value::<NativeSettingsCommand>(omitted).unwrap(),NativeSettingsCommand::ApplyProfileConfiguration{name:None,..}));
     }
 
 }
