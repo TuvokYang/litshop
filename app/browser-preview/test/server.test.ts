@@ -10,6 +10,7 @@ import {openPreview,previewScope} from '../src/server';
 import {launchOptions} from '../src/launch_options';
 import {LiveAssets} from '../src/assets';
 import {decodeBoardEventBatch} from '../../../ui/webview/src/research-board-events';
+import {BrowserReadHost,parsePreviewSelection} from '../../../ui/webview/src/browser-host';
 const daemon=process.env.LITSHOP_PREVIEW_DAEMON,root=process.env.LITSHOP_PREVIEW_ROOT;
 const assets=path.resolve(__dirname,'../../../ui/webview/dist');
 test('canonical browser modules form a complete explicitly served closure',async()=>{
@@ -68,7 +69,7 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
     assert.equal((await request(port,'/api/preview/library','GET',{...header,Host:'127.0.0.1:4173','Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,'Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library/select','POST',{...header,'Content-Type':'application/json'},'{}')).status,403);
-    const caps=await ok(get('capabilities'));assert(caps.researchProgressEvents===undefined||caps.researchProgressEvents===true);assert.deepEqual(caps,{version:1,readOnly:true,library:true,libraryMetadataSearch:true,researchProgress:true,researchTaskDetails:true,...(caps.researchProgressEvents===true?{researchProgressEvents:true}:{}),...(caps.researchCoordinatorProgress===true?{researchCoordinatorProgress:true}:{}),...(caps.researchCoordinatorHistory===true?{researchCoordinatorHistory:true}:{}),...(caps.researchTaskHistory===true?{researchTaskHistory:true}:{}),...(caps.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true}:{}),...(caps.sealedResearchResultList===true?{sealedResearchResultList:true}:{}),...(caps.researchHandoffHistory===true?{researchHandoffHistory:true}:{}),...(caps.researchBoardSignals===true?{researchBoardSignals:true}:{}),...(caps.researchEvidence===true?{researchEvidence:true}:{})});
+    const caps=await ok(get('capabilities'));assert(caps.researchProgressEvents===undefined||caps.researchProgressEvents===true);assert.deepEqual(caps,{version:1,readOnly:true,library:true,libraryMetadataSearch:true,libraryPageRestore:true,researchProgress:true,researchTaskDetails:true,...(caps.researchProgressEvents===true?{researchProgressEvents:true}:{}),...(caps.researchCoordinatorProgress===true?{researchCoordinatorProgress:true}:{}),...(caps.researchCoordinatorHistory===true?{researchCoordinatorHistory:true}:{}),...(caps.researchTaskHistory===true?{researchTaskHistory:true}:{}),...(caps.researchProgressCoordinatorEvents===true?{researchProgressCoordinatorEvents:true}:{}),...(caps.sealedResearchResultList===true?{sealedResearchResultList:true}:{}),...(caps.researchHandoffHistory===true?{researchHandoffHistory:true}:{}),...(caps.researchBoardSignals===true?{researchBoardSignals:true}:{}),...(caps.researchEvidence===true?{researchEvidence:true}:{})});
     if(journalReceipt?.actualSchedulerOnly===true)assert.equal(caps.researchProgressEvents,true,'known native RPC75 fixture requires event capability');
     const listed=await ok(get('library'));assert(listed.items.length>0);if(receipt?.items)assert.deepEqual([...listed.items].map((i:any)=>i.id).sort(),receipt.items.map((i:any)=>i.id).sort());const item=receipt?.items?listed.items.find((i:any)=>i.id===receipt.items[0].id):listed.items[0];assert(item);assert.match(item.revision,/^\d+$/);assert(item.title);
     assert.equal((await post('library/select',{itemId:item.id,revision:(BigInt(item.revision)+1n).toString()})).status,409);
@@ -302,11 +303,14 @@ test('actual ordinary library page 65 and 129 can open exact detail, earlier pag
   assert.deepEqual((await ok(select(next.items[63]))).snapshot.detail.summary,next.items[63]);
   const last=await ok(post('library/page',{token:next.nextToken}));assert.equal(last.items.length,2);assert.equal(last.items[0].title,'Fixture literature 129');assert.equal(last.hasMore,false);assert.equal(last.nextToken,undefined);
   assert.deepEqual((await ok(select(last.items[0]))).snapshot.detail.summary,last.items[0]);
+  const reopened=await ok(post('library/restore',{token:last.restoreToken}));assert.deepEqual(reopened.items,last.items);assert.equal(reopened.query,undefined);assert.notEqual(reopened.restoreToken,last.restoreToken);
+  assert.deepEqual((await ok(select(reopened.items[0]))).snapshot.detail.summary,last.items[0]);
+  assert.equal((await post('library/restore',{token:last.restoreToken})).status,409);
   assert.equal(new Set([...first.items,...next.items,...last.items].map(i=>i.id)).size,130);
   assert.equal((await post('library/page',{token:next.nextToken})).status,409);
   const reset=await ok(get('library'));assert.deepEqual(reset.items,first.items);assert.notEqual(reset.nextToken,first.nextToken);
   assert.deepEqual(await ok(post('clear',{view:'library'})),{ok:true});
-  assert.equal((await post('library/page',{token:reset.nextToken})).status,409);
+  assert.equal((await post('library/page',{token:reset.nextToken})).status,409);assert.equal((await post('library/restore',{token:reset.restoreToken})).status,409);
  }finally{await server.close()}
 });
 
@@ -322,13 +326,47 @@ test('actual scoped metadata search finds beyond first page; result paging, rese
   const initial=await ok(get('library'));assert(initial.nextToken);assert(!initial.items.some((i:any)=>i.title==='Fixture literature 129'));
   const narrow=await ok(post('library/search',{query:'Fixture literature 129'}));assert.equal(narrow.query,'Fixture literature 129');assert.equal(narrow.items.length,1);assert.equal(narrow.items[0].title,'Fixture literature 129');assert.equal(narrow.hasMore,false);assert.equal((await select(initial.items[0])).status,409);assert.equal((await post('library/page',{token:initial.nextToken})).status,409);
   assert.deepEqual((await ok(select(narrow.items[0]))).snapshot.detail.summary,narrow.items[0]);
+  // Full JS reload can carry only the current opaque anchor and selected
+  // identity, never query text, prior continuation, or saved revision.
+  assert.equal((await post('library/restore',{token:initial.restoreToken})).status,409);
+  const restored=await ok(post('library/restore',{token:narrow.restoreToken}));
+  assert.equal(restored.query,narrow.query);assert.deepEqual(restored.items,narrow.items);assert.notEqual(restored.restoreToken,narrow.restoreToken);
+  assert.equal((await post('library/restore',{token:narrow.restoreToken})).status,409);
+  assert.deepEqual((await ok(select(restored.items[0]))).snapshot.detail.summary,narrow.items[0]);
   for(const q of ['', ' ', ' padded ', 'x\0y', '中'.repeat(1366)])assert.equal((await post('library/search',{query:q})).status,400);
   assert.equal((await post('library/search',{query:'Fixture',path:'/private'})).status,400);
   const first=await ok(post('library/search',{query:'Fixture literature'}));assert.equal(first.items.length,64);assert.equal(first.query,'Fixture literature');assert(first.nextToken);
   const second=await ok(post('library/page',{token:first.nextToken}));assert.equal(second.query,first.query);assert.equal(second.items[0].title,'Fixture literature 065');assert.equal(second.items.length,64);
   assert.equal((await post('library/page',{token:first.nextToken})).status,409);
   const last=await ok(post('library/page',{token:second.nextToken}));assert.equal(last.query,first.query);assert.equal(last.items.length,2);assert.deepEqual(last.items[0],narrow.items[0]);assert.equal(last.hasMore,false);
-  const absent=await ok(post('library/search',{query:'不存在的文献'}));assert.deepEqual(absent,{items:[],hasMore:false,query:'不存在的文献'});assert.equal((await select(last.items[0])).status,409);
-  const reset=await ok(get('library'));assert.equal(reset.query,undefined);assert.deepEqual(reset.items,initial.items);
+  const lastRestored=await ok(post('library/restore',{token:last.restoreToken}));assert.equal(lastRestored.query,last.query);assert.deepEqual(lastRestored.items,last.items);
+  assert.deepEqual((await ok(select(lastRestored.items[0]))).snapshot.detail.summary,last.items[0]);
+  assert.equal((await post('library/restore',{token:last.restoreToken})).status,409);
+  assert.equal((await post('library/restore',{token:lastRestored.restoreToken,query:'injection'})).status,400);
+  const absent=await ok(post('library/search',{query:'不存在的文献'}));assert.match(absent.restoreToken,/^[a-f0-9-]{36}$/);assert.deepEqual({...absent,restoreToken:undefined},{items:[],hasMore:false,query:'不存在的文献',restoreToken:undefined});assert.equal((await select(last.items[0])).status,409);
+  const reset=await ok(get('library'));assert.equal(reset.query,undefined);assert.deepEqual(reset.items,initial.items);assert.equal((await post('library/restore',{token:absent.restoreToken})).status,409);
+ }finally{await server.close()}
+});
+
+test('actual browser adapter reopens same search and ordinary page-three after new client instance',{skip:!(daemon&&ordinaryPagedRoot)},async()=>{
+ const server=await openPreview({root:ordinaryPagedRoot!,daemon:daemon!,assets,port:0,locale:'en-US'});
+ const origin='http://127.0.0.1:'+server.port;
+ const transport:typeof fetch=(url,init)=>fetch(origin+String(url),{...init,headers:{...init?.headers,Origin:origin}});
+ const client=async()=>{const host=new BrowserReadHost(transport);assert.equal((await host.capabilities()).libraryPageRestore,true);return host};
+ try{
+  let host=await client();
+  const search=await host.library(undefined,undefined,'Fixture literature 129'),row=search.items[0]!;
+  assert.equal(row.title,'Fixture literature 129');assert(search.restoreToken);
+  assert.equal((await host.selectItem(row)).type,'library.snapshot');
+  const persisted=JSON.stringify(parsePreviewSelection({mode:'library',itemId:row.id,restoreToken:search.restoreToken}));
+  assert(!persisted.includes(search.query!));assert.deepEqual(Object.keys(JSON.parse(persisted)).sort(),['itemId','mode','restoreToken']);
+  const saved=parsePreviewSelection(JSON.parse(persisted));assert(saved?.mode==='library'&&saved.restoreToken);
+  host=await client();const restored=await host.restoreLibrary(saved.restoreToken);assert.equal(restored.query,search.query);
+  const selected=restored.items.find(x=>x.id===saved.itemId);assert(selected);assert.deepEqual(selected,row);assert.equal((await host.selectItem(selected)).type,'library.snapshot');
+  await assert.rejects(()=>host.restoreLibrary(saved.restoreToken!));
+  let page=await host.library();page=await host.library(undefined,page.nextToken);page=await host.library(undefined,page.nextToken);assert.equal(page.items[0]!.id,row.id);assert(page.restoreToken);
+  host=await client();const again=await host.restoreLibrary(page.restoreToken);assert.deepEqual(again.items,page.items);assert.equal(again.query,undefined);
+  const message=await host.selectItem(again.items[0]!);assert(message.type==='library.snapshot'&&message.snapshot.detail?.summary.id===row.id);
+  await host.clear('library');await assert.rejects(()=>host.restoreLibrary(again.restoreToken!));
  }finally{await server.close()}
 });

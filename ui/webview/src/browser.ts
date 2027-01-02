@@ -25,7 +25,7 @@ const menus:Menu[]=[
  {zh:'文件',en:'File',entries:[{zh:'新建文献',en:'New literature item'},{zh:'导入文献包…',en:'Import literature package…'},{zh:'导出文献包…',en:'Export literature package…'},{zh:'从 Zotero 导入…',en:'Import from Zotero…'},{zh:'文献库配置',en:'Library configuration'}]},
  {zh:'编辑',en:'Edit',entries:[{zh:'查找',en:'Find'},{zh:'高级搜索',en:'Advanced search'},{zh:'批量编辑',en:'Batch edit'},{zh:'重复文献',en:'Find duplicate literature'},{zh:'设置',en:'Settings'}]},
  {zh:'视图',en:'View',entries:[{zh:'文献库',en:'Library',action:'library'},{zh:'显示 / 隐藏右侧栏',en:'Toggle inspector',action:'inspector'},{zh:'更多 / 默认列',en:'More / default columns'},{zh:'显示 / 隐藏阅读导航',en:'Toggle reader navigation'}]},
- {zh:'工具',en:'Tools',entries:[{zh:'同步',en:'Synchronization'},{zh:'备份与恢复',en:'Backup and recovery'},{zh:'插件',en:'Plugins'},{zh:'引用',en:'Citations'},{zh:'文献获取',en:'Literature capture'},{zh:'研究工作台',en:'Research workspace',action:'research'},{zh:'打开浮动 Agent 对话',en:'Open floating Agent chat'},{zh:'Agent 配置',en:'Agent settings',action:'agent-settings'},{zh:'高级操作',en:'Advanced operations'}]},
+ {zh:'工具',en:'Tools',entries:[{zh:'同步',en:'Synchronization'},{zh:'备份与恢复',en:'Backup and recovery'},{zh:'插件',en:'Plugins'},{zh:'引用',en:'Citations'},{zh:'文献检索',en:'Literature search'},{zh:'研究工作台',en:'Research workspace',action:'research'},{zh:'打开浮动 Agent 对话',en:'Open floating Agent chat'},{zh:'Agent 配置',en:'Agent settings',action:'agent-settings'},{zh:'高级操作',en:'Advanced operations'}]},
  {zh:'帮助',en:'Help',entries:[{zh:'关于 litshop',en:'About litshop'}]},
 ];
 
@@ -274,7 +274,7 @@ class BrowserWorkbench{
  }
  private rememberSelection(){
   try{
-   const actual=this.mode==='research'?(this.chatHistory?{mode:'research' as const,chatId:this.chatHistory.summary.id}:{mode:'research' as const,projectId:this.project?.id,taskId:!this.coordinatorSelected&&this.researchSnapshot?.taskId!==this.project?.id?this.researchSnapshot?.taskId:undefined,coordinatorId:this.coordinatorSelected?this.coordinatorSnapshot?.main?.conversationId:undefined}):{mode:'library' as const,itemId:this.librarySnapshot?.detail?.summary.id,...(this.resultRoot?{sealedResults:true}:{})};
+   const actual=this.mode==='research'?(this.chatHistory?{mode:'research' as const,chatId:this.chatHistory.summary.id}:{mode:'research' as const,projectId:this.project?.id,taskId:!this.coordinatorSelected&&this.researchSnapshot?.taskId!==this.project?.id?this.researchSnapshot?.taskId:undefined,coordinatorId:this.coordinatorSelected?this.coordinatorSnapshot?.main?.conversationId:undefined}):{mode:'library' as const,itemId:this.librarySnapshot?.detail?.summary.id,...(this.resultRoot?{sealedResults:true}:{restoreToken:this.libraryPage?.restoreToken})};
    const value=parsePreviewSelection(actual);if(value)sessionStorage.setItem(BrowserWorkbench.selectionKey,JSON.stringify(value));else sessionStorage.removeItem(BrowserWorkbench.selectionKey);
   }catch{/* storage unavailable: no persistent fallback */}
  }
@@ -328,9 +328,16 @@ class BrowserWorkbench{
    if(mode==='library'){
     this.renderLibraryNavigation();
     if(restore?.mode==='library'&&restore.sealedResults&&caps.sealedResearchResultList){await this.loadResultPage(undefined,signal,c,restore.itemId);return}
-    const page=await this.backend.library(signal);if(!this.current(c))return;this.libraryPage=page;this.publishLibrary();
-    const item=restore?.mode==='library'&&restore.itemId?page.items.find(x=>x.id===restore.itemId):page.items[0];
+    const saved=restore?.mode==='library'?restore:undefined;
+    let page:LibraryPage|undefined,reset=false;
+    if(saved?.restoreToken&&caps.libraryPageRestore){
+     try{page=await this.backend.restoreLibrary(saved.restoreToken,signal)}catch{if(!this.current(c))return;reset=true;}
+    }else if(saved?.restoreToken||saved?.sealedResults)reset=true;
+    if(!page)page=await this.backend.library(signal);
+    if(!this.current(c))return;this.libraryPage=page;this.publishLibrary();
+    const item=saved?.sealedResults?undefined:saved?.itemId?page.items.find(x=>x.id===saved.itemId):saved?.restoreToken?undefined:page.items[0];
     if(item)await this.fetchLibraryItem(item,signal,c);
+    if(this.current(c)&&(reset||saved?.itemId&&!item))this.showError('library-reload-reset','library');
    }else{
     const page=await this.backend.projects(signal);if(!this.current(c))return;this.projectPage=page;
     if(caps.independentChatRead){this.chatPage=await this.backend.independentChats(undefined,signal);if(!this.current(c))return;}
@@ -437,7 +444,7 @@ class BrowserWorkbench{
   // accumulating an unbounded list or permitting selection from older pages.
   const page=await this.backend.sealedResults(token,signal);if(!this.current(c))return;
   this.libraryResults=page;this.libraryPage=page;this.publishLibrary();
-  const item=(restoreId&&page.items.find(i=>i.id===restoreId))||page.items[0];if(item)await this.fetchLibraryItem(item,signal,c);
+  const item=restoreId?page.items.find(i=>i.id===restoreId):page.items[0];if(item)await this.fetchLibraryItem(item,signal,c);else if(restoreId&&this.current(c))this.showError('library-reload-reset','library');
  }
  private async fetchLibraryItem(item:LibraryItemSummary,signal:AbortSignal,c:AbortController){
   const message=await this.backend.selectItem(item,signal,this.resultRoot);if(!this.current(c))return;
