@@ -68,6 +68,18 @@ pub enum Inspector {
     Tags,
     Related,
 }
+/// The confirmed right-hand rail shortcuts; both the library and reader
+/// use the same order, icons and labels. The reader adds its existing activity
+/// toggle, rather than replacing these seven destinations with two buttons.
+pub(super) const INSPECTOR_RAIL_TOOLS:[(Inspector,&str,&str);7]=[
+    (Inspector::Info,"info","text-information"),
+    (Inspector::Abstract,"document","text.abstract"),
+    (Inspector::Attachments,"attachment","text.attachments"),
+    (Inspector::Notes,"note","text-notes"),
+    (Inspector::Annotations,"highlight","text-annotations"),
+    (Inspector::Tags,"bookmark","text.tags"),
+    (Inspector::Related,"link","text-related"),
+];
 fn inspector_tool_visible(current:Inspector,visible:bool,history_active:bool,requested:Inspector)->bool{
     !visible||history_active||current!=requested
 }
@@ -96,6 +108,7 @@ pub enum ServiceTab {
     Citations,
     Capture,
     Agent,
+    Translation,
 }
 impl ServiceTab {
     /// Sync and backup remain separate operational pages so recovery's
@@ -113,6 +126,7 @@ pub(super) const SETTINGS_PAGES: &[(ServiceTab,&str)] = &[
     (ServiceTab::Plugins,"text.plugins"),
     (ServiceTab::Citations,"text.citations"),
     (ServiceTab::Agent,"text.ai-assistant"),
+    (ServiceTab::Translation,"reader.assistant.translate"),
 ];
 
 fn native_menu_sections(can_reopen:bool)->[(&'static str,Vec<(&'static str,u8)>);5]{
@@ -191,15 +205,15 @@ struct TreeKey {
     revision: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TreeKind { Attachment, Note }
-#[derive(Debug, Clone)]
-struct TreeChild {
-    kind: TreeKind,
-    id: String,
-    title: String,
-    icon: &'static str,
-    sha: String,
-    version: u64,
+pub(super) enum TreeKind { Attachment, Note }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TreeChild {
+    pub(super) kind: TreeKind,
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) icon: &'static str,
+    pub(super) sha: String,
+    pub(super) version: u64,
 }
 #[derive(Debug)]
 struct TreeEntry {
@@ -223,10 +237,10 @@ fn flatten_tree(order: impl IntoIterator<Item=(usize, Option<TreeKey>)>, entries
     }
     rows
 }
-fn tree_children(m: &UnitManifest) -> Vec<TreeChild> {
+pub(super) fn tree_children(m: &UnitManifest) -> Vec<TreeChild> {
     m.attachments.iter().map(|a| TreeChild {
         kind: TreeKind::Attachment, id: a.id.clone(), title: a.file_name.chars().take(500).collect(),
-        icon: if a.media_type == "application/pdf" { "pdf" }
+        icon: if crate::reader_view_memory::pdf_candidate(&a) { "pdf" }
             else if crate::html_attachment::is_html(&a.media_type, &a.file_name) || a.media_type == "application/epub+zip" { "document" }
             else { "attachment" },
         sha: a.sha256.clone(), version: a.version,
@@ -617,10 +631,17 @@ fn cell_text(value: &str) -> String {
         display_untrusted(value, 300)
     }
 }
-fn field(label: &'static str, value: impl Into<SharedString>) -> Div {
-    div().flex().items_start().gap_2().min_h(px(23.))
-        .child(div().w(px(94.)).flex_shrink_0().text_right().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::metadata_label(label)))
-        .child(div().flex_1().min_w_0().text_sm().text_color(rgb(ds::INK)).child(value.into()))
+// Use the measured pane width, not a fixed 94px label in a narrow pane.
+// Keep wrapped text at its intrinsic height: flex-column shrinking previously
+// compressed rows to 23px and allowed the next row to paint over the value.
+fn metadata_label_width(pane_width:f32)->f32{
+    (pane_width*0.28).clamp(44.,94.)
+}
+fn field(label: &'static str, value: impl Into<SharedString>, pane_width:f32) -> Div {
+    let label_width=metadata_label_width(pane_width);
+    div().w_full().min_w_0().flex().flex_shrink_0().items_start().gap_2().min_h(px(23.))
+        .child(div().w(px(label_width)).flex_shrink_0().text_right().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::metadata_label(label)))
+        .child(div().flex_1().min_w_0().flex_shrink_0().text_sm().text_color(rgb(ds::INK)).child(value.into()))
 }
 fn small_badge(icon: &'static str, text: impl Into<SharedString>) -> Div {
     div()
@@ -775,7 +796,7 @@ impl Workbench {
         .detach();
     }
 
-    fn desktop_show_library(&mut self, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn desktop_show_library(&mut self, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(self.guard_switch(cx), "请先保存或关闭当前操作");
         let right=self.library_pane_visibility().right;
         self.trash.close();
@@ -789,10 +810,11 @@ impl Workbench {
         self.desktop.inspector = Inspector::Info;
         Ok(())
     }
-    fn desktop_reset_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        // Reset the library query without taking ownership of the open reader.
-        // The full-management view retains its existing explicit switch path.
-        if !self.reader_in_center(){self.desktop_show_library(cx)?;}
+    pub(super) fn desktop_reset_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        if self.queue_reference_all(window.window_handle(),cx)?{return Ok(());}
+        // "全部" is explicit navigation to the complete library table, not a
+        // hidden filter change behind a still-open reader or results panel.
+        self.desktop_show_library(cx)?;
         for input in [
             &self.filter_input,
             &self.query_tags,
@@ -809,10 +831,25 @@ impl Workbench {
         self.search_kinds.clear();
         self.search_literal_phrase = false;
         self.stable_org.active_collection = None;
+        self.stable_org.active_unclassified=false;
         self.stable_org.active_saved = None;
         self.typed_query_baseline = None;
         self.tag_facets.clear();
+        self.clear_library_reference_selection();
         self.refresh_rows()
+    }
+
+    pub(super) fn desktop_show_unclassified(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.desktop_show_library(cx)?;
+        for input in [&self.filter_input,&self.query_tags,&self.query_collections,&self.query_creators]{
+            input.update(cx,|s,cx|s.set_value("",window,cx));
+        }
+        self.query_limit.update(cx,|s,cx|s.set_value("500",window,cx));
+        self.search_generation=self.search_generation.wrapping_add(1);
+        self.search_pending=false;self.search_hits=None;self.search_kinds.clear();self.search_literal_phrase=false;
+        self.stable_org.active_collection=None;self.stable_org.active_saved=None;
+        self.stable_org.active_unclassified=true;self.typed_query_baseline=None;self.tag_facets.clear();
+        self.clear_library_reference_selection();self.refresh_rows()
     }
 
     pub(super) fn desktop_app_menu(&self, cx: &mut Context<Self>) -> Div {
@@ -1311,14 +1348,14 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                     // in a separate "Collections" section.
                     .child(div().w_full().flex().flex_col().min_w_0().flex_shrink_0()
                         .child(ds::tree_row_shell(self.library_results.is_none()&&self.stable_org.active_collection.is_none()
-                            &&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open).id("library-root-all-context")
-                            .child(div().id("desktop-all").tab_index(0).h_full().min_w_0().flex_1().flex().items_center().gap_1().pr_1().text_sm()
-                                .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+                            &&!self.stable_org.active_unclassified&&self.stable_org.active_saved.is_none()&&self.search_hits.is_none()&&!self.trash.open&&!self.library_reference_leaf_selected()).id("library-root-all-context")
+                            .child(ds::tree_row_body("desktop-all")
                                 .child(div().w(px(ds::TREE_CARET_WIDTH)).flex_shrink_0())
                                 .child(ds::icon("library",ds::MUTED,15.))
                                 .child(div().flex_1().min_w_0().truncate().child(crate::i18n::compact("clear-search")))
+                                .child(div().flex_shrink_0().text_xs().text_color(rgb(ds::MUTED)).child(self.rows_library_total.map(|n|n.to_string()).unwrap_or_default()))
                                 .on_click(cx.listener(|this,_,window,cx|{
-                                    match this.desktop_reset_search(window,cx){Ok(())=>this.clear_library_reference_selection(),Err(e)=>this.report(Err(e),"")};cx.notify();
+                                    if let Err(e)=this.desktop_reset_search(window,cx){this.report(Err(e),"");}cx.notify();
                                 })))
                             .context_menu(move|menu,_,_|{
                                 let weak=root_menu_owner.clone();let scope=root_scope.clone();
@@ -1334,8 +1371,7 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                     // The genuine published-research projection remains an
                     // independent top-level sibling, not a collection.
                     .child(ds::tree_row_shell(self.library_results.is_some())
-                        .child(div().id("desktop-published-research-results").tab_index(0).h_full().min_w_0().flex_1().flex().items_center().gap_1().pr_1().text_sm()
-                            .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+                        .child(ds::tree_row_body("desktop-published-research-results")
                             .tooltip(|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::action("result.title").full).build(window,cx))
                             .child(div().w(px(ds::TREE_CARET_WIDTH)).flex_shrink_0())
                             .child(ds::icon("research",ds::MUTED,15.))
@@ -1516,32 +1552,19 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
             .child(div().min_w_0().flex_1().truncate().text_sm().text_color(rgb(ds::INK)).child(title))
             .on_click(cx.listener(move|this,event:&gpui::ClickEvent,window,cx|{
                 if this.tree_key(row_key.row).as_ref()!=Some(&row_key) {return;}
-                if compact&&event.click_count()<2&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
-                if !this.guard_switch(cx) {return;}
-                let result=(|| -> Result<()> {
-                    let m=this.lib()?.load(&row_key.id)?;
-                    anyhow::ensure!(!m.deleted && m.revision==row_key.revision,"文献修订已变化");
-                    match child.kind {
-                        TreeKind::Attachment => {
-                            let a=m.attachments.iter().find(|a|a.id==child.id && a.version==child.version && a.sha256==child.sha).cloned().context("附件已变化")?;
-                            if compact{return this.open_compact_attachment(m,a,cx);}
-                            this.select_loaded(m)?;
-                            this.desktop.inspector=Inspector::Attachments;
-                            this.desktop.inspector_visible=true;
-                            if event.click_count()>=2 || matches!(event,gpui::ClickEvent::Keyboard(_)) {this.desktop_open_attachment(a,cx)?;}
-                        }
-                        TreeKind::Note => {
-                            let n=m.notes.iter().find(|n|n.id==child.id && n.sha256==child.sha).cloned().context("笔记已变化")?;
-                            this.select_loaded(m)?;
-                            this.desktop.inspector=Inspector::Notes;
-                            this.desktop.inspector_visible=true;
-                            if event.click_count()>=2 || matches!(event,gpui::ClickEvent::Keyboard(_)) {
-                                if n.document.is_some() {this.open_rich_note(Some(n.id),window,cx)?;}
-                                else {this.desktop.details=true;this.start_plain_note_edit(&n.id,window,cx)?;}
-                            }
+                if event.click_count()>1&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
+                if !this.desktop.tree_entries.get(&row_key).and_then(|e|e.children.as_ref()).is_some_and(|children|children.contains(&child)){return;}
+                let result=(||->Result<()>{
+                    match child.kind{
+                        TreeKind::Attachment=>this.open_table_attachment(row_key.id.clone(),row_key.revision,child.clone(),cx),
+                        TreeKind::Note=>{
+                            anyhow::ensure!(this.guard_switch(cx),"Finish current reader draft or job");
+                            let m=this.lib()?.load(&row_key.id)?;
+                            anyhow::ensure!(!m.deleted&&m.revision==row_key.revision,"Literature revision changed");
+                            let n=m.notes.iter().find(|n|n.id==child.id&&n.sha256==child.sha).cloned().context("Literature note changed")?;
+                            this.open_compact_note(m,n,window,cx)
                         }
                     }
-                    Ok(())
                 })();
                 if let Err(e)=result {this.report(Err(e),"");}
                 cx.notify();
@@ -1663,7 +1686,6 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                     });
                                     let active = this.selected.as_ref() == Some(&id);
                                     let (row_fill,row_hover,inverse)=literature_row_colors(compact,active,pos%2!=0);
-                                    let select_id = id.clone();
                                     let context_id = id.clone();
                                     let creator = data
                                         .as_ref()
@@ -1790,27 +1812,9 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                             .on_click(cx.listener(
                                                 move |this, event: &gpui::ClickEvent, _, cx| {
                                                     if event.click_count()>1&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
-                                                    if compact{
-                                                        let Some(key)=row_binding.as_ref()else{return;};
-                                                        if this.tree_key(key.row).as_ref()!=Some(key){return;}
-                                                        // The chevron above remains the independent
-                                                        // disclosure control; opening a unit uses its
-                                                        // actual remembered/default native view.
-                                                        if let Err(e)=this.open_compact_parent(key,hit.as_ref(),cx){this.report(Err(e),"");}
-                                                        cx.notify();return;
-                                                    }
-                                                    if !this.guard_switch(cx){return;}
-                                                    this.desktop.inspector_visible=true;
-                                                    let result=(|| -> Result<()>{
-                                                        let manifest=this.lib()?.load(&select_id)?;
-                                                        anyhow::ensure!(!manifest.deleted,"Literature is deleted");
-                                                        if let Some(h)=hit.as_ref(){
-                                                            this.select_loaded(manifest)?;this.navigate_hit(h,cx);Ok(())
-                                                        }else{
-                                                            this.open_literature_last_view(manifest,cx)
-                                                        }
-                                                    })();
-                                                    if let Err(e)=result{this.report(Err(e),"");}
+                                                    let Some(key)=row_binding.as_ref()else{return;};
+                                                    if this.tree_key(key.row).as_ref()!=Some(key){return;}
+                                                    if let Err(e)=this.open_compact_parent(key,hit.as_ref(),cx){this.report(Err(e),"");}
                                                     cx.notify();
                                                 },
                                             ));
@@ -1826,20 +1830,18 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                                             .context_menu({
                                                 let weak=cx.weak_entity();
                                                 move|menu,_,_|{
-                                                    let w=weak.clone();let id=context_id.clone();
+                                                    let w=weak.clone();
                                                     let binding=context_binding.clone();
                                                     let w2=weak.clone();let id2=context_id.clone();
                                                     let w3=weak.clone();let id3=context_id.clone();
                                                     menu.item(PopupMenuItem::new(crate::i18n::text("text.open-attachment")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{
-                                                        if compact{if let Some(key)=binding.as_ref(){if let Err(e)=this.open_compact_parent(key,None,cx){this.report(Err(e),"");}}cx.notify();return;}
-                                                        if !this.guard_switch(cx){return;}
-                                                        let result=this.lib().and_then(|lib|lib.load(&id)).and_then(|manifest|this.open_literature_last_view(manifest,cx));
-                                                        if let Err(e)=result{this.report(Err(e),"");}cx.notify();
+                                                        if let Some(key)=binding.as_ref(){if let Err(e)=this.open_compact_parent(key,None,cx){this.report(Err(e),"");}}
+                                                        cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.edit-and-history")).on_click(move|_,_,cx|{let _=w2.update(cx,|this,cx|{
                                                         if this.selected.as_ref()!=Some(&id2){if !this.guard_switch(cx){return}if let Err(e)=this.select(id2.clone()){this.report(Err(e),"");return}}
                                                         if this.reader_in_center(){if !this.guard_switch(cx){return;}if let Err(e)=this.desktop_show_library(cx){this.report(Err(e),"");return;}}
-                                                        this.desktop.details=true;this.desktop.inspector_visible=true;this.remember_literature_details();cx.notify();
+                                                        this.desktop.details=true;this.desktop.inspector_visible=true;cx.notify();
                                                     });}))
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.toggle-batch-selection")).on_click(move|_,_,cx|{let _=w3.update(cx,|this,cx|{if !this.batch_selected.insert(id3.clone()){this.batch_selected.remove(&id3);}this.batch_preview=None;cx.notify();});}))
                                                 }
@@ -1883,15 +1885,8 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
         if self.reader_inspector_scope().is_some(){return self.reader_inspector_rail(cx);}
         div().w(px(crate::library_split::INSPECTOR_RAIL)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
             .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{this.toggle_inspector_visibility();cx.notify();})))
-            .children([
-                (Inspector::Info,"info",crate::i18n::text("text-information")),
-                (Inspector::Abstract,"document",crate::i18n::text("text.abstract")),
-                (Inspector::Attachments,"attachment",crate::i18n::text("text.attachments")),
-                (Inspector::Notes,"note",crate::i18n::text("text-notes")),
-                (Inspector::Annotations,"highlight",crate::i18n::text("text-annotations")),
-                (Inspector::Tags,"bookmark",crate::i18n::text("text.tags")),
-                (Inspector::Related,"link",crate::i18n::text("text-related")),
-            ].into_iter().enumerate().map(|(i,(tab,icon,label))|{
+            .children(INSPECTOR_RAIL_TOOLS.into_iter().enumerate().map(|(i,(tab,icon,label))|{
+                let label=crate::i18n::text(label);
                 div().id(("desktop-inspector-rail",i)).tab_index(0).size(px(30.)).flex().items_center().justify_center().cursor_pointer().rounded_sm()
                     .bg(rgb(if self.desktop.inspector==tab&&self.library_pane_visibility().right
                         &&(self.comparison_open()||!self.reader_assistant.history_visible||self.reader_assistant_current_source().is_none()){ds::SELECTED}else{ds::SIDEBAR}))
@@ -1906,14 +1901,14 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
     /// path. Never change the current item on a browse/single click.
     fn open_compact_parent(&mut self,key:&TreeKey,hit:Option<&litshop_core::SearchHit>,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.tree_key(key.row).as_ref()==Some(key),"Literature row changed");
-        anyhow::ensure!(self.guard_switch(cx),"Finish current reader draft or job");
-        let m=self.lib()?.load(&key.id)?;
-        anyhow::ensure!(!m.deleted&&m.revision==key.revision,"Literature revision changed");
         if let Some(hit)=hit{
+            anyhow::ensure!(self.guard_switch(cx),"Finish current reader draft or job");
+            let m=self.lib()?.load(&key.id)?;
+            anyhow::ensure!(!m.deleted&&m.revision==key.revision,"Literature revision changed");
             self.select_loaded(m)?;self.desktop.inspector_visible=true;
             self.navigate_hit(hit,cx);return Ok(());
         }
-        self.open_literature_last_view(m,cx)
+        self.open_table_unit(key.id.clone(),key.revision,cx)
     }
     pub(super) fn open_compact_attachment(&mut self,m:litshop_core::UnitManifest,a:litshop_core::Attachment,cx:&mut Context<Self>)->Result<()>{
         // An already registered comparison-compatible tab switches its
@@ -1923,14 +1918,29 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                 return self.replace_focused_comparison(location,cx);
             }
         }
+        if self.visible_original_attachment(&m.id,&a){return Ok(());}
         self.select_loaded(m)?;
         self.desktop.inspector=Inspector::Attachments;
         // Preserve the independently collapsed inspector preference and
         // pin the selected PDF version through the existing verified loader.
-        if a.media_type=="application/pdf"{
+        if crate::reader_view_memory::pdf_candidate(&a){
             self.desktop.inspector=Inspector::Annotations;
             self.open_pdf_checked(a.id,None,1,Some((a.version,Some(a.sha256))),cx)
         }else{self.desktop_open_attachment(a,cx)}
+    }
+
+    pub(super) fn open_compact_note(&mut self,m:litshop_core::UnitManifest,n:litshop_core::Note,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.select_loaded(m)?;self.desktop.inspector=Inspector::Notes;self.desktop.inspector_visible=true;
+        if n.document.is_some(){self.open_rich_note(Some(n.id),window,cx)}else{
+            self.desktop.details=false;self.start_plain_note_edit(&n.id,window,cx)
+        }
+    }
+
+    fn visible_original_attachment(&self,unit:&str,a:&litshop_core::Attachment)->bool{
+        if !self.reader_in_center()||!self.current_location().is_some_and(|loc|loc.unit==unit&&loc.attachment==a.id&&loc.version==a.version){return false;}
+        self.reader.as_ref().is_some_and(|r|r.error.is_none()&&(r.loading||r.viewport_source.is_some())&&r.source.delta_id.is_none()&&r.source.sha256==a.sha256)
+            ||self.publication.as_ref().is_some_and(|p|p.sha256==a.sha256)
+            ||self.media.as_ref().and_then(|m|m.memory_location()).is_some_and(|(_,sha)|sha==a.sha256)
     }
 
     fn desktop_open_attachment(
@@ -1938,11 +1948,12 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
         a: litshop_core::Attachment,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if self.selected.as_deref().is_some_and(|u|self.visible_original_attachment(u,&a)){return Ok(());}
         if crate::html_attachment::is_html(&a.media_type, &a.file_name) || crate::publication_ui::is_markdown(&a.media_type,&a.file_name) {
             self.open_publication(a.id, a.file_name, false, cx)
-        } else if a.media_type == "application/pdf" {
+        } else if crate::reader_view_memory::pdf_candidate(&a) {
             self.desktop.inspector = Inspector::Annotations;
-            self.open_pdf(a.id, None, 1, cx)
+            self.open_pdf_checked(a.id,None,1,Some((a.version,Some(a.sha256))),cx)
         } else if a.media_type == "application/epub+zip"
             || a.file_name.to_lowercase().ends_with(".epub")
         {
@@ -1963,7 +1974,7 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
         let Some(m)=&self.item else {
             return out.child(div().flex_1().flex().items_center().justify_center().text_sm().child(self.visible_unit_count_label()));
         };
-        out=out.child(div().w(px(body_width)).min_w(px(body_width)).max_w(px(body_width)).flex_shrink_0().px_3().py_2().border_b_1().border_color(rgb(ds::LINE)).child(div().w(px(title_width)).min_w(px(title_width)).max_w(px(title_width)).flex_shrink_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(display_untrusted(&m.title,220))));
+        out=out.child(div().w(px(body_width)).min_w(px(body_width)).max_w(px(body_width)).flex_shrink_0().px_3().py_2().border_b_1().border_color(rgb(ds::LINE)).child(div().w(px(title_width)).min_w(px(title_width)).max_w(px(title_width)).flex_shrink_0().text_sm().child(display_untrusted(&m.title,220))));
         let mut body = div()
             .id("desktop-inspector-scroll")
             .w(px(body_width)).min_w(px(body_width)).max_w(px(body_width))
@@ -2055,7 +2066,8 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                         ),
                 )
                 .children(m.attachments.iter().map(|a| {
-                    let attachment = a.clone();
+                    let unit=m.id.clone();let revision=m.revision;
+                    let child=TreeChild{kind:TreeKind::Attachment,id:a.id.clone(),title:a.file_name.clone(),icon:"attachment",sha:a.sha256.clone(),version:a.version};
                     let id=a.id.clone();
                     div().flex().items_center().gap_1().rounded_md().bg(rgb(ds::SURFACE))
                     .child(div()
@@ -2071,7 +2083,7 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(ds::ACCENT_HOVER)))
                         .child(ds::icon(
-                            if a.media_type == "application/pdf" {
+                            if crate::reader_view_memory::pdf_candidate(&a) {
                                 "pdf"
                             } else {
                                 "attachment"
@@ -2095,14 +2107,13 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                         )
                         .child(ds::icon("chevron-right", ds::MUTED, 14.))
                         .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
-                            if crate::html_attachment::is_html(&attachment.media_type, &attachment.file_name)
-                                && event.click_count() != 2 && !matches!(event, gpui::ClickEvent::Keyboard(_)) { return; }
-                            if let Err(e) = this.desktop_open_attachment(attachment.clone(), cx) {
+                            if event.click_count()>1&&!matches!(event,gpui::ClickEvent::Keyboard(_)){return;}
+                            if let Err(e) = this.open_table_attachment(unit.clone(),revision,child.clone(),cx) {
                                 this.report(Err(e), "");
                             }
                             cx.notify();
                         })))
-                    .children((a.media_type=="application/pdf").then(||ds::action(SharedString::from(format!("desktop-attach-external-{}",a.id)),"popout",crate::i18n::action("pdf.external.open"),false)
+                    .children((crate::reader_view_memory::pdf_candidate(&a)).then(||ds::action(SharedString::from(format!("desktop-attach-external-{}",a.id)),"popout",crate::i18n::action("pdf.external.open"),false)
                         .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.review_external_attachment(&id,window,cx){this.report(Err(e),"");}cx.notify();}))))
                 }))
 ;
@@ -2149,11 +2160,11 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
                         if let Err(e) = this.open_metadata_editor(window, cx) { this.report(Err(e), ""); }
                         cx.notify();
                     })))))
-                .children(rows.into_iter().filter(|(_, value)| !value.trim().is_empty()).map(|(label, value)| field(label, value)))
+                .children(rows.into_iter().filter(|(_, value)| !value.trim().is_empty()).map(|(label, value)| field(label, value, body_width-16.)))
                 .child(ds::divider())
                 .child(div().flex().gap_1().child(ds::action("desktop-more-record","clock",crate::i18n::action("desktop-more-record"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})))
                     .child(ds::action("desktop-backlinks","backlink",crate::i18n::action("desktop-backlinks"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(unit)=this.selected.clone(){let r=this.open_note_backlinks(litshop_core::NoteLinkTarget{unit_id:unit,attachment_id:None,attachment_version:None,annotation_id:None,block_id:None},cx);this.report(r,"");}cx.notify();}))))
-                .children(self.desktop.show_diagnostics.then(||field("文献 UUID",m.id.clone())));
+                .children(self.desktop.show_diagnostics.then(||field("文献 UUID",m.id.clone(),body_width-16.)));
         }
         out = out.child(body);
         out
@@ -2164,6 +2175,13 @@ measured_width(div().id("desktop-collection-scroll"),body_width).flex_1().min_h_
 #[cfg(test)]
 mod native_menu_workflow_tests{
     use super::*;
+    #[test]
+    fn metadata_labels_leave_room_for_wrapped_values(){
+        for width in [120.,160.,184.,220.,320.,480.]{
+            let label=metadata_label_width(width);
+            assert!(label<=94.&&width-label-8.>=68.);
+        }
+    }
     #[test]
     fn file_tools_and_settings_have_one_intended_entry_for_each_workflow(){
         for reopen in [false,true]{

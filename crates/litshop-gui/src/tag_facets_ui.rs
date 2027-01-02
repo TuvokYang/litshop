@@ -58,12 +58,18 @@ impl TagFacets{
 impl Workbench {
     /// Counts are exact for the native projection; search counts describe
     /// distinct units in the bounded displayed result set, never all hits.
+    pub(super) fn library_initial_status(&self)->String{
+        crate::i18n::text(if self.job.is_some(){"library.initial-loading"}else{"library.initial-failed"}).to_owned()
+    }
     pub(super) fn visible_unit_count_label(&self)->String{
+        let Some(library_total)=self.rows_library_total else{return self.library_initial_status()};
         if let Some(hits)=&self.search_hits{
             let count=hits.iter().map(|h|h.item_id.as_str()).collect::<BTreeSet<_>>().len();
-            format!("{} {}",count,crate::i18n::compact("tag.filter.shown"))
+            format!("{} {} / {} {}",crate::i18n::compact("tag.filter.shown"),count,crate::i18n::compact("clear-search"),library_total)
+        }else if self.stable_org.active_collection.is_some()||self.stable_org.active_unclassified||!self.tag_facets.tags().is_empty(){
+            format!("{} {} / {} {}",crate::i18n::compact("tag.filter.shown"),self.rows_total,crate::i18n::compact("clear-search"),library_total)
         }else{
-            format!("{} {}",self.rows_total,crate::i18n::text(if self.rows_total==1{"footer.item"}else{"footer.items"}))
+            format!("{} {}",library_total,crate::i18n::text(if library_total==1{"footer.item"}else{"footer.items"}))
         }
     }
     pub(super) fn prune_inspector_by_facets(&mut self,query:&SearchQuery,cx:&mut Context<Self>){
@@ -129,12 +135,14 @@ impl Workbench {
         anyhow::ensure!(self.library.is_some()&&self.job.is_none()&&!self.search_pending&&!self.trash.open,"{}",crate::i18n::text("tag.filter.busy"));
         self.tag_facets.bind_root(&self.root);
         let before=self.tag_facets.selected.clone();
+        let unclassified=self.stable_org.active_unclassified;
         if let Some(tag)=tag{
             let key=folded(&tag);
             anyhow::ensure!(!key.is_empty()&&key.len()<=1024,"{}",crate::i18n::text("tag.filter.invalid"));
             if !self.tag_facets.selected.contains_key(&key){anyhow::ensure!(self.tag_facets.selected.len()<MAX_SELECTED,"{}",crate::i18n::text("tag.filter.limit"));}
             if self.tag_facets.selected.remove(&key).is_none(){self.tag_facets.selected.insert(key,tag);}
         }else{self.tag_facets.selected.clear();}
+        self.stable_org.active_unclassified=false;
         let result=(||{
             if self.search_hits.is_some()||self.stable_org.active_saved.is_some(){
                 let base=self.typed_query_baseline.clone().context(crate::i18n::text("tag.filter.invalid"))?;
@@ -147,7 +155,7 @@ impl Workbench {
                 Ok(())
             }
         })();
-        if result.is_err(){self.tag_facets.selected=before;}
+        if result.is_err(){self.tag_facets.selected=before;self.stable_org.active_unclassified=unclassified;}
         self.tag_facets.invalidate();
         cx.notify();
         result

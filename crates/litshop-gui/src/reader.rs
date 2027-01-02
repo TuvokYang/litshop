@@ -448,49 +448,12 @@ impl Worker {
                             ensure!(actual==inspected&&(1..=actual.page_count).contains(&page),"PDF outline destination source changed");
                             Ok(Reply::OutlineNavigation(actual,page))
                         }
-                        Job::Viewport{source,inspected,page,width,geometry_needed,thumbnails,cancel}=>{
-                            let identity=match inspected{Some(v)=>{ensure!(v.sha256==source.sha256&&v.bytes==source.bytes,"PDF viewport identity changed");v},
-                                None=>engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,Some(&cancel))?};
-                            let focus=page.clamp(1,identity.page_count);
-                            let geometry=if geometry_needed{
-                                let first=((focus-1)/512)*512+1;
-                                engine.viewport_geometry_range(&source.path,&identity,first,512,Some(&cancel))?.pages
-                            }else{vec![]};
-                            let mut requests=Vec::new();
-                            if thumbnails{
-                                for p in focus..=focus.saturating_add(5).min(identity.page_count){
-                                    requests.push(litshop_pdf::ViewportPageRequest{page:p,width:150,embedded_annotations:true,include_text:false});
-                                }
-                            }else{
-                                // Reserve text/three native frames from the 64MiB API budget.
-                                // The logical page remains at the user zoom; only its sampled raster is bounded.
-                                let ratio=geometry.iter().find(|g|g.page==focus).map(|g|g.height_points/g.width_points).unwrap_or(2.).max(0.01);
-                                let bounded=((38.*1024.*1024./(12.*ratio)).sqrt().floor() as u32).max(64);
-                                requests.push(litshop_pdf::ViewportPageRequest{page:focus,width:width.min(bounded).clamp(64,4096),embedded_annotations:true,include_text:true});
-                                // Adjacent page prefetch only where the exact current geometry and remaining peak budget permit.
-                                if let Some(g)=geometry.iter().find(|g|g.page==focus.saturating_add(1)){
-                                    let requested=width.min(bounded).clamp(64,4096);
-                                    let first_bytes=requests[0].width as f64*requests[0].width as f64*ratio as f64*4.;
-                                    let next_ratio=(g.height_points/g.width_points) as f64;
-                                    let next_bytes=requested as f64*requested as f64*next_ratio*4.;
-                                    if first_bytes+3.*next_bytes < 36.*1024.*1024. {
-                                        requests.push(litshop_pdf::ViewportPageRequest{page:g.page,width:requested,embedded_annotations:true,include_text:false});
-                                    }
-                                }
-                            }
-                            // Extreme portrait pages or missing geometries may exceed the preflight;
-                            // retry at lower *raster* scale only. Never substitute a page or ignore hash errors.
-                            let mut attempts=0;
-                            let batch=loop{
-                                match engine.render_viewport_batch(&source.path,&identity,&requests,64*1024*1024,Some(&cancel),|_,_|Ok(())){
-                                    Ok(v)=>break v,
-                                    Err(e) if !thumbnails && attempts<4 && format!("{e:#}").contains("viewport aggregate exceeds byte budget")=>{
-                                        attempts+=1;requests.truncate(1);requests[0].width=(requests[0].width*3/4).max(64);
-                                    }
-                                    Err(e)=>return Err(e),
-                                }
-                            };
-                            Ok(Reply::Viewport(ViewportReply{source:identity,geometry,batch,focus,thumbnails}))
+                        Job::Viewport{source,inspected,page,width,geometry_needed:_,thumbnails,cancel}=>{
+                            let (focus,batch)=engine.render_reader_viewport(&source.path,&source.sha256,source.bytes,inspected.as_ref(),page,width,thumbnails,false,Some(&cancel))?;
+                            // Visible page geometries arrive with their verified rasters.
+                            // The virtual list uses estimates for the unvisited remainder.
+                            let geometry=batch.pages.iter().map(|p|p.geometry.clone()).collect();
+                            Ok(Reply::Viewport(ViewportReply{source:batch.source.clone(),geometry,batch,focus,thumbnails}))
                         }
                         Job::Select{source,page,rect,start,end,region,claim,claim_required}=>{
                             let claim=match claim{
@@ -591,6 +554,7 @@ pub struct Reader {
     pub sidebar_tab:ReaderSidebar,
     pub right_open:bool,
     pub fit_pending:bool,
+    pub initial_fit_raster:bool,
     pub restore_fraction:u16,
     pub auto_fit:bool,
     pub sidebar_ann_limit:usize,
@@ -664,7 +628,7 @@ impl Reader {
             select_region: false,
             claim_region_mode:false,
             tools_expanded: false,
-            search_open:false,composer_open:false,sidebar_open:false,sidebar_tab:ReaderSidebar::Annotations,right_open:false,restore_fraction:0,fit_pending:true,auto_fit:true,sidebar_ann_limit:100,sidebar_ann_page_only:false,sidebar_ann_filter:Default::default(),sidebar_ann_selected:Default::default(),
+            search_open:false,composer_open:false,sidebar_open:false,sidebar_tab:ReaderSidebar::Annotations,right_open:false,restore_fraction:0,fit_pending:true,initial_fit_raster:false,auto_fit:true,sidebar_ann_limit:100,sidebar_ann_page_only:false,sidebar_ann_filter:Default::default(),sidebar_ann_selected:Default::default(),
             list:ListState::new(0,ListAlignment::Top,px(240.)),
             thumbnail_list:ListState::new(0,ListAlignment::Top,px(120.)),
             outline:None,outline_loading:false,outline_error:None,outline_cancel:None,outline_request_serial:0,outline_collapsed:Default::default(),outline_row_limit:100,
@@ -786,6 +750,15 @@ impl Reader {
     }
     pub fn jump_to(&mut self,page:u32){
         if self.pages>0 {self.list.scroll_to(ListOffset{item_ix:(page.saturating_sub(1)) as usize,offset_in_item:px(0.)});}
+    }
+    /// First-fit only: the initial verified viewport was sampled at the
+    /// maximum allowed fit width. Relabeling its layout zoom does not change
+    /// source bytes, page, raster identity or permission-bound extracted text.
+    pub fn reuse_initial_fit(&mut self, old:u32, new:u32)->bool{
+        if !std::mem::take(&mut self.initial_fit_raster){return false}
+        for (_,zoom,_,_) in &mut self.cache{if *zoom==old{*zoom=new;}}
+        self.text_ready=self.text_ready.iter().map(|(p,z)|(*p,if *z==old{new}else{*z})).collect();
+        self.image_for(self.visible_page).is_some()
     }
     pub fn accept_viewport(&mut self,reply:ViewportReply,preserve_active:bool)->Result<()>{
         ensure!(reply.source.sha256==self.source.sha256&&reply.source.bytes==self.source.bytes&&reply.batch.source==reply.source,"PDF viewport source mismatch");

@@ -106,6 +106,13 @@ impl Render for AnnotationClearDialog{
                     .when(self.review.is_some(),|d|d.on_click(cx.listener(|this,_,w,cx|this.confirm(w,cx))))))
     }
 }
+// A read-only attachment completion must not invalidate catalog pages/selection.
+fn pdf_opened_outcome(source:reader::Source,page:u32,viewport:Option<reader::ViewportReply>)->jobs::Outcome{
+    jobs::Outcome{
+        reader:Some((source,page)),reader_viewport:viewport,skip_refresh:true,
+        ..jobs::Outcome::message(crate::i18n::text("reader-label.reader.rendering"))
+    }
+}
 impl Workbench {
     pub(super) fn open_pdf(
         &mut self,
@@ -127,13 +134,17 @@ impl Workbench {
         let unit_id = self.selected_id()?;
         let tab_part = format!("pdf:{}", delta_id.as_deref().unwrap_or("original"));
         self.prepare_reader_open(&unit_id, &attachment_id, &tab_part)?;
-        let memory=self.tabs.pending_memory.clone();let probe=self.literature_default_probe_pending();
+        let memory=self.tabs.pending_memory.clone();
+        // Fit is clamped to 250%; sample the initial screen once at that
+        // ceiling so the first layout can reuse the exact verified pixels.
+        let width=if let Some(reader_tabs::Location{cursor:reader_tabs::Cursor::Pdf{zoom,fit:false,..},..})=self.tabs.pending_location.as_ref(){(620.*(*zoom as f32)/100.).round() as u32}else{1550};
         if !self.reader_comment_input.read(cx).value().trim().is_empty() {
             return Err(anyhow!("{}",crate::i18n::text("reader-label.reader.pending-draft")));
         }
-        self.start_job(
+        self.start_reader_open_job(
             crate::i18n::text("reader-label.reader.open-verifying"),
-            false,
+            true,
+            (unit_id.clone(),attachment_id.clone(),delta_id.clone()),
             move |lib, control| {
                 let item = lib.load(&unit_id)?;
                 let a = item
@@ -147,34 +158,30 @@ impl Workbench {
                         "PDF 搜索来源属于不同原件版本，请重建索引"
                     );
                 }
-                let (path, name,sha256,bytes) = if let Some(delta) = delta_id.as_ref() {
+                let (name,sha256,bytes) = if let Some(delta) = delta_id.as_ref() {
                     let d = item
                         .deltas
                         .iter()
                         .find(|d| &d.id == delta && d.attachment_id == attachment_id && d.attachment_version == a.version)
                         .context("显示版本不属于当前 PDF")?;
                     (
-                        lib.verified_delta_path(&unit_id, delta)?,
                         crate::i18n::format_text("dynamic.reader.external-version",&[("name",format!("{}",d.file_name))]),d.sha256.clone(),d.size,
                     )
                 } else {
                     (
-                        lib.verified_attachment_path(&unit_id, &attachment_id)?,
                         a.file_name.clone(),a.sha256.clone(),a.size,
                     )
                 };
                 if let Some(memory)=&memory{memory.match_original(&unit_id,&attachment_id,a,delta_id.as_deref(),&sha256)?;}
-                if probe{
-                    control.check()?;
-                    let runtime=env::var_os("LIT_PDFIUM_PATH").map(PathBuf::from);
-                    let pdf=litshop_pdf::PdfEngine::bind(runtime.as_deref())?;
-                    let actual=pdf.inspect_viewport_source(&path,&sha256,bytes,None)?;
-                    let focus=page.clamp(1,actual.page_count);
-                    let request=litshop_pdf::ViewportPageRequest{page:focus,width:64,embedded_annotations:true,include_text:false};
-                    let batch=pdf.render_viewport_batch(&path,&actual,&[request],64*1024*1024,None,|_,_|control.check())?;
-                    anyhow::ensure!(batch.pages.len()==1&&batch.pages[0].request.page==focus,"Initial PDF page could not be rendered");
-                    control.check()?;
-                }
+                let path=lib.check_pdf_reader_binding(&unit_id,&attachment_id,a.version,delta_id.as_deref(),&sha256,bytes)?;
+                control.check()?;
+                let runtime=env::var_os("LIT_PDFIUM_PATH").map(PathBuf::from);
+                let pdf=litshop_pdf::PdfEngine::bind(runtime.as_deref())?;
+                let cancel=litshop_pdf::ViewportCancellation::from_flag(control.flag());
+                let (focus,batch)=pdf.render_reader_viewport(&path,&sha256,bytes,None,page,width,false,false,Some(&cancel))?;
+                control.check()?;
+                anyhow::ensure!(path==lib.check_pdf_reader_binding(&unit_id,&attachment_id,a.version,delta_id.as_deref(),&sha256,bytes)?,"PDF binding changed during open");
+                let viewport=reader::ViewportReply{source:batch.source.clone(),geometry:batch.pages.iter().map(|p|p.geometry.clone()).collect(),batch,focus,thumbnails:false};
                 let source = reader::Source {
                     unit_id,
                     attachment_id,
@@ -183,9 +190,7 @@ impl Workbench {
                     path,
                     display_name: name,sha256,bytes,
                 };
-                let mut outcome = jobs::Outcome::message(crate::i18n::text("reader-label.reader.rendering"));
-                outcome.reader = Some((source, page));
-                Ok(outcome)
+                Ok(pdf_opened_outcome(source,page,Some(viewport)))
             },
             cx,
         )
@@ -194,6 +199,7 @@ impl Workbench {
         &mut self,
         source: reader::Source,
         page: u32,
+        initial:Option<reader::ViewportReply>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if self.reader_worker.is_none() {
@@ -210,6 +216,11 @@ impl Workbench {
             viewer.zoom_percent = *zoom;
             viewer.restore_fraction=*offset_milli;
             viewer.fit_pending=*fit;viewer.auto_fit=*fit;
+        }
+        let has_initial=initial.is_some();
+        if let Some(viewport)=initial{
+            viewer.accept_viewport(viewport,false)?;
+            viewer.initial_fit_raster=viewer.fit_pending;
         }
         let weak=cx.weak_entity();let open_serial=viewer.open_serial;
         viewer.list.set_scroll_handler(move|event,_,app|{
@@ -234,7 +245,7 @@ impl Workbench {
         // including reopening exactly the same attachment/version.
         self.reader_assistant.clear();
         self.reader = Some(viewer);
-        if !fit_pending{self.request_page(page,cx)?;}
+        if !has_initial&&!fit_pending{self.request_page(page,cx)?;}
         self.finish_reader_open();
         Ok(())
     }
@@ -265,10 +276,11 @@ impl Workbench {
         if (!r.fit_pending&&(!r.auto_fit||r.zoom_percent==desired))
             ||r.loading||r.selection.is_some()||r.region_loading||!self.reader_comment_input.read(cx).value().trim().is_empty(){return;}
         let page=r.visible_page;let fraction=(f32::from(r.list.logical_scroll_top().offset_in_item)/r.page_size(page).1.max(1.)).clamp(0.,1.);
-        let changed=r.zoom_percent!=desired;
+        let old=r.zoom_percent;let changed=old!=desired;
         r.zoom_percent=desired;r.fit_pending=false;
+        let initial_reused=r.reuse_initial_fit(old,desired);
         if changed&&r.pages>0{r.list.reset(r.pages as usize);r.list.scroll_to(gpui::ListOffset{item_ix:(page-1) as usize,offset_in_item:px(fraction*r.page_size(page).1)});}
-        if let Err(e)=self.request_viewport_page(page,false,cx){self.report(Err(e),"");}
+        if !initial_reused{if let Err(e)=self.request_viewport_page(page,false,cx){self.report(Err(e),"");}}
     }
     pub(super) fn submit_reader_page(&mut self,cx:&mut Context<Self>)->Result<()> {
         let pages = self.reader.as_ref().context(crate::i18n::text("reader-label.reader.no-pdf"))?.pages;
@@ -1621,6 +1633,16 @@ impl Workbench {
 #[cfg(test)]
 mod markup_ticket_tests {
     use super::*;
+    #[test]
+    fn verified_pdf_open_does_not_refresh_catalog_or_change_selection(){
+        let source=reader::Source{unit_id:"paper-b".into(),attachment_id:"pdf-b".into(),
+            attachment_version:2,delta_id:None,path:PathBuf::from("paper.pdf"),
+            display_name:"paper.pdf".into(),sha256:"0".repeat(64),bytes:72};
+        let outcome=pdf_opened_outcome(source,4,None);
+        assert!(outcome.skip_refresh&&!outcome.index_changed&&outcome.selected.is_none());
+        let (source,page)=outcome.reader.unwrap();
+        assert_eq!((source.unit_id.as_str(),source.attachment_id.as_str(),page),("paper-b","pdf-b",4));
+    }
     #[test]
     fn exact_committed_comment_is_suppressed_only_until_deferred_reset(){
         let source=reader::Source{unit_id:"unit".into(),attachment_id:"attachment".into(),

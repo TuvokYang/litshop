@@ -348,9 +348,15 @@ impl ProfileChoice{
         match purpose{ReaderAssistantKind::Translation=>self.translate,ReaderAssistantKind::Conversation|ReaderAssistantKind::Summary=>self.assist}
     }
 }
+// A role-specific Settings binding is the only default. Eligibility
+// alone (even a lone profile) is not a user's configured reader model.
+fn configured_reader_profile(profiles:&[ProfileChoice],default_id:Option<&str>,purpose:ReaderAssistantKind)->Option<usize>{
+    let id=default_id?;
+    profiles.iter().position(|p|p.allows(purpose)&&p.id==id)
+}
 struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
 enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction,Option<ReaderAssistantRecord>),Submit(bool),Stop,Shutdown}
-enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Budget(ReaderBudgetStatus),AdmissionDenied(AdmissionDenial),Error}
+enum Event {Profiles(Vec<ProfileChoice>,Option<String>),Launch(LaunchSummary),Prompt(String,Option<String>,Option<String>),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Budget(ReaderBudgetStatus),AdmissionDenied(AdmissionDenial),Error}
 #[derive(Clone,Copy)]
 enum AdmissionDenial{Context,Archive}
 fn report_reader_admission(tx:&mpsc::Sender<Event>,error:&anyhow::Error){
@@ -366,14 +372,17 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
     std::thread::spawn(move||{
         let result=(||->Result<()>{
             let registry=litshop_plugins::agent_profiles::default_registry_path()?;
-            let profiles=AgentRegistry::load(&registry)?.profiles.into_iter().filter_map(|p|{
+            let saved=AgentRegistry::load(&registry)?;
+            let role=if purpose==ReaderAssistantKind::Translation{litshop_plugins::agent_profiles::AgentRoleKind::Translator}else{litshop_plugins::agent_profiles::AgentRoleKind::Assistant};
+            let default_id=saved.reader_default(role).map(|p|p.id.clone());
+            let profiles=saved.profiles.into_iter().filter_map(|p|{
                 let translate=reader_profile_eligible(&p,ReaderAssistantKind::Translation);
                 let assist=reader_profile_eligible(&p,ReaderAssistantKind::Conversation);
                 if !reader_profile_eligible(&p,purpose){return None;}
                 let models=p.config_choices.iter().filter(|c|matches!(c.id.as_str(),"model"|"model_id"|"modelId"|"__litshop_legacy_model")).filter_map(|c|if let ConfigValue::Select(s)=&c.value{Some(s.clone())}else{None}).collect::<Vec<_>>();
                 Some(ProfileChoice{id:p.id,revision:p.revision,name:p.name,model:if models.len()==1{models.into_iter().next()}else{None},translate,assist})
             }).collect::<Vec<_>>();
-            tx.send(Event::Profiles(profiles))?;
+            tx.send(Event::Profiles(profiles,default_id))?;
             let mut runtime=ReaderAssistantRuntime::new(guard.clone())?;
             let mut launch=None::<ReaderAssistantLaunch>;let mut request=None::<ReaderPromptReview>;
             let mut session=None::<uuid::Uuid>;let mut current=None::<ReaderRequestId>;let mut phase=None::<ReaderPhase>;let mut pending_action=None::<ReaderAction>;let mut session_kind=None::<ReaderAssistantKind>;let mut budget=ReaderBudgetStatus::default();
@@ -388,6 +397,8 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                     Command::PrepareLaunch(p,action)=>{
                                         anyhow::ensure!(session.is_none()&&source_current(&root,&selection.source),"Reading source changed");
                                         anyhow::ensure!(action.purpose()==purpose&&p.allows(purpose),"Profile or action does not match this reader window");
+                                        let selected=AgentRegistry::load(&registry)?;
+                                        anyhow::ensure!(selected.reader_default(role).is_some_and(|profile|profile.id==p.id&&profile.revision==p.revision),"Reader default changed in settings");
                                         let l=ReaderAssistantLaunch::prepare(&registry,&p.id,selection.source.clone(),selection.anchor.clone(),selection.text.clone(),action.purpose(),p.model.as_deref())?;
                                         anyhow::ensure!(l.launch().profile().revision==p.revision,"Agent profile changed");
                                         let l=if let Some(record)=retained.as_ref(){l.with_retained_conversation(&litshop_core::LibraryReader::open(&root)?,record,&guard)?}else{l};
@@ -405,6 +416,8 @@ fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<Atom
                                         let l=launch.take().context("Launch review expired")?;
                                         if approved{
                                             anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
+                                            let latest=AgentRegistry::load(&registry)?;
+                                            anyhow::ensure!(latest.reader_default(role).is_some_and(|p|p==l.launch().profile()),"Reader default changed in settings");
                                             let current=live.clone();let scope_root=root.clone();let scope_source=selection.source.clone();
                                             let purpose=l.purpose();
                                             session=Some(runtime.open(l,true,Arc::new(move||current.load(Ordering::Acquire)&&source_current(&scope_root,&scope_source)))?);
@@ -514,9 +527,29 @@ impl Dialog {
         let mut changed=false;
         for _ in 0..128{match self.receiver.try_recv(){
             Ok(event)=>{changed=true;match event{
-                Event::Profiles(rows)=>{self.profiles=rows;self.profiles_loaded=true;self.preparing=false;},
-                Event::Launch(review)=>{self.launch=Some(review);self.preparing=false;},
-                Event::Prompt(p,history,config)=>{self.prompt=Some((p,history,config));self.preparing=false;},
+                Event::Profiles(rows,default_id)=>{
+                    self.profiles=rows;self.profiles_loaded=true;self.preparing=false;
+                    self.selected=configured_reader_profile(&self.profiles,default_id.as_deref(),self.purpose);
+                    if self.purpose==ReaderAssistantKind::Translation&&self.selected.is_some(){self.action(ReaderAssistantKind::Translation,cx);}
+                },
+                Event::Launch(review)=>{
+                    self.launch=Some(review);self.preparing=false;
+                    // Selecting the one-shot translation action is the
+                    // explicit launch consent for this exact saved profile.
+                    // All existing revision/source/executable checks remain.
+                    if self.purpose==ReaderAssistantKind::Translation&&self.active_kind==Some(ReaderAssistantKind::Translation){self.confirm_launch(true,cx);}
+                },
+                Event::Prompt(p,history,config)=>{
+                    self.preparing=false;
+                    if self.purpose==ReaderAssistantKind::Translation{
+                        // One-shot translation may only submit its selected
+                        // text envelope; never approve retained history or
+                        // negotiated configuration disclosure through here.
+                        if self.active_kind!=Some(ReaderAssistantKind::Translation)||history.is_some()||config.is_some(){
+                            self.error=true;let _=self.sender.send(Command::Submit(false));
+                        }else{self.prompt=Some((p,None,None));self.confirm_prompt(true,cx);}
+                    }else{self.prompt=Some((p,history,config));}
+                },
                 Event::Phase(p)=>{self.phase=Some(p);self.preparing=matches!(p,ReaderPhase::Opening|ReaderPhase::Running|ReaderPhase::Closing);if p==ReaderPhase::Closed{self.active_kind=None;}if p==ReaderPhase::Failed{self.error=true;}},
                 Event::Chunk(chunk)=>{if self.stream.len().saturating_add(chunk.len())<=256*1024{self.stream.push_str(&chunk);}},
                 Event::Terminal(t)=>{
@@ -603,7 +636,7 @@ impl Dialog {
             self.pending_record=Some((record,expected));
         }
         let (record,expected)=self.pending_record.as_ref().expect("prepared record").clone();
-        let retained=record.clone();let is_summary=record.key.kind==ReaderAssistantKind::Summary;let source=self.selection.source.clone();let root=self.root.clone();let live=self.live.clone();let guard=self.result_guard.clone();
+        let retained=record.clone();let is_summary=record.key.kind==ReaderAssistantKind::Summary;let is_translation=record.key.kind==ReaderAssistantKind::Translation;let source=self.selection.source.clone();let root=self.root.clone();let live=self.live.clone();let guard=self.result_guard.clone();
         let (tx,rx)=futures::channel::oneshot::channel();
         let started=self.owner.update_entity(cx,move|this,cx|->Result<HistoryStamp>{
             anyhow::ensure!(this.root==root&&this.reader_assistant_current_source().as_ref()==Some(&source),"Reader selection expired");
@@ -632,6 +665,12 @@ impl Dialog {
                     // not open/replace history on another document or after
                     // a newer navigation/close/record selection.
                     if !owner.reader_assistant.current(&stamp,&owner.root,owner.reader_assistant_current_source().as_ref()){return;}
+                    if is_translation{
+                        // Cache quietly. Do not change the layout or switch
+                        // the reader to history on every translation.
+                        if owner.reader_assistant.history_visible{owner.refresh_reader_assistant_history(cx);}
+                        return;
+                    }
                     if let Some(r)=owner.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}else{owner.desktop.inspector_visible=true;}
                     if is_summary{
                         owner.reader_assistant.hide_history();
@@ -658,6 +697,44 @@ fn terminal_already_displayed(record:Option<&ReaderAssistantRecord>,terminal:&Re
     pair[0].role==ReaderAssistantRole::User&&pair[0].text==terminal.user_text&&pair[0].created_at_ms==terminal.admitted_at_ms
         &&pair[1].role==ReaderAssistantRole::Assistant&& &pair[1].text==answer&&pair[1].created_at_ms==terminal.finished_at_ms
 }
+impl Dialog{
+    fn open_reader_settings(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let root=self.root.clone();
+        let tab=if self.purpose==ReaderAssistantKind::Translation{desktop_ui::ServiceTab::Translation}else{desktop_ui::ServiceTab::Agent};
+        if self.owner.on_closed(cx,move|owner,parent,cx|{
+            if owner.root!=root{return;}
+            if let Err(error)=owner.open_service_dialog(tab,parent,cx){owner.report(Err(error),"");cx.notify();}
+        }).is_err(){self.error=true;cx.notify();return;}
+        #[cfg(any(target_os="linux",target_os="freebsd"))]
+        self.owner.return_active_child_focus(window,cx);
+        let live=self.live.clone();let sender=self.sender.clone();
+        window.defer(cx,move|window,cx|{if prepare_reader_dialog_close(window,cx,&live,&sender){window.remove_window();}});
+    }
+    fn translation_card(&self,g:ReaderDialogGeometry,palette:ReaderGlassPalette,cx:&mut Context<Self>)->gpui::Stateful<Div>{
+        let missing=self.profiles_loaded&&self.selected.is_none();
+        let busy=!self.one_shot_finished&&!self.error&&self.admission_denial.is_none()&&!missing;
+        let mut content=div().w(px(g.inner)).flex().flex_col().gap(px(5.));
+        if missing{
+            content=content.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.no-translator-model")))
+                .child(Button::new("reader-translator-settings").xsmall().label(i18n::text("reader.settings.open")).on_click(cx.listener(|this,_,window,cx|this.open_reader_settings(window,cx))));
+        }else if let Some(record)=self.cached.as_ref(){
+            content=content.children(record.messages.iter().filter(|m|m.role==ReaderAssistantRole::Assistant).map(|m|dialog_text(g.inner,palette.ink,m.text.clone())));
+        }else if let Some(t)=self.terminal.as_ref(){
+            if let Some(answer)=t.answer.as_ref(){content=content.child(dialog_text(g.inner,palette.ink,answer.clone()));}
+            if t.disposition!=ReaderDisposition::Completed{content=content.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.incomplete")));}
+        }else if !self.stream.is_empty(){
+            content=content.child(dialog_text(g.inner,palette.ink,self.stream.clone()));
+        }
+        if busy{
+            content=content.child(dialog_secondary(g.inner,palette,i18n::text(if self.phase==Some(ReaderPhase::Running){"reader.assistant.translating"}else{"reader.assistant.translation-sending"})));
+        }
+        if let Some(denial)=self.admission_denial{
+            content=content.child(dialog_secondary(g.inner,palette,i18n::text(match denial{AdmissionDenial::Context=>"reader.assistant.context-budget-denied",AdmissionDenial::Archive=>"reader.assistant.archive-budget-denied"})));
+        }
+        if self.error{content=content.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.unavailable")));}
+        div().id("reader-translation-result").w_full().flex_1().min_h_0().overflow_y_scroll().px(px(g.padding)).py(px(6.)).child(content)
+    }
+}
 impl Render for Dialog{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let g=reader_dialog_geometry(f32::from(window.viewport_size().width));
@@ -669,6 +746,18 @@ impl Render for Dialog{
         let frosted=gpui::linear_gradient(135.,
             gpui::linear_color_stop(gpui::rgba(palette.top),0.),
             gpui::linear_color_stop(gpui::rgba(palette.bottom),1.));
+        if self.purpose==ReaderAssistantKind::Translation{
+            return div().id("reader-translation-dialog").size_full().min_w_0().min_h_0().flex().flex_col().bg(frosted)
+                .track_focus(&self.focus).tab_index(0)
+                .on_key_down(cx.listener(|this,event:&gpui::KeyDownEvent,window,cx|{
+                    if event.keystroke.key=="escape"&&!event.keystroke.modifiers.modified()&&this.focus.is_focused(window)&&!window.default_prevented(){
+                        let live=this.live.clone();let sender=this.sender.clone();
+                        window.defer(cx,move|window,cx|{if prepare_reader_dialog_close(window,cx,&live,&sender){window.remove_window();}});
+                        window.prevent_default();cx.stop_propagation();
+                    }
+                }))
+                .child(self.translation_card(g,palette,cx)).into_any_element();
+        }
         let busy=self.preparing||self.saving;
         let selection_width=(g.inner-12.).max(1.);
         let mut body=div().w(px(g.width)).min_w(px(g.width)).max_w(px(g.width)).flex_shrink_0()
@@ -678,16 +767,11 @@ impl Render for Dialog{
                 .child(dialog_secondary(selection_width,palette,self.selection.text.clone()).text_color(gpui::rgb(palette.ink))));
         if !self.one_shot_finished&&(self.phase.is_none()||self.phase==Some(ReaderPhase::Closed)){
             if self.continuing{body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.continue-policy")));}
-            if let Some(key)=missing_reader_model_key(self.purpose,self.profiles_loaded,self.profiles.len()){
-                body=body.child(dialog_secondary(g.inner,palette,i18n::text(key)).text_color(gpui::rgb(palette.ink)));
+            if self.profiles_loaded&&self.selected.is_none(){
+                body=body.child(dialog_secondary(g.inner,palette,i18n::text("reader.assistant.no-assistant-model")))
+                    .child(Button::new("reader-assistant-settings").xsmall().label(i18n::text("reader.settings.open")).on_click(cx.listener(|this,_,window,cx|this.open_reader_settings(window,cx))));
             }
-            body=body.children(self.profiles.iter().enumerate().map(|(i,p)|{
-                div().id(("reader-assistant-profile",i)).w(px(g.inner)).min_w(px(g.inner)).max_w(px(g.inner)).h(px(24.)).flex_shrink_0().px(px(6.)).flex().items_center().gap(px(5.)).rounded_sm()
-                    .when(self.selected==Some(i),|d|d.bg(gpui::rgba(palette.selected))).hover(|d|d.bg(gpui::rgba(palette.hover)))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(gpui::rgb(palette.ink)).child(p.name.clone()))
-                    .children(p.model.as_ref().map(|m|div().min_w_0().max_w(px(80.)).text_size(px(11.)).text_color(gpui::rgb(palette.secondary)).truncate().child(m.clone())))
-                    .when(!busy&&self.launch.is_none(),|d|d.cursor_pointer().on_click(cx.listener(move|this,_,_,cx|{this.selected=Some(i);cx.notify();})))
-            }));
+
         }
         // The persistent conversation is the committed local record, not
         // the transient current terminal. Keep it visible across the next
@@ -762,8 +846,9 @@ impl Render for Dialog{
             // independent summary action never inherits either input.
             let purpose=self.purpose;
             let action=if running{
-                Some(Button::new("reader-assistant-stop").xsmall().h(px(24.)).w(px(g.action))
-                    .label(i18n::compact("reader.assistant.stop"))
+                Some(Button::new("reader-assistant-stop").xsmall().h(px(24.)).w(px(if purpose==ReaderAssistantKind::Conversation{26.}else{g.action}))
+                    .when(purpose==ReaderAssistantKind::Conversation,|b|b.child(ds::icon("pause",ds::INK,16.)))
+                    .when(purpose!=ReaderAssistantKind::Conversation,|b|b.label(i18n::compact("reader.assistant.stop")))
                     .on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);})) )
             }else if !self.one_shot_finished{
                 let (id,label)=match purpose{
@@ -771,8 +856,10 @@ impl Render for Dialog{
                     ReaderAssistantKind::Conversation=>("reader-assistant-chat","reader.assistant.chat"),
                     ReaderAssistantKind::Summary=>("reader-assistant-summarize","reader.assistant.summarize"),
                 };
-                Some(Button::new(id).xsmall().h(px(24.)).w(px(if purpose==ReaderAssistantKind::Summary{g.inner.min(126.)}else{g.action}))
-                    .disabled(!enable_action).label(i18n::compact(label)).on_click(cx.listener(move|this,_,_,cx|this.action(purpose,cx))))
+                Some(Button::new(id).xsmall().h(px(24.)).w(px(if purpose==ReaderAssistantKind::Summary{g.inner.min(126.)}else if purpose==ReaderAssistantKind::Conversation{26.}else{g.action}))
+                    .disabled(!enable_action)
+                    .when(purpose==ReaderAssistantKind::Conversation,|b|b.child(ds::icon("send",ds::INK,16.)))
+                    .when(purpose!=ReaderAssistantKind::Conversation,|b|b.label(i18n::compact(label))).on_click(cx.listener(move|this,_,_,cx|this.action(purpose,cx))))
             }else{None};
             match purpose{
                 ReaderAssistantKind::Translation=>{
@@ -793,10 +880,14 @@ impl Render for Dialog{
                     };
                     footer.child(div().w(px(g.inner)).min_w_0().flex().items_center().gap(px(g.gap)).child(language).children(action))
                 }
-                ReaderAssistantKind::Conversation=>footer.child(div().w(px(g.inner)).min_w_0().flex().items_center().gap(px(g.gap))
-                    .children(self.question.as_ref().map(|question|div().w(px(g.question)).flex_shrink_0().min_w_0()
-                        .child(Input::new(question).xsmall().h(px(24.)).text_size(px(11.5)).disabled(!enable_action))))
-                    .children(action)),
+                ReaderAssistantKind::Conversation=>{
+                    let can_type=self.selected.is_some()||!self.profiles_loaded;
+                    if let Some(question)=self.question.as_ref().filter(|_|can_type){
+                        let mut input=Input::new(question).xsmall().h(px(26.)).text_size(px(11.5));
+                        if let Some(button)=action{input=input.suffix(button);}
+                        footer.child(div().w(px(g.inner)).min_w_0().child(input))
+                    }else{div()}
+                },
                 ReaderAssistantKind::Summary=>if let Some(action)=action{
                     footer.child(div().w(px(g.inner)).min_w_0().flex().items_center().justify_end().child(action))
                 }else{div()},
@@ -818,13 +909,24 @@ impl Render for Dialog{
                 window.prevent_default();cx.stop_propagation();
             }))
             .child(div().id("reader-assistant-dialog-body").w(px(g.width)).min_w(px(g.width)).max_w(px(g.width)).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().child(body))
-            .child(footer)
+            .child(footer).into_any_element()
     }
 }
 
 #[cfg(test)]
 mod compact_reader_dialog_tests{
     use super::*;
+    #[test]
+    fn reader_role_requires_explicit_default_and_never_selects_another_role(){
+        let profile=|id:&str,translate:bool|ProfileChoice{id:id.into(),revision:1,name:id.into(),model:Some("model".into()),translate,assist:true};
+        let rows=[profile("assistant",false),profile("translator",true)];
+        let tr=ReaderAssistantKind::Translation;let assistant=ReaderAssistantKind::Conversation;
+        assert_eq!(configured_reader_profile(&rows,None,tr),None);
+        assert_eq!(configured_reader_profile(&rows,Some("assistant"),tr),None);
+        assert_eq!(configured_reader_profile(&rows,Some("translator"),tr),Some(1));
+        assert_eq!(configured_reader_profile(&rows,Some("assistant"),assistant),Some(0));
+        assert_eq!(configured_reader_profile(&rows[1..],None,tr),None);
+    }
     #[test]
     fn missing_model_notice_requires_loaded_empty_role_candidates(){
         for purpose in [ReaderAssistantKind::Translation,ReaderAssistantKind::Conversation,ReaderAssistantKind::Summary]{

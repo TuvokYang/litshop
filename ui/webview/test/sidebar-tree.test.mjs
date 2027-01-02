@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import {projectSidebarTaskRows,researchSidebarRenderKey,sidebarSectionSplit,sidebarVisualDepth,sidebarMeasuredWidth,sidebarWidthRange} from '../dist/sidebar-tree.js';
 
 const rows=[
@@ -69,4 +70,16 @@ test('sidebar key uses visible exact identities, not unrelated poll observations
  assert.notEqual(researchSidebarRenderKey({...state,progress:{...state.progress,tasks:[{...task,parentId:'other'}]}}),key);
  assert.notEqual(researchSidebarRenderKey({...state,collapsed:new Set(['t'])}),key);
  assert.notEqual(researchSidebarRenderKey({...state,chatPage:{...state.chatPage,chats:[{...state.chatPage.chats[0],revision:'2'}]}}),key);
+});
+
+test('tree focus removes rectangular outlines without changing selected fill or caret hover',async()=>{
+ const css=await readFile(new URL('../dist/browser.css',import.meta.url),'utf8');
+ for(const selector of ['.browser-sidebar .browser-tree-section-toggle','.browser-sidebar .browser-tree-row','.browser-sidebar .browser-all-library','.browser-sidebar .browser-chat-row']){
+  const rule=css.split('}').find(r=>r.includes(selector+':focus-visible')&&r.includes('outline:none'));
+  assert(rule,selector);
+  assert.match(rule,/outline:none/);
+ }
+ assert.match(css,/\.browser-tree-node>\.browser-tree-toggle:focus-visible\{outline:none;box-shadow:inset 0 -1px var\(--muted\)\}/);
+ assert.match(css,/\.browser-tree-node\.selected,\.browser-sidebar \.browser-tree-row\.selected,\.browser-sidebar \.browser-all-library\.selected\{background:var\(--selected\)\}/);
+ assert.match(css,/\.browser-sidebar \.browser-tree-row:focus-visible \.browser-row-title/);assert.match(css,/text-decoration:underline;text-underline-offset:2px/);
 });

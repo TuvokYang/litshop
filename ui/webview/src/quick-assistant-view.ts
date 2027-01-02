@@ -65,7 +65,7 @@ export class QuickAssistantView {
   input.rows=2;input.maxLength=64*1024;
   input.setAttribute('aria-label',this.label('输入消息','Enter message'));
   input.placeholder=this.label('问点什么…','Ask something…');
-  input.value=this.state.draft;input.readOnly=s.phase!=='ready'||this.state.waiting;
+  input.value=this.state.draft;input.readOnly=!this.state.canEdit;
   const actions=el('div','qa-actions');
   const refs=this.control('at-sign',this.label('引用','Reference')+(s.selection?' '+s.selection.references:''),'reference',s);
   const attach=this.control('add',this.label('添加附件','Attach')+(s.selection?' '+s.selection.attachments:''),'attach',s);
@@ -78,8 +78,9 @@ export class QuickAssistantView {
   const send=this.control(op,this.label(s.canStop?'暂停':'发送',s.canStop?'Stop':'Send'),op,s);
   input.oninput=()=>{if(this.state.snapshot!==s)return;this.state.setDraft(input.value);send.disabled=!this.state.can(op);};
   input.onkeydown=e=>{if(this.state.snapshot===s&&!e.isComposing&&(e.ctrlKey||e.metaKey)&&e.key==='Enter'&&this.state.can('send')){e.preventDefault();this.state.request('send');this.render();}};
-  actions.append(refs,attach,fresh,spacer,context,send);
-  composer.append(input,actions);
+  const inputBox=el('div','qa-input-box');inputBox.append(input,send);
+  actions.append(refs,attach,fresh,spacer,context);
+  composer.append(inputBox,actions);
   this.root.replaceChildren(header,history,composer);
   if(focused&&!input.readOnly){input.focus({preventScroll:true});if(range)input.setSelectionRange(...range);}
   history.scrollTop=nearBottom?history.scrollHeight:scroll;

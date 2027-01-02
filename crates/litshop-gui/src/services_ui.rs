@@ -14,6 +14,55 @@ pub(super) fn pref_group(title: &'static str) -> Div {
 pub(super) fn pref_button(id:impl Into<ElementId>,text:crate::i18n::ActionText)->Stateful<Div>{
     button(id,text).h(px(crate::design_system::CONTROL_HEIGHT)).min_w(px(56.)).flex_shrink_0().flex().items_center().justify_center().px_3().py_0().text_color(rgb(INK)).rounded_sm()
 }
+fn reader_default_role(tab:crate::desktop_ui::ServiceTab)->litshop_plugins::agent_profiles::AgentRoleKind{
+    use litshop_plugins::agent_profiles::AgentRoleKind;
+    if tab==crate::desktop_ui::ServiceTab::Translation{AgentRoleKind::Translator}else{AgentRoleKind::Assistant}
+}
+fn reader_model_label(profile:&litshop_plugins::agent_profiles::AgentProfile)->String{
+    let (_,model)=litshop_plugins::agent_settings_projection::saved_model_choice(profile);
+    let name=display_untrusted(&profile.name,160);
+    match model.filter(|m|litshop_plugins::agent_settings_projection::public_model_label(m)){
+        Some(model)=>format!("{name} · {model}"),None=>name,
+    }
+}
+impl Workbench{
+    fn render_reader_model_setting(&self,tab:crate::desktop_ui::ServiceTab,cx:&mut Context<Self>)->Div{
+        use litshop_plugins::agent_profiles::{AgentRegistry,default_registry_path};
+        use gpui_component::{button::Button,menu::{DropdownMenu,PopupMenuItem},Sizable};
+        let role=reader_default_role(tab);
+        let t=crate::i18n::text;
+        let mut group=pref_group(t("reader.settings.default-model"));
+        let Ok(registry)=default_registry_path().and_then(|path|AgentRegistry::load(&path))else{return group.child(muted(t("reader.assistant.unavailable")))};
+        let choices=registry.profiles.iter().filter(|p|p.reader_role_eligible(role)).map(|p|(p.id.clone(),p.revision,reader_model_label(p))).collect::<Vec<_>>();
+        let default=registry.reader_default(role).map(reader_model_label).unwrap_or_else(||t("reader.settings.unconfigured").to_owned());
+        let weak=cx.weak_entity();let clear=weak.clone();
+        group=group.child(Button::new("reader-default-model").small().label(default).dropdown_menu(move|mut menu,_,_|{
+            let clear=clear.clone();
+            menu=menu.item(PopupMenuItem::new(t("reader.settings.unconfigured")).on_click(move|_,_,cx|{let _=clear.update(cx,|this,cx|this.change_reader_default(role,None,cx));}));
+            for (id,revision,label) in &choices{
+                let id=id.clone();let rev=*revision;let weak=weak.clone();
+                menu=menu.item(PopupMenuItem::new(label.clone()).on_click(move|_,_,cx|{let _=weak.update(cx,|this,cx|this.change_reader_default(role,Some((id.clone(),rev)),cx));}));
+            }
+            menu
+        }));
+        if registry.profiles.iter().all(|p|!p.reader_role_eligible(role)){
+            group=group.child(muted(t("reader.settings.no-models")));
+        }
+        group
+    }
+    fn change_reader_default(&mut self,role:litshop_plugins::agent_profiles::AgentRoleKind,choice:Option<(String,u64)>,cx:&mut Context<Self>){
+        use litshop_plugins::agent_profiles::{AgentRegistry,default_registry_path};
+        let result=(||->Result<()>{
+            let path=default_registry_path()?;let mut registry=AgentRegistry::load(&path)?;
+            if let Some((id,rev))=choice.as_ref(){
+                anyhow::ensure!(registry.profiles.iter().any(|p|&p.id==id&&p.revision==*rev),"Model configuration changed");
+            }
+            registry.set_reader_default(role,choice.as_ref().map(|(id,_)|id.as_str()))?;
+            registry.save(&path)
+        })();
+        self.report(result,crate::i18n::text("reader.settings.saved"));cx.notify();
+    }
+}
 pub(super) fn adaptive_chunk_summary(report:&litshop_sync::DirectoryChunkAdaptation)->Option<String>{
     let ceiling=report.learned_chunk_ceiling?;
     let mib=ceiling as f64/(1024.*1024.);
@@ -1975,6 +2024,7 @@ impl Workbench {
                 ServiceTab::Plugins=>crate::i18n::text("text.plugins"),
                 ServiceTab::Citations=>crate::i18n::text("text.citations"),
                 ServiceTab::Capture=>crate::i18n::text("text.capture-tools"),
+                ServiceTab::Translation=>crate::i18n::text("reader.assistant.translate"),
                 ServiceTab::Agent=>crate::i18n::text("text.ai-assistant")})))
             .children((tab==ServiceTab::General).then(||pref_group(crate::i18n::text("settings-general"))
                 .child(div().flex().items_center().gap_3().child(muted(crate::i18n::text("settings-language"))).child(locale_menu))
@@ -2090,16 +2140,9 @@ impl Workbench {
                 .children((!s.feed_preview.is_empty()).then(||div().flex().flex_col().gap_1().child(muted(crate::i18n::format_text("dynamic.import.preview",&[("count",format!("{}",s.feed_preview.len()))])))
                     .children(s.feed_preview.iter().take(5).map(|entry|muted(entry.title.clone())))
                     .child(pref_button("feed-import",crate::i18n::action("feed-import")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.import_feed_preview(cx){this.report(Err(e),"");}cx.notify();})))))))
-            .children((tab==ServiceTab::Agent).then(||pref_group(crate::i18n::text("agent.config"))
-                .child(div().flex().gap_2()
-                    .child(pref_button("agent-settings-open",crate::i18n::action("agent.config")).on_click(cx.listener(|this,_,window,cx|{
-                        if let Err(e)=crate::agent_ui::open_agent_config_owned(this.root.clone(),window,cx){this.report(Err(e),"");}cx.notify();
-                    })))
-                    .child(pref_button("agent-window-open",crate::i18n::action("agent.workspace")).on_click(cx.listener(|this,_,_,cx|{
-                        if let Err(e)=crate::agent_ui::open_agent_window_with_control(false,String::new(),this.root.clone(),this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();
-                    }))))))
-            .children((!s.output.is_empty() && tab!=ServiceTab::Agent && tab!=ServiceTab::Citations && tab!=ServiceTab::Security).then(||ds::action("service-report-toggle",if s.output_open{"chevron-down"}else{"chevron-right"},crate::i18n::action("service-report-toggle"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{this.services.output_open=!this.services.output_open;cx.notify();}))))
-            .children((!s.output.is_empty() && (s.output_open || tab==ServiceTab::Citations) && tab!=ServiceTab::Security).then(||card().child(heading(crate::i18n::text("item-type.report")))
+            .children(matches!(tab,ServiceTab::Translation|ServiceTab::Agent).then(||self.render_reader_model_setting(tab,cx)))
+            .children((!s.output.is_empty() && !matches!(tab,ServiceTab::Agent|ServiceTab::Translation) && tab!=ServiceTab::Citations && tab!=ServiceTab::Security).then(||ds::action("service-report-toggle",if s.output_open{"chevron-down"}else{"chevron-right"},crate::i18n::action("service-report-toggle"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{this.services.output_open=!this.services.output_open;cx.notify();}))))
+            .children((!s.output.is_empty() && (s.output_open || tab==ServiceTab::Citations) && !matches!(tab,ServiceTab::Security|ServiceTab::Agent|ServiceTab::Translation)).then(||card().child(heading(crate::i18n::text("item-type.report")))
                 .child(div().id("service-output").max_h(px(400.)).overflow_y_scroll().child(s.output.clone()))
                 .child(div().flex().gap_1()
                     .child(pref_button("copy-service-output",crate::i18n::action("copy-service-output")).on_click(cx.listener(|this,_,_,cx|{
