@@ -9,7 +9,7 @@
  @if(vm.module==='models'){
   @for(profile of vm.profiles;track profile.id){<details litSettingsProfile [profile]="profile"></details>}
   @if(vm.empty){<p class="agent-settings-muted agent-settings-empty">{{vm.empty}}</p>}
-  @if(vm.add;as add){<button litIconButton [iconSrc]="vm.addIcon" iconClass="agent-settings-icon" [label]="add.label" class="agent-settings-button agent-settings-add" [disabled]="add.disabled" (click)="store.dispatch(add.action,$event)"></button>}
+  @if(vm.add;as add){<button litIconButton [iconSrc]="vm.addIcon" iconClass="agent-settings-icon" [label]="add.label" class="agent-settings-button agent-settings-add" [disabled]="add.disabled" (click)="store.openAdd(add.action,$event)"></button>}
   @if(vm.bindings;as bindings){<details class="agent-settings-section"><summary>{{vm.t.roles}}</summary><div class="agent-binding-list">@for(binding of bindings;track binding.id){<div class="agent-binding-row"><span class="agent-role-tag">{{binding.role}}</span><span>{{binding.name}}</span>@if(binding.preferred){<small>{{binding.preferred}}</small>}@if(binding.unavailable){<small class="agent-settings-muted">{{binding.unavailable}}</small>}</div>}</div></details>}
   @if(vm.showPolicy){<details class="agent-settings-section"><summary>{{vm.t.policy}}</summary><div class="agent-policy-body">
     @if(vm.policy;as policy){<table class="agent-policy-table"><thead><tr><th></th><th>{{vm.t.inside}}</th><th>{{vm.t.outside}}</th><th>{{vm.t.mode}}</th></tr></thead><tbody>
@@ -17,11 +17,10 @@
     <td>@if(row.mode;as mode){<select class="agent-policy-mode" [attr.aria-label]="mode.label" [disabled]="mode.disabled" [ngModel]="mode.value" (ngModelChange)="store.setPolicyMode(mode,$event)" (change)="restoreSelect($event,mode.value)">@for(option of mode.options;track option.value){<option [value]="option.value" [disabled]="option.disabled">{{option.label}}</option>}</select>}</td></tr>}
     </tbody></table>}@else{<small class="agent-settings-muted">{{vm.t.unavailable}}</small>}
   </div></details>}
- }@else if(vm.mcpPresets;as presets){
-  <div class="agent-resource-list">
-   @for(row of presets.rows;track $index){<div class="agent-resource-row"><span>{{row.name}}</span><small class="agent-settings-muted">{{row.status}}</small></div>}
-   @empty{<small class="agent-settings-muted">{{presets.empty}}</small>}
-  </div>
+ }@else if(vm.module==='mcp'&&(vm.mcpPresets||vm.mcpManager)){
+  @if(vm.mcpManager;as manage){<div class="agent-settings-actions"><button type="button" class="agent-settings-button" [disabled]="manage.disabled" (click)="store.dispatch(manage.action,$event)">{{manage.label}}</button></div>}
+  @if(vm.mcpPresets;as presets){<div class="agent-resource-list">@for(row of presets.rows;track $index){<div class="agent-resource-row"><span>{{row.name}}</span><small class="agent-settings-muted">{{row.status}}</small></div>}@empty{<small class="agent-settings-muted">{{presets.empty}}</small>}</div>}
+  @else{<small class="agent-settings-muted">{{vm.t.unavailable}}</small>}
  }@else if(vm.rules;as rules){
   <div class="agent-resource-list">@for(layer of rules;track layer.key){<section class="agent-resource-group"><h4>{{layer.label}}</h4><small class="agent-settings-muted">{{layer.info}}</small>@for(rule of layer.rules;track $index){<div class="agent-resource-row"><div class="agent-rule-text">{{rule}}</div></div>}</section>}</div>
  }@else{
@@ -34,3 +33,4 @@
  <div class="agent-settings-actions">@for(option of pending.options;track $index){<button type="button" class="agent-settings-button" [disabled]="option.disabled" (click)="store.dispatch(option.action)">{{option.label}}</button>}</div></section>}
  </div></div>
 </section>
+@if(vm.addAgent;as picker){<lit-add-agent-modal [view]="picker" (dismiss)="store.dismissAdd()" (select)="store.chooseAdd($event)"></lit-add-agent-modal>}

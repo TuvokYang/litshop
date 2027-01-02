@@ -2729,6 +2729,11 @@ pub(super) fn open_floating_agent_window_with_control(source:String,library_root
 }
 pub(super) fn open_agent_config(library_root:PathBuf,cx:&mut App)->Result<()>{open_window(false,String::new(),library_root,true,None,None,None,ResearchContext::default(),cx)}
 pub(super) fn open_agent_add_owned(library_root:PathBuf,parent:&mut Window,cx:&mut Context<AgentWindow>)->Result<()>{
+    open_agent_add_owned_preset(library_root,None,parent,cx)
+}
+/// This is a preselection of the existing actual Add form, not an approval
+/// to test, install, authenticate, persist or execute the selected program.
+pub(super) fn open_agent_add_owned_preset(library_root:PathBuf,preset:Option<litshop_plugins::agent_catalog::AgentKind>,parent:&mut Window,cx:&mut Context<AgentWindow>)->Result<()>{
     // Real modal frame, with a parent input shield/focus restoration. The
     // child has its own form/entity; the underlying chat is never rendered as settings.
     let spec=crate::owned_dialog::DialogSpec::new(i18n::text("agent.add-agent"),560.,335.).min_size(400.,300.);
@@ -2746,7 +2751,9 @@ pub(super) fn open_agent_add_owned(library_root:PathBuf,parent:&mut Window,cx:&m
             })();parent.report(r,cx);
         }){v.error=Some(format!("{e:#}"));}
 
-        v.embedded=true;v.add_profile_dialog=true;v.reset_profile_form(None,window,cx);v.bind_picker_path_detection(cx);
+        v.embedded=true;v.add_profile_dialog=true;
+        if let Some(kind)=preset{v.select_picker_kind(kind,window,cx);}
+        else{v.reset_profile_form(None,window,cx);v.bind_picker_path_detection(cx);}
         let weak=cx.weak_entity();
         window.on_window_should_close(cx,move|window,cx|
             weak.update(cx,|v,cx|v.may_close_add_owned(window,cx))

@@ -18,7 +18,7 @@ const bindingToken=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{64}$
 const uuid4=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
 const revision=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
 const actualActivation=(event:Event):boolean=>event instanceof Event&&event.type==='click'&&event.isTrusted===true;
-const nativeCommands=new Set(['add_profile','edit_profile','delete_profile','set_role','apply_profile_defaults','apply_profile_configuration','review_profile_probe']);
+const nativeCommands=new Set(['add_profile','add_profile_preset','open_mcp_manager','edit_profile','delete_profile','set_role','apply_profile_defaults','apply_profile_configuration','review_profile_probe']);
 type Pending=Readonly<{viewId:string;requestId:string;revision:number}> & (
  {kind:'form'}|{kind:'defaults';profileRevision:number}
 );
@@ -119,8 +119,8 @@ export class NativeSettingsWindowOwner{
   const current=this.state(),binding=this.binding;
   if(this.disposed||!this.currentDocument()||!this.trusted(activation)||!binding||!current||this.phaseState()!=='ready'||this.pending||shownEpoch!==this.epoch()||!uuid4(raw?.requestId)||this.seenRequests.has(raw.requestId)||this.seenRequests.size>=256)return false;
   const defaults=matchNativeDefaults(current,raw);
-  const command=defaults??matchNativeProbe(current,raw)??matchSettingsIntent(current,raw,true);
-  if(!command||!nativeCommands.has(command.kind)||command.kind==='add_profile'&&(current.profiles?.length??64)>=64)return false;
+  const command=defaults??matchNativeProbe(current,raw)??matchSettingsIntent(current,raw,true,true);
+  if(!command||!nativeCommands.has(command.kind)||(command.kind==='add_profile'||command.kind==='add_profile_preset')&&(current.profiles?.length??64)>=64)return false;
   // Only the closed native form request or bounded local budget/roles
   // draft. No provider config, path, event, scope or save authority travels.
   const intent:WireIntent={version:1,type:'agent.settings.review',viewId:current.viewId,expectedRevision:current.revision,requestId:raw.requestId,command:{...command}};

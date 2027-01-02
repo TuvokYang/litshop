@@ -78,7 +78,13 @@ export function validOwnerRuleText(v:unknown):v is string{
 }
 /** A saved outbound device preset is not connected, enabled, authorized or applied. */
 export interface SavedMcpPreset {name:string;kind:'outbound';state:'saved'}
+export const addAgentPresets=['codex','antigravity','gemini','opencode','custom'] as const;
+export type AddAgentPreset=typeof addAgentPresets[number];
+export type AddAgentStatus='found'|'missing'|'scanning'|'unsupported'|'unavailable'|'manual';
+export interface AddAgentChoice{preset:AddAgentPreset;status:AddAgentStatus}
 export interface SettingsSnapshot {
+  addAgentChoices?:AddAgentChoice[];
+  nativeMcpManager?:true;
   mcpPresets?:SavedMcpPreset[];
   ownerRules?:OwnerRuleLayer[];
   version:1;viewId:string;revision:number;locale:'zh-CN'|'en-US';scope?:ScopeIdentity;
@@ -94,6 +100,8 @@ export interface PermissionReview {
 }
 export type SettingsCommand=
  |{kind:'add_profile'}
+ |{kind:'add_profile_preset';preset:AddAgentPreset}
+ |{kind:'open_mcp_manager'}
  |{kind:'edit_profile'|'delete_profile';profileId:string;profileRevision:number}
  |{kind:'set_role';profileId:string;profileRevision:number;role:AgentRole;enabled:boolean}
  |{kind:'set_workspace_policy';operation:PolicyOperation;scope:'inside'|'outside';enabled:boolean}
@@ -197,9 +205,14 @@ function savedMcpPreset(value:unknown):value is SavedMcpPreset{
   !/[\\/\p{Cc}\p{Cs}\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/u.test(name)&&
   !['bearer ','authorization:','-----begin','password=','password:','secret=','secret:','api_key=','apikey=','api key:','access_token=','refresh_token=','token=','token:','sk-','ghp_','github_pat_','eyj','x-amz-signature'].some(prefix=>lower.includes(prefix));
 }
-export function decodeAgentSettings(value:unknown,ownerChannel:boolean):SettingsSnapshot|undefined {
-  if(!only(value,['version','viewId','revision','locale','scope','profiles','roleBindings','resources','workspacePolicy','capabilities','pending','ownerRules','mcpPresets'])||value.version!==1||!id(value.viewId)||!pos(value.revision)||!one(value.locale,['zh-CN','en-US'])||!opt(value.scope,identity)||!opt(value.profiles,x=>rows(x,64,profile,'id'))||!opt(value.roleBindings,x=>rows(x,256,roleBinding,'id'))||!opt(value.resources,x=>rows(x,1536,resource,'id'))||!opt(value.workspacePolicy,x=>rows(x,6,workspace,'operation'))||!only(value.capabilities,capabilityKeys)||!capabilityKeys.every(k=>bool((value.capabilities as Record<string,unknown>)[k]))||!opt(value.pending,pending)||value.ownerRules!==undefined&&(!ownerChannel||!rows(value.ownerRules,3,validOwnerRuleLayer,'level')))return;
+export function decodeAgentSettings(value:unknown,ownerChannel:boolean,nativeForm=false):SettingsSnapshot|undefined {
+  if(!only(value,['version','viewId','revision','locale','scope','profiles','roleBindings','resources','workspacePolicy','capabilities','pending','ownerRules','mcpPresets','addAgentChoices','nativeMcpManager'])||value.version!==1||!id(value.viewId)||!pos(value.revision)||!one(value.locale,['zh-CN','en-US'])||!opt(value.scope,identity)||!opt(value.profiles,x=>rows(x,64,profile,'id'))||!opt(value.roleBindings,x=>rows(x,256,roleBinding,'id'))||!opt(value.resources,x=>rows(x,1536,resource,'id'))||!opt(value.workspacePolicy,x=>rows(x,6,workspace,'operation'))||!only(value.capabilities,capabilityKeys)||!capabilityKeys.every(k=>bool((value.capabilities as Record<string,unknown>)[k]))||!opt(value.pending,pending)||value.ownerRules!==undefined&&(!ownerChannel||!rows(value.ownerRules,3,validOwnerRuleLayer,'level')))return;
   const s=value as unknown as SettingsSnapshot,c=s.capabilities;
+  if(Object.hasOwn(value,'nativeMcpManager')&&(!ownerChannel||!nativeForm||value.nativeMcpManager!==true||s.scope!==undefined))return;
+  if(value.addAgentChoices!==undefined&&(!ownerChannel||!nativeForm||s.scope!==undefined||!c.addProfile||
+    !rows(value.addAgentChoices,5,x=>only(x,['preset','status'])&&one(x.preset,addAgentPresets)&&
+     (x.preset==='custom'?x.status==='manual':one(x.status,['found','missing','scanning','unsupported','unavailable'] as const)),'preset')||
+    (value.addAgentChoices as unknown[]).length!==5))return;
   // Saved device-global rows have no task/workspace scope or action flags.
   // Equal names can represent distinct saved presets; never invent IDs.
   if(value.mcpPresets!==undefined&&(!ownerChannel||s.scope!==undefined||!list(value.mcpPresets,64,savedMcpPreset)))return;
@@ -216,7 +229,7 @@ export function decodeAgentSettings(value:unknown,ownerChannel:boolean):Settings
 /** Device-global owner read only. Never infer project/task configuration,
  * a pending permission review, workspace authority or an MCP grant here. */
 export function decodeNativeAgentSettingsOwnerSnapshot(raw:unknown):SettingsSnapshot|undefined{
- const s=decodeAgentSettings(raw,true);
+ const s=decodeAgentSettings(raw,true,true);
  if(!s||!s.profiles||s.scope!==undefined||s.roleBindings!==undefined||s.workspacePolicy!==undefined||s.pending!==undefined||
     s.capabilities.editResource||s.capabilities.editWorkspacePolicy||s.capabilities.reviewPending||
     s.resources?.some(r=>r.level!=='global'||(r.module!=='skills'&&r.module!=='workflows')||r.editable||r.applied!==undefined)||
@@ -225,7 +238,7 @@ export function decodeNativeAgentSettingsOwnerSnapshot(raw:unknown):SettingsSnap
 }
 export function decodeNativeAgentSettingsReadOnlySnapshot(raw:unknown):SettingsSnapshot|undefined{
  const next=decodeNativeAgentSettingsOwnerSnapshot(raw);
- return next&&Object.values(next.capabilities).every(value=>value===false)?next:undefined;
+ return next&&next.nativeMcpManager===undefined&&next.addAgentChoices===undefined&&Object.values(next.capabilities).every(value=>value===false)?next:undefined;
 }
 const sameIdentity=(a:ScopeIdentity|undefined,b:ScopeIdentity|undefined)=>
   a===undefined?b===undefined:b!==undefined&&a.projectId===b.projectId&&a.generation===b.generation&&a.workspaceId===b.workspaceId&&a.taskId===b.taskId&&a.taskRevision===b.taskRevision;
@@ -233,10 +246,12 @@ const sameIdentity=(a:ScopeIdentity|undefined,b:ScopeIdentity|undefined)=>
  * validates view/session identity and current registry/role/workspace scope,
  * prepares an exact effect, confirms with owner and commits if authorized.
  * A blocked command can never fall back to a direct network or file API. */
-export function matchSettingsIntent(s:SettingsSnapshot,value:unknown,ownerChannel:boolean):SettingsCommand|undefined {
+export function matchSettingsIntent(s:SettingsSnapshot,value:unknown,ownerChannel:boolean,nativeForm=false):SettingsCommand|undefined {
   if(!ownerChannel||!only(value,['version','type','viewId','expectedRevision','scope','requestId','command'])||value.version!==1||value.type!=='agent.settings.review'||value.viewId!==s.viewId||value.expectedRevision!==s.revision||!id(value.requestId)||!opt(value.scope,identity)||!sameIdentity(s.scope,value.scope as ScopeIdentity|undefined)||!record(value.command))return;
   const c=value.command,cap=s.capabilities;
   if(c.kind==='add_profile'&&cap.addProfile&&only(c,['kind']))return c as SettingsCommand;
+  if(c.kind==='add_profile_preset'&&nativeForm&&cap.addProfile&&s.scope===undefined&&only(c,['kind','preset'])&&s.addAgentChoices?.some(x=>x.preset===c.preset))return c as SettingsCommand;
+  if(c.kind==='open_mcp_manager'&&nativeForm&&s.scope===undefined&&s.nativeMcpManager===true&&only(c,['kind']))return c as SettingsCommand;
   if(c.kind==='edit_profile'||c.kind==='delete_profile'||c.kind==='set_role'){
     const p=s.profiles?.find(p=>p.id===c.profileId&&p.revision===c.profileRevision);
     if(!p)return;

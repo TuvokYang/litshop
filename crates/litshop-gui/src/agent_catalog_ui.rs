@@ -314,6 +314,23 @@ impl CatalogUi {
             Ok(discover_agents(&root))
         }).map_err(|_|self.scan_error=true).ok();
     }
+    /// A closed display-only view of the existing owner scan. No extra scan,
+    /// executable inspection, environment/path or argv leaves this method.
+    pub(super) fn add_agent_choices(&self)->serde_json::Value{
+        let mut rows:Vec<_>=builtin_agent_catalog().into_iter().map(|entry|{
+            let status=if self.scan.is_some(){"scanning"}else if self.scan_error{"unavailable"}else{
+                match self.entries.iter().find(|row|row.entry.kind==entry.kind).map(|row|row.status){
+                    Some(AgentStatus::Found|AgentStatus::Ready)=>"found",
+                    Some(AgentStatus::Missing)=>"missing",
+                    Some(AgentStatus::Unsupported)=>"unsupported",
+                    Some(AgentStatus::Failed)|None=>"unavailable",
+                }
+            };
+            serde_json::json!({"preset":entry.id,"status":status})
+        }).collect();
+        rows.push(serde_json::json!({"preset":"custom","status":"manual"}));
+        serde_json::Value::Array(rows)
+    }
     pub(super) fn opened(&mut self){
         self.scan();self.proxy.load();
     }
@@ -616,7 +633,7 @@ impl AgentWindow{
         if !text.is_empty(){let _=self.catalog.picker_fill_generation.next();}
         let key=self.picker_path_key(cx);self.catalog.queue_picker_path(key);
     }
-    fn select_picker_kind(&mut self,kind:AgentKind,window:&mut Window,cx:&mut Context<Self>){
+    pub(super) fn select_picker_kind(&mut self,kind:AgentKind,window:&mut Window,cx:&mut Context<Self>){
         if !self.add_profile_dialog||self.catalog.job.is_some()||self.catalog.dialog.is_some(){return;}
         self.reset_profile_form(None,window,cx);
         self.catalog.picker_kind=Some(kind);self.catalog.picker_candidate=None;

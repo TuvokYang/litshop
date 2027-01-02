@@ -122,6 +122,8 @@ fn optional_profile_name<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Resu
 #[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
 enum NativeSettingsCommand{
     AddProfile{},
+    AddProfilePreset{preset:String},
+    OpenMcpManager{},
     EditProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     ReviewProfileProbe{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
     DeleteProfile{#[serde(rename="profileId")] profile_id:String,#[serde(rename="profileRevision")] profile_revision:u64},
@@ -134,9 +136,10 @@ enum NativeSettingsCommand{
         #[serde(default)] choices:BTreeMap<String,u8>},
 }
 impl NativeSettingsCommand{
-    fn matches(&self,snapshot:&NativeAgentSettingsSnapshot,probes:&BTreeMap<String,PresentedProbe>)->bool{
+    fn matches(&self,snapshot:&NativeAgentSettingsSnapshot,probes:&BTreeMap<String,PresentedProbe>,mcp_manager:bool)->bool{
         match self{
-            Self::AddProfile{}=>snapshot.value()["profiles"].as_array().is_some_and(|p|p.len()<64),
+            Self::OpenMcpManager{}=>mcp_manager,
+            Self::AddProfile{}|Self::AddProfilePreset{..}=>snapshot.value()["profiles"].as_array().is_some_and(|p|p.len()<64),
             Self::EditProfile{profile_id,profile_revision}|Self::DeleteProfile{profile_id,profile_revision}=>
                 snapshot.matches_selection(profile_id,*profile_revision,None),
             Self::ReviewProfileProbe{profile_id,profile_revision}=>snapshot.matches_selection(profile_id,*profile_revision,None)&&
@@ -154,6 +157,9 @@ impl NativeSettingsCommand{
         }
     }
 }
+fn valid_add_preset(value:&str)->bool{
+    value=="custom"||litshop_plugins::agent_catalog::builtin_agent_catalog().iter().any(|entry|entry.id==value)
+}
 fn request_uuid(s:&str)->Option<Uuid>{
     let id=Uuid::parse_str(s).ok()?;
     (id.get_version_num()==4&&id.to_string()==s).then_some(id)
@@ -170,6 +176,8 @@ struct Presented{
     revision:u64,
     handoff:bool,
     probes:BTreeMap<String,PresentedProbe>,
+    add_presets:BTreeSet<String>,
+    mcp_manager:bool,
 }
 struct Pending{ticket:Arc<()>,view_id:String,revision:u64,mode:NativeSettingsPresentation}
 pub(crate) struct NativeAgentSettingsBridge{
@@ -223,6 +231,14 @@ impl NativeAgentSettingsBridge{
             value["capabilities"]["deleteProfile"]=json!(true);
             value["capabilities"]["editRoles"]=json!(true);
         }
+        let mcp_manager=handoff;
+        if mcp_manager{value["nativeMcpManager"]=json!(true);}
+        let mut add_presets=BTreeSet::new();
+        if handoff&&value["capabilities"]["addProfile"].as_bool()==Some(true){
+            let choices=owner.catalog.add_agent_choices();
+            for row in choices.as_array()?{add_presets.insert(row["preset"].as_str()?.to_owned());}
+            value["addAgentChoices"]=choices;
+        }
         let mut probes=BTreeMap::new();
         if handoff{if let Some(rows)=value.get_mut("profiles").and_then(Value::as_array_mut){
             for row in rows{
@@ -243,7 +259,7 @@ impl NativeAgentSettingsBridge{
         self.guard.check_json(&value).ok()?;
         self.guard.check_bytes(&serde_json::to_vec(&value).ok()?).ok()?;
         self.reader=Some(reader);
-        self.presented=Some(Presented{snapshot,view_id:pending.view_id,revision:pending.revision,handoff,probes});
+        self.presented=Some(Presented{snapshot,view_id:pending.view_id,revision:pending.revision,handoff,probes,add_presets,mcp_manager});
         Some(value)
     }
     /// Consume exactly one matching current view before taking over the
@@ -255,7 +271,10 @@ impl NativeAgentSettingsBridge{
         let id=request_uuid(&intent.request_id)?;
         let view=self.presented.as_ref()?;
         if intent.version!=1||intent.kind!=IntentKind::Review||intent.view_id!=view.view_id||intent.expected_revision!=view.revision||
-            !view.handoff||self.seen.contains(&id)||!intent.command.matches(&view.snapshot,&view.probes){return None;}
+            !view.handoff||self.seen.contains(&id)||!intent.command.matches(&view.snapshot,&view.probes,view.mcp_manager){return None;}
+        if let NativeSettingsCommand::AddProfilePreset{preset}=&intent.command{
+            if !view.add_presets.contains(preset)||!valid_add_preset(preset){return None;}
+        }
         let reader=self.reader.clone()?;
         let view=self.presented.take()?;
         self.revoke_handoff();self.seen.insert(id);
@@ -341,6 +360,14 @@ impl NativeSettingsFormHandoff{
             match self.command{
                 AddProfile{}=>{
                     open_agent_add_owned(owner.library_root.clone(),window,cx)?;
+                },
+                OpenMcpManager{}=>{crate::mcp_manager_ui::open_for(window,cx)?;},
+                AddProfilePreset{preset}=>{
+                    let preset=if preset=="custom"{None}else{
+                        Some(litshop_plugins::agent_catalog::builtin_agent_catalog().into_iter()
+                            .find(|entry|entry.id==preset).ok_or_else(||anyhow!("Agent type unavailable"))?.kind)
+                    };
+                    open_agent_add_owned_preset(owner.library_root.clone(),preset,window,cx)?;
                 },
                 EditProfile{profile_id,profile_revision}=>{
                     if !owner.open_settings_profile_exact(profile_id,profile_revision,&self.snapshot,window,cx)?{return Ok(false);}
@@ -463,6 +490,11 @@ mod tests{
         let mut bad=command.clone();bad["name"]=Value::Null;assert!(serde_json::from_value::<NativeSettingsCommand>(bad).is_err());
         let mut omitted=command;omitted.as_object_mut().unwrap().remove("name");
         assert!(matches!(serde_json::from_value::<NativeSettingsCommand>(omitted).unwrap(),NativeSettingsCommand::ApplyProfileConfiguration{name:None,..}));
+    }
+
+    #[test]fn mcp_manager_command_contains_no_connection_or_preset_authority(){
+        assert!(matches!(serde_json::from_value::<NativeSettingsCommand>(json!({"kind":"open_mcp_manager"})).unwrap(),NativeSettingsCommand::OpenMcpManager{}));
+        for field in ["endpoint","presetId","connectionId","approved","profileId","auth","path"]{let mut raw=json!({"kind":"open_mcp_manager"});raw[field]=json!("private");assert!(serde_json::from_value::<NativeSettingsCommand>(raw).is_err());}
     }
 
 }

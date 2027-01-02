@@ -8,6 +8,7 @@ pub const MAX_SETTINGS_SNAPSHOT:usize=512*1024;
 const MAX_SAFE:u64=9_007_199_254_740_991;
 pub fn valid_settings_binding(s:&str)->bool{s.len()==64&&s.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))&&s.bytes().any(|c|c!=b'0')}
 fn safe_id(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'))}
+pub(crate) fn add_preset(s:&str)->bool{matches!(s,"codex"|"antigravity"|"gemini"|"opencode"|"custom")}
 fn safe_revision(n:u64)->bool{n>0&&n<=MAX_SAFE}
 fn uuid4(s:&str)->bool{super::native_reader::canonical_uuid(s,true)}
 const ALL_ROLES:[&str;8]=["coordinator","executor","verifier","writer","reviewer","translator","assistant","researcher"];
@@ -25,6 +26,8 @@ pub fn classify_settings_asset<'a>(method:&str,path:&'a str,query:Option<&str>,b
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum SettingsCommand{
  AddProfile,
+ AddProfilePreset{preset:String},
+ OpenMcpManager,
  EditProfile{profile_id:String,profile_revision:u64},
  ReviewProfileProbe{profile_id:String,profile_revision:u64},
  DeleteProfile{profile_id:String,profile_revision:u64},
@@ -129,6 +132,8 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
    let c=fields(object(&f,"command")?)?;
    let command=match text(&c,"kind")?{
     "add_profile" if c.len()==1=>SettingsCommand::AddProfile,
+    "open_mcp_manager" if c.len()==1=>SettingsCommand::OpenMcpManager,
+    "add_profile_preset" if c.len()==2=>{let preset=text(&c,"preset")?;if !add_preset(preset){return None}SettingsCommand::AddProfilePreset{preset:preset.into()}},
     "edit_profile" if c.len()==3=>SettingsCommand::EditProfile{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?},
     "review_profile_probe" if c.len()==3=>SettingsCommand::ReviewProfileProbe{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?},
     "delete_profile" if c.len()==3=>SettingsCommand::DeleteProfile{profile_id:id(&c,"profileId")?,profile_revision:number(&c,"profileRevision")?},
@@ -166,18 +171,20 @@ pub fn parse_settings_request(bytes:&[u8])->Option<(SettingsRequest,Option<&[u8]
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) struct SettingsProfile{pub(crate) revision:u64,pub(crate) name:String,pub(crate) enabled:bool,pub(crate) timeout_seconds:Option<u32>,pub(crate) context_budget:Option<u32>,pub(crate) roles:BTreeSet<String>,pub(crate) probe_choices:BTreeMap<String,(u8,u8)>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) struct SettingsCapabilities{pub(crate) add:bool,pub(crate) edit:bool,pub(crate) delete:bool,pub(crate) roles:bool}
+pub(crate) struct SettingsCapabilities{pub(crate) add:bool,pub(crate) edit:bool,pub(crate) delete:bool,pub(crate) roles:bool,pub(crate) mcp_manager:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revision:u64,pub(crate) profiles:BTreeMap<String,SettingsProfile>,pub(crate) capabilities:SettingsCapabilities}
+pub(crate) struct SettingsProjection{pub(crate) view_id:String,pub(crate) revision:u64,pub(crate) profiles:BTreeMap<String,SettingsProfile>,pub(crate) capabilities:SettingsCapabilities,pub(crate) add_presets:BTreeSet<String>}
 impl SettingsProjection{
  fn valid(&self)->bool{
   safe_id(&self.view_id)&&safe_revision(self.revision)&&self.profiles.len()<=64&&
-   (!self.capabilities.add||self.profiles.len()<64)&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&!p.name.trim().is_empty()&&p.name.len()<=256&&p.timeout_seconds.is_none_or(|n|(1..=3600).contains(&n))&&p.context_budget.is_none_or(|n|n>0)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v))&&p.probe_choices.iter().all(|(k,(selected,max))|matches!(k.as_str(),"model"|"thinking")&&*selected>=1&&*selected<=*max&&(2..=65).contains(max)))
+   (!self.capabilities.add||self.profiles.len()<64)&&(self.add_presets.is_empty()||self.capabilities.add&&self.add_presets.len()==5&&self.add_presets.iter().all(|p|add_preset(p)))&&self.profiles.iter().all(|(id,p)|safe_id(id)&&safe_revision(p.revision)&&!p.name.trim().is_empty()&&p.name.len()<=256&&p.timeout_seconds.is_none_or(|n|(1..=3600).contains(&n))&&p.context_budget.is_none_or(|n|n>0)&&p.roles.len()<=8&&p.roles.iter().all(|v|role(v))&&p.probe_choices.iter().all(|(k,(selected,max))|matches!(k.as_str(),"model"|"thinking")&&*selected>=1&&*selected<=*max&&(2..=65).contains(max)))
  }
  fn matches(&self,r:&SettingsReview)->bool{
   if self.view_id!=r.view_id||self.revision!=r.revision{return false}
   match &r.command{
    SettingsCommand::AddProfile=>self.capabilities.add,
+   SettingsCommand::OpenMcpManager=>self.capabilities.mcp_manager,
+   SettingsCommand::AddProfilePreset{preset}=>self.capabilities.add&&self.add_presets.contains(preset),
    SettingsCommand::EditProfile{profile_id,profile_revision}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
    SettingsCommand::ReviewProfileProbe{profile_id,profile_revision}=>self.capabilities.edit&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision&&p.enabled),
    SettingsCommand::DeleteProfile{profile_id,profile_revision}=>self.capabilities.delete&&self.profiles.get(profile_id).is_some_and(|p|p.revision==*profile_revision),
@@ -252,8 +259,30 @@ impl SettingsGate{
  use super::*;
  fn bind()->String{"a".repeat(64)}
  fn request(kind:&str)->String{format!(r#"{{"version":1,"type":"agent.settings.owner.request","binding":"{}","intent":{{"version":1,"type":"agent.settings.review","viewId":"view-a","expectedRevision":3,"requestId":"11111111-1111-4111-8111-111111111111","command":{kind}}}}}"#,bind())}
- fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,name:"Saved".into(),enabled:true,timeout_seconds:Some(180),context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()]),probe_choices:BTreeMap::new()})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true}}}
+ fn projection(rev:u64)->SettingsProjection{SettingsProjection{view_id:"view-a".into(),revision:rev,profiles:BTreeMap::from([("profile-1".into(),SettingsProfile{revision:7,name:"Saved".into(),enabled:true,timeout_seconds:Some(180),context_budget:Some(4096),roles:BTreeSet::from(["researcher".into()]),probe_choices:BTreeMap::new()})]),capabilities:SettingsCapabilities{add:true,edit:true,delete:true,roles:true,mcp_manager:false},add_presets:BTreeSet::new()}}
  fn read()->SettingsRequest{SettingsRequest::Read{binding:bind()}}
+ #[test]fn mcp_manager_is_a_distinct_current_one_use_form_not_apply(){
+  let wire=request(r#"{"kind":"open_mcp_manager"}"#);let(r,_)=parse_settings_request(wire.as_bytes()).unwrap();
+  let SettingsRequest::Review{review,..}=&r else{panic!("expected review")};assert!(matches!(review.command,SettingsCommand::OpenMcpManager));
+  for raw in [r#"{"kind":"open_mcp_manager","endpoint":"private"}"#,r#"{"kind":"open_mcp_manager","presetId":"preset-1"}"#,r#"{"kind":"open_mcp_manager","approved":true}"#,r#"{"kind":"open_mcp_manager","kind":"open_mcp_manager"}"#]{assert!(parse_settings_request(request(raw).as_bytes()).is_none())}
+  assert!(!projection(3).matches(review));
+  let mut v=projection(3);v.capabilities.mcp_manager=true;let mut g=SettingsGate::new(bind()).unwrap();assert!(g.ready());assert!(g.offer(&read()));assert!(g.publish(v));
+  for wrong in [wire.replace("expectedRevision\":3","expectedRevision\":2"),wire.replace("view-a","view-b"),wire.replace(&bind(),&"b".repeat(64))]{assert!(!g.offer(&parse_settings_request(wrong.as_bytes()).unwrap().0));}
+  assert!(!SettingsDefaultsResult::Rejected.matches(review));assert!(g.offer(&r));assert!(!g.offer(&r));assert!(g.review_ended(review));assert!(!g.review_ended(review));g.retire();assert!(!g.offer(&r));
+ }
+ #[test]fn preset_requires_exact_issued_view_and_closed_choice(){
+  let text=request(r#"{"kind":"add_profile_preset","preset":"gemini"}"#);
+  let (r,_)=parse_settings_request(text.as_bytes()).unwrap();
+  let mut untouched=SettingsGate::new(bind()).unwrap();untouched.ready();untouched.offer(&read());untouched.publish(projection(3));
+  assert!(!untouched.offer(&r));
+  let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());
+  let mut p=projection(3);p.add_presets=["codex","antigravity","gemini","opencode","custom"].into_iter().map(String::from).collect();
+  assert!(g.publish(p));
+  for bad in ["unknown","/private"]{assert!(parse_settings_request(text.replace("gemini",bad).as_bytes()).is_none());}
+  assert!(parse_settings_request(request(r#"{"kind":"add_profile_preset","preset":"gemini","install":true}"#).as_bytes()).is_none());
+  assert!(!g.offer(&parse_settings_request(text.replace("expectedRevision\":3","expectedRevision\":2").as_bytes()).unwrap().0));
+  assert!(g.offer(&r));assert!(!g.offer(&r));
+ }
  #[test]fn asset_namespace_is_exclusive(){
   assert_eq!(classify_settings_asset("GET",SETTINGS_ENTRY,None,0),Some("settings/settings.html"));
   for path in ["/browser.html","/settings/browser.html","/settings/../main.js","/settings/chunk-a12345.js","/settings/icons/../x.svg","/settings/api/preview/agent/settings","/settings/settings/settings.html"]{assert!(classify_settings_asset("GET",path,None,0).is_none(),"{path}")}
@@ -285,7 +314,7 @@ impl SettingsGate{
  }
  #[test]fn read_only_and_unavailable_are_never_edit_authority(){
   let mut g=SettingsGate::new(bind()).unwrap();g.ready();g.offer(&read());
-  let mut v=projection(3);v.capabilities=SettingsCapabilities{add:false,edit:false,delete:false,roles:false};assert!(g.publish(v));
+  let mut v=projection(3);v.capabilities=SettingsCapabilities{add:false,edit:false,delete:false,roles:false,mcp_manager:false};assert!(g.publish(v));
   let (r,_)=parse_settings_request(request(r#"{"kind":"add_profile"}"#).as_bytes()).unwrap();assert!(!g.offer(&r));assert!(!g.offer(&read()));assert!(g.clear(4));assert!(!g.offer(&r));
  }
  #[test]fn bounded_defaults_are_exact_changed_local_draft_only(){

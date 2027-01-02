@@ -1,6 +1,6 @@
 import {TestBed} from '@angular/core/testing';
 import {afterEach,describe,it,expect,vi} from 'vitest';
-import {agentRoles,decodeNativeAgentSettingsOwnerSnapshot} from '../../../../src/agent-settings-contract.js';
+import {agentRoles,decodeAgentSettings,decodeNativeAgentSettingsReadOnlySnapshot,decodeNativeAgentSettingsOwnerSnapshot,matchSettingsIntent} from '../../../../src/agent-settings-contract.js';
 import {matchNativeDefaults,matchNativeProbe,type NativeDefaultsIntent,type NativeProbeIntent} from './native-profile-defaults';
 import type {SettingsSnapshot,SettingsIntent} from '../../../../src/agent-settings-contract.js';
 import {NATIVE_SETTINGS_WINDOW_OWNER,NativeSettingsWindowOwner,prepareNativeSettingsWindowOwner,NATIVE_SETTINGS_WINDOW_URL} from './native-settings-window-owner';
@@ -366,4 +366,75 @@ describe('Dedicated native SettingsWindow exact owner',()=>{
   instance.destroy();
  });
 
+});
+
+
+describe('Add Agent preset discovery handoff',()=>{
+ const choices:NonNullable<SettingsSnapshot['addAgentChoices']>=[
+  {preset:'codex',status:'found'},{preset:'antigravity',status:'missing'},{preset:'gemini',status:'scanning'},
+  {preset:'opencode',status:'unsupported'},{preset:'custom',status:'manual'}
+ ];
+ const catalog:SettingsSnapshot={...initial,addAgentChoices:choices};
+ it('rejects invalid/private claims and gives no authority for unissued presets or generic paths',()=>{
+  expect(decodeNativeAgentSettingsOwnerSnapshot(catalog)).toEqual(catalog);
+  expect(decodeAgentSettings(catalog,true)).toBeUndefined();
+  expect(matchSettingsIntent(catalog,intent(catalog,id(2),{kind:'add_profile_preset',preset:'codex'}),true)).toBeUndefined();
+  const invalid=[
+   [...choices.slice(0,4),choices[0]],choices.slice(0,4),
+   [...choices.slice(0,4),{preset:'custom',status:'found'}],
+   [...choices.slice(0,4),{preset:'custom',status:'manual',path:'/private'}],
+   [...choices.slice(0,4),{preset:'unknown',status:'manual'}]
+  ];
+  for(const addAgentChoices of invalid)expect(decodeNativeAgentSettingsOwnerSnapshot({...catalog,addAgentChoices})).toBeUndefined();
+  expect(decodeNativeAgentSettingsOwnerSnapshot({...catalog,capabilities:{...catalog.capabilities,addProfile:false}})).toBeUndefined();
+  const f=fixture();f.emit(ready());f.owner.start();f.emit(snapshot());unitActualActivation(f.owner);
+  expect(f.owner.request(intent(initial,id(2),{kind:'add_profile_preset',preset:'codex'}),click(),f.owner.epoch())).toBe(false);
+  f.owner.dispose();
+ });
+ it('renders actual issued status rows in one modal, Cancel returns without action, and synthetic click cannot launch native form',async()=>{
+  supplyDialogPlatform();
+  const f=fixture();f.emit(ready());
+  await TestBed.configureTestingModule({imports:[NativeSettingsWindow],providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]}).compileComponents();
+  const mounted=TestBed.createComponent(NativeSettingsWindow);mounted.detectChanges();f.emit(snapshot(catalog));await mounted.whenStable();
+  const node=mounted.nativeElement as HTMLElement;
+  const add=node.querySelector<HTMLButtonElement>('.agent-settings-add')!;expect(add).toBeTruthy();add.click();await mounted.whenStable();
+  const dialog=node.querySelector<HTMLDialogElement>('lit-add-agent-modal dialog')!;expect(dialog.open).toBe(true);
+  expect([...dialog.querySelectorAll('.add-agent-choice')].map(n=>[n.querySelector('span')?.textContent,n.querySelector('small')?.textContent])).toEqual([
+   ['Codex','Detected locally'],['Google Antigravity','Not detected'],['Gemini CLI','Detecting…'],['OpenCode','Unsupported'],['Custom program','Browse or enter path']
+  ]);
+  expect(f.sent).toHaveLength(1);
+  dialog.querySelector<HTMLButtonElement>('.add-agent-choice')!.click();expect(f.sent).toHaveLength(1);
+  [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b=>b.textContent?.trim()==='Cancel')!.click();await mounted.whenStable();
+  expect(node.querySelector('lit-add-agent-modal')).toBeNull();expect(f.sent).toHaveLength(1);
+  mounted.destroy();
+ });
+ it('exact actual activation passes only the selected closed preset once; not save or install',()=>{
+  const f=fixture();f.emit(ready());f.owner.start();f.emit(snapshot(catalog));unitActualActivation(f.owner);
+  const epoch=f.owner.epoch();
+  const requested=intent(catalog,id(2),{kind:'add_profile_preset',preset:'gemini'});
+  expect(f.owner.request({...requested,command:{...requested.command,path:'/private'}} as unknown as SettingsIntent,click(),epoch)).toBe(false);
+  expect(f.owner.request({...requested,expectedRevision:8},click(),epoch)).toBe(false);
+  expect(f.owner.request(requested,click(),epoch)).toBe(true);
+  expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:requested});
+  expect(f.owner.phase()).toBe('handoff');expect(f.owner.snapshot()).toBeNull();
+  expect(f.owner.request(requested,click(),epoch)).toBe(false);
+  f.owner.dispose();
+ });
+});
+
+describe('Actual native MCP manager entry',()=>{
+ it('only the dedicated native MCP manager affordance may open the existing reviewed form; no optimistic save',async()=>{
+  const state:SettingsSnapshot={...initial,nativeMcpManager:true};const action=intent(state,id(20),{kind:'open_mcp_manager'});
+  expect(decodeAgentSettings(state,true)).toBeUndefined();expect(decodeNativeAgentSettingsOwnerSnapshot(state)).toEqual(state);
+  expect(decodeNativeAgentSettingsReadOnlySnapshot({...state,capabilities:{editRoles:false,editWorkspacePolicy:false,editResource:false,reviewPending:false,addProfile:false,editProfile:false,deleteProfile:false}})).toBeUndefined();
+  expect(decodeNativeAgentSettingsOwnerSnapshot({...state,nativeMcpManager:false})).toBeUndefined();
+  expect(matchSettingsIntent(state,action,true)).toBeUndefined();expect(matchSettingsIntent(initial,action,true,true)).toBeUndefined();expect(matchSettingsIntent(state,action,true,true)).toEqual(action.command);
+  for(const field of ['endpoint','presetId','approved','profileId'])expect(matchSettingsIntent(state,{...action,command:{...action.command,[field]:'private'}},true,true)).toBeUndefined();
+  const f=fixture();f.emit(ready());TestBed.configureTestingModule({providers:[{provide:NATIVE_SETTINGS_WINDOW_OWNER,useValue:f.owner}]});const instance=TestBed.createComponent(NativeSettingsWindow);await instance.whenStable();f.emit(snapshot(state));await instance.whenStable();const root=instance.nativeElement as HTMLElement;
+  [...root.querySelectorAll<HTMLButtonElement>('.agent-settings-nav button')].find(b=>b.textContent?.trim()==='MCP')!.click();await instance.whenStable();
+  const manage=[...root.querySelectorAll<HTMLButtonElement>('.agent-settings-actions button')].find(b=>b.textContent?.trim()==='Manage connections')!;expect(manage).toBeDefined();expect(root.querySelectorAll('.agent-resource-row')).toHaveLength(2);manage.click();await instance.whenStable();expect(f.sent).toHaveLength(1);
+  const epoch=f.owner.epoch();expect(f.owner.request(action,click(),epoch)).toBe(false);unitActualActivation(f.owner);expect(f.owner.request(action,click(),epoch)).toBe(true);expect(f.sent.at(-1)).toEqual({version:1,type:'agent.settings.owner.request',binding,intent:action});expect(f.owner.phase()).toBe('handoff');expect(f.owner.snapshot()).toBeNull();expect(f.owner.request(action,click(),epoch)).toBe(false);
+  const fresh:SettingsSnapshot={...state,viewId:id(21),revision:2};f.emit(snapshot(fresh));expect(f.owner.snapshot()).toBeNull();f.emit(ended(state.viewId,id(20)));f.emit(snapshot(fresh));expect(f.owner.snapshot()?.mcpPresets).toEqual(initial.mcpPresets);expect(f.sent).toHaveLength(2);
+  instance.destroy();
+ });
 });
